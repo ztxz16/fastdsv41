@@ -1,4 +1,4 @@
-#include "devices/moe_decode_scheduler.h"
+#include "devices/verify_plan.h"
 #include "devices/numas/verify_pipeline.h"
 
 #include <cassert>
@@ -58,7 +58,29 @@ static void scheduling() {
     assert(s.SelectGroupedMisses(11, 40, 16, false) == 0);
 }
 
+static void routes() {
+    using namespace fastllm;
+    MoeDecodeOverlapScheduler cost;
+    int ids[] = {2, 0, 3, -1, 3, 1, 3, 1};
+    int hit[] = {5, -1, -1, -1, -1, -1, -1, -1};
+    int staged[8], gpu[8], experts[16], slots[16];
+    VerifyPlan p{staged, gpu, experts, slots};
+    for (bool grouped : {true, false}) {
+        assert(PlanVerification(cost, grouped, false, 4, 8, ids, hit, p));
+        assert(p.count == 1 && p.misses == 3 && p.stagedRoutes == 3);
+        assert(p.active == 7 && p.hits == 1 && experts[0] == 3 && slots[0] == 0);
+        for (int i=0; i<8; ++i) {
+            assert(gpu[i] == (hit[i]>=0 || ids[i]==3 ? ids[i] : -1));
+            assert(staged[i] == (ids[i]==3 ? 0 : -1));
+        }
+        assert(PlanVerification(cost, grouped, true, 4, 1, ids, hit, p));
+        assert(p.count == 0 && p.misses == 0 && p.stagedRoutes == 0 && p.hits == 1);
+        assert(!PlanVerification(cost, grouped, false, 3, 8, ids, hit, p));
+    }
+}
+
 int main() {
+    routes();
     scheduling();
     assert(VerifyPipeline::Fits(16, 64));
     assert(!VerifyPipeline::Fits(17, 64) && !VerifyPipeline::Fits(2, 65));

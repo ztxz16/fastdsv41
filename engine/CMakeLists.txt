@@ -1,6 +1,7 @@
 # Extracted from the optimized 1214 CUDA build. All paths are source-relative.
 add_library(dsv41_engine SHARED
     src/dsv41_io.cpp
+    src/devices/verify_plan.cpp
     src/dsv41_capture.cpp
     src/models/yarn.cpp
     fastkv/src/buffer_pool.cpp
@@ -171,6 +172,7 @@ add_library(dsv41_engine SHARED
     src/devices/multicuda/parallel_runtime.cu
     src/devices/numas/numas.cpp
     src/devices/numas/numasdevice.cpp
+    src/devices/numas/verify_queue.cpp
     src/executor.cpp
     src/exl3.cpp
     src/fastllm.cpp

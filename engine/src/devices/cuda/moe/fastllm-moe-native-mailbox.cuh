@@ -1,5 +1,6 @@
 #include "utils/decode_graph.h"
 #include "dsv41_capture.h"
+#include "devices/verify_plan.h"
 #pragma once
 
 // Native, single-GPU decode handoff. A CPU dispatcher owns NUMA execution;
@@ -711,40 +712,16 @@ struct NativeMoeMailbox {
     }
     void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout) {
         auto &box = *w.host;
-        static thread_local std::vector<int> missed, reuse, position;
-        missed.clear();
-        reuse.clear();
-        position.assign(layout.experts, -1);
-        w.hits = 0;
-        int activeRoutes = 0;
-        for (int r = 0; r < w.routes; ++r) {
-            const int e = box.ids()[r];
-            if (e < -1 || e >= layout.experts)
-                fastllm::ErrorInFastLLM("Native verifier mailbox invalid expert ID.");
-            box.staged()[r] = -1;
-            if (e < 0) { box.gpu()[r] = -1; continue; }
-            ++activeRoutes;
-            box.gpu()[r] = box.resident()[r] >= 0 ? e : -1;
-            if (box.resident()[r] >= 0) { ++w.hits; continue; }
-            if (position[e] < 0) {
-                position[e] = int(missed.size());
-                missed.push_back(e);
-                reuse.push_back(1);
-            } else ++reuse[position[e]];
-        }
-        for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
-            if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
         const bool probe = w.fullGraph ? w.probe.Due(w.cost.calls, w.table, w.timed) : w.cost.PeriodicProbe();
         const bool grouped = GroupedCosts(w);
-        w.staged = grouped ? w.cost.SelectGroupedMisses(missed.size(), w.hits, kMaxTopK, probe)
-                           : std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data(), probe));
-        w.stagedRoutes = 0;
-        for (int i = 0; i < w.staged; ++i) {
-            box.stagedExperts[i] = missed[i]; box.stagedSlots[i] = i;
-            for (int r = 0; r < w.routes; ++r) if (box.ids()[r] == missed[i]) {
-                box.staged()[r] = i; box.gpu()[r] = box.ids()[r]; ++w.stagedRoutes;
-            }
-        }
+        fastllm::VerifyPlan plan{box.staged(), box.gpu(), box.stagedExperts, box.stagedSlots};
+        if (!fastllm::PlanVerification(w.cost, grouped, probe, layout.experts, w.routes,
+                                       box.ids(), box.resident(), plan))
+            fastllm::ErrorInFastLLM("Native verifier mailbox invalid expert ID.");
+        w.hits = plan.hits;
+        w.staged = plan.count;
+        w.stagedRoutes = plan.stagedRoutes;
+        const int activeRoutes = plan.active;
         box.stagedCount = w.staged;
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
@@ -771,7 +748,7 @@ struct NativeMoeMailbox {
                 w.hostData + w.rows * w.hidden, w.rows, w.weights.data(), w.weights.size(),
                 box.ids(), box.gpu(), box.scores(), w.topk, w.modelLayer, layout.swigluLimit,
                 true, 32, {}, nullptr, group.cpuDecodeReady);
-            const int units = grouped ? int(missed.size()) - w.staged : cpuRoutes;
+            const int units = grouped ? plan.misses - w.staged : cpuRoutes;
             w.cost.cpuExpert.Observe((HybridNowUs() - begin) / units);
         }
         ++w.cost.calls;

@@ -18,7 +18,7 @@
 #include "utils/hostbufferreclaim.h"
 #include "utils/hybrid_moe.h"
 #include "devices/moe_prefill_policy.h"
-#include "devices/numas/verify_pipeline.h"
+#include "verify_queue.h"
 #include "utils/autotune.h"
 
 #include <cstdlib>
@@ -88,7 +88,7 @@ namespace fastllm {
     static cpu_set_t hostMoeWorkerAffinity;
     static bool hostMoeWorkerAffinityValid = false;
 #endif
-    static AliveThreadPool *GetHostMoePool() {
+    AliveThreadPool *GetHostMoePool() {
         // CPU-only execution can share the normal, unbound workers. Creating
         // a second spinning pool would compete with activation/routing work.
         if (!HostMoeIsUnbound() || !numaPoolConfigured.load(std::memory_order_acquire))
@@ -116,7 +116,6 @@ namespace fastllm {
         return pool;
     }
 
-    extern CPUInstructInfo *GetCPUInstructInfo();
     extern bool LinearBFloat16Float16Decode_AVX512F_Kernel(
         uint16_t *inputData, uint16_t *weightData,
         float *biasData, float *outputData,
@@ -1398,58 +1397,6 @@ namespace fastllm {
         return instance;
     }
 
-    // Enumerate nearby chunk counts so the selected experts form complete
-    // worker waves. Round the corresponding width up to a small column tile;
-    // deriving it from the count avoids the nearly empty last task produced
-    // by keeping the original width. If no nearby partition fits, retain it.
-    static int SelectNumasMoeBalancedColumnsPerTask(
-        int columns, int experts, int workers, int preferredColumns
-    ) {
-        if (columns <= 0 || experts <= 0 || workers <= 0 || preferredColumns <= 0) {
-            return preferredColumns;
-        }
-        constexpr int alignment = 8;
-        const int minColumns = std::max(alignment, preferredColumns / 2);
-        const int maxColumns = preferredColumns * 2;
-        const int preferredChunks = (columns + preferredColumns - 1) / preferredColumns;
-        const int maxChunks = (columns + minColumns - 1) / minColumns;
-        int bestColumns = preferredColumns;
-        int bestChunkDistance = INT_MAX;
-        int bestWidthDistance = INT_MAX;
-        for (int chunks = 1; chunks <= maxChunks; ++chunks) {
-            if ((int64_t)experts * chunks % workers != 0) continue;
-            const int width = ((columns + chunks - 1) / chunks + alignment - 1) /
-                alignment * alignment;
-            if (width < minColumns || width > maxColumns ||
-                (columns + width - 1) / width != chunks) continue;
-            const int chunkDistance = std::abs(chunks - preferredChunks);
-            const int widthDistance = std::abs(width - preferredColumns);
-            if (chunkDistance < bestChunkDistance ||
-                (chunkDistance == bestChunkDistance && widthDistance < bestWidthDistance)) {
-                bestColumns = width;
-                bestChunkDistance = chunkDistance;
-                bestWidthDistance = widthDistance;
-            }
-        }
-        return bestColumns;
-    }
-
-    // Keep several tasks per worker for uneven expert groups. Column tiles
-    // need not divide the matrix width; the queue handles the final tail.
-    static int SelectNumasMoeGroupedColumnsPerTask(
-        int columns, int experts, int workers, int alignment = 32
-    ) {
-        constexpr int minColumns = 64;
-        constexpr int workerWaves = 8;
-        if (columns <= minColumns || experts <= 0 || workers <= 0) {
-            return minColumns;
-        }
-        const int64_t targetChunks = std::max<int64_t>(
-            1, ((int64_t)workers * workerWaves + experts - 1) / experts);
-        const int width = (columns + targetChunks - 1) / targetChunks;
-        return std::max(minColumns, (width + alignment - 1) / alignment * alignment);
-    }
-
     static bool IsNumasGroupedNVFP4Weight(Data *weight) {
         if (weight == nullptr) return false;
         const DataType type = weight->GetDataType();
@@ -1458,302 +1405,113 @@ namespace fastllm {
             type == DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     }
 
-    struct NumasMoeGroupedGemmExpert {
-        int expert;
-        int rowOffset;
-        int rows;
-    };
-
-    struct NumasMoeGemmQueueContext {
-        const std::vector<std::pair<int, float>> *experts;
-        const std::vector<int> *expertOrder;
-        const std::vector<NumasMoeGroupedGemmExpert>
-            *groupedExperts;
-        Data **weights;
-        uint8_t *inputData;
-        size_t inputStrideBytes;
-        DataType inputDataType;
-        float *outputData;
-        int weightOffset;
-        // Non-null only for gate/up tasks that can prepare their own
-        // SwiGLU and converted down input within the same column partition.
-        float *swigluOutput = nullptr;
-        uint8_t *downInput = nullptr;
-        DataType downInputType = DataType::BFLOAT16;
-        int nid;
-        int m, k, kPer;
-        int rowsPerTask;
-        int chunksPerExpert;
-        // Native block-32 verification keeps both projections grouped by
-        // expert. The inverse permutation addresses scores and output slots
-        // without sorting, reducing or combining repeated routes.
-        const int *routeSlots = nullptr;
-        const float *routeScores = nullptr;
-        float *routeOutput = nullptr;
-        float swigluLimit = 0;
-        bool useNvfp4FullBlocks;
-        bool useNvfp4ScaleLookup;
-        bool useNvfp4Avx2;
-
-        NumasMoeGemmQueueContext(
-            const std::vector<std::pair<int, float>> *experts,
-            const std::vector<int> *expertOrder,
-            Data **weights,
-            uint8_t *inputData, size_t inputStrideBytes,
-            DataType inputDataType, float *outputData,
-            int weightOffset, int nid,
-            int m, int k, int kPer, int rowsPerTask
-        ) : experts(experts), expertOrder(expertOrder),
-            groupedExperts(nullptr),
-            weights(weights), inputData(inputData),
-            inputStrideBytes(inputStrideBytes),
-            inputDataType(inputDataType), outputData(outputData),
-            weightOffset(weightOffset), nid(nid),
-            m(m), k(k), kPer(kPer), rowsPerTask(rowsPerTask),
-            chunksPerExpert(
-                (kPer + rowsPerTask - 1) / rowsPerTask),
-            // This removes bounds handling only when every activation block
-            // is complete.  Keep the generic GEMM fallback on CPUs without
-            // AVX512-BF16 and for every other dtype or shape.
-            useNvfp4FullBlocks(
-                GetCPUInstructInfo()->hasAVX512BF16 &&
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_FULL_BLOCKS") ==
-                nullptr),
-            useNvfp4ScaleLookup(
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_SCALE_LUT") ==
-                nullptr),
-            // Machines without AVX512-BF16 (Zen 2/3, older Xeon) fall back to
-            // the AVX2 fused kernel, which still avoids the temporary BF16
-            // tile that dominated the routed-expert decode there.
-            useNvfp4Avx2(
-                !GetCPUInstructInfo()->hasAVX512BF16 &&
-                GetCPUInstructInfo()->hasAVX2 &&
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_AVX2") == nullptr) {}
-
-        NumasMoeGemmQueueContext(
-            const std::vector<NumasMoeGroupedGemmExpert>
-                *groupedExperts,
-            Data **weights,
-            uint8_t *inputData, size_t inputStrideBytes,
-            DataType inputDataType, float *outputData,
-            int weightOffset, int nid,
-            int m, int k, int kPer, int rowsPerTask
-        ) : NumasMoeGemmQueueContext(
-                nullptr, nullptr, weights,
-                inputData, inputStrideBytes, inputDataType, outputData,
-                weightOffset, nid, m, k, kPer, rowsPerTask) {
-            this->groupedExperts = groupedExperts;
+    void MultiThreadNumasMoeGemmQueueOp::RunTask(int taskId) {
+        int orderIndex = taskId / context->chunksPerExpert;
+        int chunk = taskId -
+            orderIndex * context->chunksPerExpert;
+        int expert = 0;
+        int rowOffset = 0;
+        int rows = 1;
+        if (context->groupedExperts == nullptr) {
+            int expertIdx =
+                (*context->expertOrder)[orderIndex];
+            expert = (*context->experts)[expertIdx].first;
+            rowOffset = expertIdx;
+        } else {
+            const auto &group =
+                (*context->groupedExperts)[orderIndex];
+            expert = group.expert;
+            rowOffset = group.rowOffset;
+            rows = group.rows;
         }
-
-        int TaskCount() const {
-            const int expertCount = groupedExperts == nullptr ?
-                (int)experts->size() : (int)groupedExperts->size();
-            return expertCount * chunksPerExpert;
+        Data *weight =
+            context->weights[expert * 2 + context->weightOffset];
+        int st = chunk * context->rowsPerTask;
+        int end = std::min(
+            st + context->rowsPerTask, context->kPer);
+        uint8_t *input =
+            context->inputData +
+            (size_t)rowOffset * context->inputStrideBytes;
+        uint8_t *output = (uint8_t*)(
+            context->outputData +
+            (size_t)rowOffset * context->k +
+            (size_t)context->nid * context->kPer);
+        if (context->swigluOutput != nullptr) {
+            const int interDim = context->k / 2;
+            MultiThreadGemmAndCrossSwigluOp task(
+                input, context->inputDataType,
+                weight->numasData[context->nid], weight->GetDataType(),
+                output, DataType::FLOAT32,
+                context->swigluOutput + (size_t)rowOffset * interDim,
+                rows, context->m, context->k, st, end,
+                context->nid * context->kPer,
+                context->downInput ? context->downInput + (size_t)rowOffset *
+                    GetDataBytes(context->downInputType, 1, interDim) : nullptr,
+                context->downInputType);
+            task.Run();
+            return;
         }
-    };
-
-    struct MultiThreadNumasMoeGemmQueueOp :
-            MultiThreadBaseOp {
-        NumasMoeGemmQueueContext *context;
-        std::atomic<int> *next;
-        int firstTask;
-        NumasMoeGemmQueueContext *down = nullptr;
-        VerifyPipeline *pipeline = nullptr;
-
-        MultiThreadNumasMoeGemmQueueOp(
-            NumasMoeGemmQueueContext *context,
-            std::atomic<int> *next, int firstTask
-        ) : context(context), next(next), firstTask(firstTask) {}
-
-        void RunTask(int taskId) {
-            int orderIndex = taskId / context->chunksPerExpert;
-            int chunk = taskId -
-                orderIndex * context->chunksPerExpert;
-            int expert = 0;
-            int rowOffset = 0;
-            int rows = 1;
-            if (context->groupedExperts == nullptr) {
-                int expertIdx =
-                    (*context->expertOrder)[orderIndex];
-                expert = (*context->experts)[expertIdx].first;
-                rowOffset = expertIdx;
-            } else {
-                const auto &group =
-                    (*context->groupedExperts)[orderIndex];
-                expert = group.expert;
-                rowOffset = group.rowOffset;
-                rows = group.rows;
-            }
-            Data *weight =
-                context->weights[expert * 2 + context->weightOffset];
-            int st = chunk * context->rowsPerTask;
-            int end = std::min(
-                st + context->rowsPerTask, context->kPer);
-            uint8_t *input =
-                context->inputData +
-                (size_t)rowOffset * context->inputStrideBytes;
-            uint8_t *output = (uint8_t*)(
-                context->outputData +
-                (size_t)rowOffset * context->k +
-                (size_t)context->nid * context->kPer);
-            if (context->swigluOutput != nullptr) {
-                const int interDim = context->k / 2;
-                MultiThreadGemmAndCrossSwigluOp task(
-                    input, context->inputDataType,
-                    weight->numasData[context->nid], weight->GetDataType(),
-                    output, DataType::FLOAT32,
-                    context->swigluOutput + (size_t)rowOffset * interDim,
-                    rows, context->m, context->k, st, end,
-                    context->nid * context->kPer,
-                    context->downInput ? context->downInput + (size_t)rowOffset *
-                        GetDataBytes(context->downInputType, 1, interDim) : nullptr,
-                    context->downInputType);
-                task.Run();
-                return;
-            }
-            const long inputStride = GetDataBytes(
-                context->inputDataType, 1, context->m);
-            const long weightStride = GetDataBytes(
-                weight->GetDataType(), 1, context->m);
-            const long outputStride = GetDataBytes(
-                DataType::FLOAT32, 1, context->k);
-            bool fullBlocks = false;
-            if (context->useNvfp4FullBlocks &&
-                context->inputDataType == DataType::BFLOAT16 &&
-                weight->GetDataType() ==
-                    DataType::NVFP4_BLOCK_32_E8M0 &&
-                (context->m & 31) == 0) {
-                fullBlocks =
-                    FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
-                        input, inputStride,
-                        weight->numasData[context->nid], weightStride,
-                        output, outputStride,
-                        rows, context->m, context->k, st, end,
-                        context->useNvfp4ScaleLookup,
-                        weight->numasNVFP4AllScalesFuseMagic);
-            }
-            if (!fullBlocks && context->useNvfp4Avx2 &&
-                context->inputDataType == DataType::BFLOAT16 &&
-                weight->GetDataType() ==
-                    DataType::NVFP4_BLOCK_32_E8M0) {
-                fullBlocks =
-                    FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
-                        input, inputStride,
-                        weight->numasData[context->nid], weightStride,
-                        output, outputStride,
-                        rows, context->m, context->k, st, end);
-            }
-            if (!fullBlocks) {
-                FastllmGemm(
-                    rows, context->m, context->k,
+        const long inputStride = GetDataBytes(
+            context->inputDataType, 1, context->m);
+        const long weightStride = GetDataBytes(
+            weight->GetDataType(), 1, context->m);
+        const long outputStride = GetDataBytes(
+            DataType::FLOAT32, 1, context->k);
+        bool fullBlocks = false;
+        if (context->useNvfp4FullBlocks &&
+            context->inputDataType == DataType::BFLOAT16 &&
+            weight->GetDataType() ==
+                DataType::NVFP4_BLOCK_32_E8M0 &&
+            (context->m & 31) == 0) {
+            fullBlocks =
+                FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
                     input, inputStride,
                     weight->numasData[context->nid], weightStride,
-                    output, outputStride, st, end,
-                    context->inputDataType, weight->GetDataType(),
-                    DataType::FLOAT32);
-            }
-            if (!context->routeSlots) return;
-            const int base = context->nid * context->kPer;
-            for (int r = 0; r < rows; ++r) {
-                const size_t row = rowOffset + r;
-                const int slot = context->routeSlots[row];
-                const float *src = context->outputData + row * context->k;
-                if (context->routeScores) {
-                    // Complete gate/up pairs and FP8 blocks belong to one
-                    // worker. Preserve decode's clamp, score and BF16 order.
-                    const int inter = context->k / 2;
-                    MultiThreadDeepSeekV4NumasDownPrepareOp prepare(
-                        src, nullptr, context->downInput + row * inter * sizeof(uint16_t),
-                        BFLOAT16, (base + st) / 2, (base + end) / 2, true,
-                        context->routeScores[slot], context->swigluLimit, true, 32);
-                    prepare.Run();
-                } else {
-                    float *dst = context->routeOutput + size_t(slot) * context->k;
-                    for (int j = base + st; j < base + end; ++j)
-                        dst[j] = RoundFloat32ToBFloat16RNE(src[j]);
-                }
-            }
+                    output, outputStride,
+                    rows, context->m, context->k, st, end,
+                    context->useNvfp4ScaleLookup,
+                    weight->numasNVFP4AllScalesFuseMagic);
         }
-
-        void Run() override {
-            const int tasks = context->TaskCount();
-            for (int id = firstTask; id < tasks; id = next->fetch_add(1, std::memory_order_relaxed)) {
-                RunTask(id);
-                if (pipeline) pipeline->Publish(id / context->chunksPerExpert);
-            }
-            if (!pipeline) return;
-            // All local gate tasks have been claimed. Only wait for the
-            // expert being consumed, never for work still in our own queue.
-            context = down;
-            pipeline->Consume(down->nid, down->TaskCount(), down->chunksPerExpert,
-                              [this](int id) { RunTask(id); });
+        if (!fullBlocks && context->useNvfp4Avx2 &&
+            context->inputDataType == DataType::BFLOAT16 &&
+            weight->GetDataType() ==
+                DataType::NVFP4_BLOCK_32_E8M0) {
+            fullBlocks =
+                FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+                    input, inputStride,
+                    weight->numasData[context->nid], weightStride,
+                    output, outputStride,
+                    rows, context->m, context->k, st, end);
         }
-    };
-
-    struct NumasMoeGemmSchedulerWorkspace {
-        std::vector<std::unique_ptr<std::atomic<int>>> next;
-        std::vector<MultiThreadNumasMoeGemmQueueOp> workers;
-        std::vector<int> workerThreadIds;
-    };
-
-    static void ScheduleNumasMoeGemmQueue(
-        std::vector<NumasMoeGemmQueueContext> &contexts,
-        const std::function<void()> *submitGpu = nullptr,
-        std::vector<NumasMoeGemmQueueContext> *down = nullptr
-    ) {
-        auto *pool = GetHostMoePool();
-        auto *numaConfig = GetNumaConfig();
-        static thread_local NumasMoeGemmSchedulerWorkspace workspace;
-        static thread_local VerifyPipeline pipeline;
-        if (down)
-            pipeline.Reset(numaConfig->numaCnt, contexts.front().groupedExperts->size(),
-                           contexts.front().chunksPerExpert);
-        workspace.next.resize(numaConfig->numaCnt);
-        auto &workers = workspace.workers;
-        auto &workerThreadIds = workspace.workerThreadIds;
-        workers.clear();
-        workerThreadIds.clear();
-        workers.reserve(numaConfig->threads);
-        workerThreadIds.reserve(numaConfig->threads);
-
-        for (int nid = 0; nid < numaConfig->numaCnt; nid++) {
-            auto &context = contexts[nid];
-            const auto &nodeThreads =
-                numaConfig->numaToCpuDict[nid];
-            int workerCount = std::min(
-                (int)nodeThreads.size(), context.TaskCount());
-            if (!workspace.next[nid]) {
-                workspace.next[nid] =
-                    std::make_unique<std::atomic<int>>(workerCount);
+        if (!fullBlocks) {
+            FastllmGemm(
+                rows, context->m, context->k,
+                input, inputStride,
+                weight->numasData[context->nid], weightStride,
+                output, outputStride, st, end,
+                context->inputDataType, weight->GetDataType(),
+                DataType::FLOAT32);
+        }
+        if (!context->routeSlots) return;
+        const int base = context->nid * context->kPer;
+        for (int r = 0; r < rows; ++r) {
+            const size_t row = rowOffset + r;
+            const int slot = context->routeSlots[row];
+            const float *src = context->outputData + row * context->k;
+            if (context->routeScores) {
+                // Complete gate/up pairs and FP8 blocks belong to one
+                // worker. Preserve decode's clamp, score and BF16 order.
+                const int inter = context->k / 2;
+                MultiThreadDeepSeekV4NumasDownPrepareOp prepare(
+                    src, nullptr, context->downInput + row * inter * sizeof(uint16_t),
+                    BFLOAT16, (base + st) / 2, (base + end) / 2, true,
+                    context->routeScores[slot], context->swigluLimit, true, 32);
+                prepare.Run();
             } else {
-                workspace.next[nid]->store(
-                    workerCount, std::memory_order_relaxed);
+                float *dst = context->routeOutput + size_t(slot) * context->k;
+                for (int j = base + st; j < base + end; ++j)
+                    dst[j] = RoundFloat32ToBFloat16RNE(src[j]);
             }
-            for (int i = 0; i < workerCount; i++) {
-                workers.emplace_back(
-                    &context, workspace.next[nid].get(), i);
-                if (down) {
-                    workers.back().pipeline = &pipeline;
-                    workers.back().down = &(*down)[nid];
-                }
-                workerThreadIds.push_back(nodeThreads[i].first);
-            }
-        }
-
-        for (int i = 0; i < (int)workers.size(); i++) {
-            pool->PushOp(workerThreadIds[i], &workers[i]);
-        }
-        try {
-            if (submitGpu) (*submitGpu)();
-        } catch (...) {
-            for (int id : workerThreadIds) pool->Wait(id);
-            throw;
-        }
-        for (int i = 0; i < (int)workers.size(); i++) {
-            pool->Wait(workerThreadIds[i]);
         }
     }
 
@@ -8297,10 +8055,7 @@ namespace fastllm {
         // round/store the result with the existing parallel workers.
         const int quantizedPrepareBlock = enableDeepSeekV4LargeFast ?
             DeepSeekV4QuantizedPrepareBlock(downInputDataType, interDim, activationQuantBlock) : 0;
-        if (block32Queue) {
-            stride = 208;
-            if (fusedScored) stride -= stride % gateBlock;
-        }
+        if (block32Queue) stride = Block32ColumnsPerTask(fusedScored ? gateBlock : 1);
         const bool useDeepSeekV4PostOps = useDeepSeekV4LargeFast || quantizedPrepareBlock;
         const bool clampedGGUF = !deepSeekV4Mode && swigluLimit > 0.f && !weights[0] &&
             weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT;
@@ -8433,7 +8188,7 @@ namespace fastllm {
         // Defer dispatch until both sets of shards have been validated.
         // Keep the two-pass path for callbacks, other formats and large batches.
         const bool pipeline = fusedScored && !submitGpu && !fp8EagerMode &&
-            VerifyPipeline::Fits(numaConfig->numaCnt, groupedGemmExperts.size()) &&
+            FitsVerifyPipeline(numaConfig->numaCnt, groupedGemmExperts.size()) &&
             std::all_of(numaConfig->numaToCpuDict.begin(), numaConfig->numaToCpuDict.end(),
                         [](const auto &cpus) { return !cpus.empty(); });
         std::vector<NumasMoeGemmQueueContext> gateContexts;

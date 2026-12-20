@@ -140,28 +140,7 @@ public:
         return selected;
     }
 
-    // In a grouped verifier both branches reuse an expert's weights across
-    // rows. The staged branch waits for the complete upload, not one record
-    // at a time. It runs in parallel with CPU and resident work.
-    int SelectGroupedMisses(int misses, int hits, int capacity, bool probe) const {
-        const int limit = std::min(capacity, misses);
-        if (limit <= 0) return 0;
-        if (!cpuExpert.initialized) return misses > 1 ? 1 : 0;
-        if (!copiedExpert.initialized || !stagedExpert.initialized) return 1;
-        const double resident = hits * residentExpert.us;
-        const double staged = copiedExpert.us + stagedExpert.us;
-        double best = std::max(resident, misses * cpuExpert.us);
-        int selected = 0;
-        for (int n = 1; n <= limit; ++n) {
-            const double cost = std::max({resident, (misses - n) * cpuExpert.us, n * staged});
-            if (cost < best * .97) { best = cost; selected = n; }
-        }
-        if (probe) {
-            if (!selected) return 1;
-            if (selected == misses) return selected - 1;
-        }
-        return selected;
-    }
+    int SelectGroupedMisses(int misses, int hits, int capacity, bool probe) const;
 
     // routeCounts describes reuse of each unique missed expert in a verifier.
     // Copies are charged once per expert; CPU/GPU arithmetic once per route.
