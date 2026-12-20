@@ -7362,18 +7362,24 @@ namespace fastllm {
             rope_scaling_mscale_all_dim = rope_scaling_mscale;
         }
 
-        // 预计算 RoPE：主分支 (rope_theta) + compress 分支 (compress_rope_theta)
-        auto pair = this->UpdateRotaryPosEmb(rope_base, rope_factor);
-        sinData.ToDevice(DataDevice::CPU);
-        cosData.ToDevice(DataDevice::CPU);
-        sinData.CopyFrom(Data(DataType::FLOAT32, { (int)this->sin.size(), (int)this->sin[0].size() }, pair.first));
-        cosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->cos.size(), (int)this->cos[0].size() }, pair.second));
+        // V4.1 constructs window/compressed phases from V41RopeParams.
+        // Neither its target nor its draft reads V4's dense host tables;
+        // building both at the checkpoint's 1M positions also duplicates
+        // every row into two more flat buffers. Vision has its own grid.
+        if (model_type != "deepseek_v41") {
+            // 预计算 RoPE：主分支 (rope_theta) + compress 分支 (compress_rope_theta)
+            auto pair = this->UpdateRotaryPosEmb(rope_base, rope_factor);
+            sinData.ToDevice(DataDevice::CPU);
+            cosData.ToDevice(DataDevice::CPU);
+            sinData.CopyFrom(Data(DataType::FLOAT32, { (int)this->sin.size(), (int)this->sin[0].size() }, pair.first));
+            cosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->cos.size(), (int)this->cos[0].size() }, pair.second));
 
-        auto cpair = this->UpdateCompressRotaryPosEmb(compress_rope_theta, rope_factor);
-        compressSinData.ToDevice(DataDevice::CPU);
-        compressCosData.ToDevice(DataDevice::CPU);
-        compressSinData.CopyFrom(Data(DataType::FLOAT32, { (int)this->compressSin.size(), (int)this->compressSin[0].size() }, cpair.first));
-        compressCosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->compressCos.size(), (int)this->compressCos[0].size() }, cpair.second));
+            auto cpair = this->UpdateCompressRotaryPosEmb(compress_rope_theta, rope_factor);
+            compressSinData.ToDevice(DataDevice::CPU);
+            compressCosData.ToDevice(DataDevice::CPU);
+            compressSinData.CopyFrom(Data(DataType::FLOAT32, { (int)this->compressSin.size(), (int)this->compressSin[0].size() }, cpair.first));
+            compressCosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->compressCos.size(), (int)this->compressCos[0].size() }, cpair.second));
+        }
 
         // -------- 注册 expert merge / 特殊层（与 V2 类似，用 V4 的命名） --------
         bool tensorParallelLoad = EnvFlagEnabled("FASTLLM_TP");
