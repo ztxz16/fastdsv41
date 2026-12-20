@@ -27,6 +27,7 @@ modified engine/src/devices/numas/numasdevice.cpp
 added engine/src/dsv41_cuda_guard.cpp
 added engine/src/dsv41_io.cpp
 added engine/src/dsv41_memory.cpp
+modified engine/src/fastllm.cpp
 modified engine/src/model.cpp
 modified engine/src/models/deepseekv41-full-graph.inc
 modified engine/src/models/deepseekv41.cpp

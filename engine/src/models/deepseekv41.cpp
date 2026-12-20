@@ -644,10 +644,6 @@ namespace fastllm {
             return false;
         }
 
-#ifdef USE_CUDA
-
-#endif
-
         void V41EngramApply(Data &hidden, const Data &kv, Data &qWeight, Data &kWeight,
                             const Data *mask, float eps) {
             DataDict datas = {
@@ -658,10 +654,6 @@ namespace fastllm {
             }
             V41Executor().Run("DeepSeekV41EngramApply", datas, {{"eps", eps}}, {});
         }
-
-#ifdef USE_CUDA
-
-#endif
 
         void V41RotaryQuant(Data &x, const V41RopeParams &rope, int startPos, int posStep,
                             bool inverse, int quantMode, int quantBlock, int quantDim = -1) {
@@ -1385,7 +1377,6 @@ namespace fastllm {
     DeepSeekV41Model::~DeepSeekV41Model() {
         ShutdownRuntime();
         ReleaseRetiredStates();
-        DsparkReportStats();
         // Request-owned draft children borrow their MoE cache owner. Retire
         // those graphs before releasing the caches, including both state keys.
         {
@@ -3981,12 +3972,11 @@ namespace fastllm {
             // A full request count is not a full verification shape: a fresh
             // or restored request can have only its anchor while its neighbors
             // already own drafts. Keep those rows out of the steady verifier.
-            const char *forced = std::getenv("FASTLLM_DSPARK_FORCE_DRAFTS");
             fullProposal.reserve(batch);
             for (const auto &s : segments) {
                 const int id = cpuIds.dataType == FLOAT32 ? int(reinterpret_cast<const float*>(cpuIds.cpuData)[s.offset])
                     : reinterpret_cast<const int32_t*>(cpuIds.cpuData)[s.offset];
-                fullProposal.push_back((!forced || !*forced) && DsparkHasFullVerifyInput(s, id));
+                fullProposal.push_back(DsparkHasFullVerifyInput(s, id));
             }
             // A restored or collocated request can have a different owner
             // layout. Never admit an unwarmed target width on that basis.
@@ -5461,8 +5451,6 @@ namespace fastllm {
 #ifdef USE_CUDA
                     if (!lookahead && !f.pipeline && !f.prefill && v41AttentionParallel && v41AttentionDP == 8)
                         f.engramPrefetch->pool = v41AttentionParallel->engramPool;
-#endif
-#ifdef USE_CUDA
                     f.engramPrefetch->compact = executionMode == ExecutionMode::Hybrid &&
                         !tp && single && !f.pipeline && !f.prefill && !f.hasImageTokens &&
                         !f.graphActive && !f.dumpDebug && !V41ReferenceMathEnabled() &&

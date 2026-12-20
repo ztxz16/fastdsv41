@@ -16,9 +16,6 @@ static void env(const char* key, const std::string& x) {
 Runtime::Runtime(Options options): o(std::move(options)) {
     const auto start = Clock::now();
     env("FASTLLM_CUDA_TRITON", "0");
-    env("FT_THREADS", std::to_string(o.threads));
-    env("FASTLLM_PREFIX_CACHE", o.history ? "1" : "0");
-    env("FASTLLM_ACTIVATE_NUMA", o.gpu ? "OFF" : "ON");
     env("FASTLLM_EXECUTION_MODE", o.gpu ? "gpu" : "hybrid");
     env("FASTLLM_EP", std::to_string(o.ep));
     env("FASTLLM_DSPARK_TOKENS", std::to_string(o.dspark));
@@ -26,7 +23,6 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     env("FASTLLM_DSPARK_GPU_RESIDENT", o.dspark && !o.gpu ? "1" : "0");
     env("FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY", o.fast ? "1" : "0");
     env("FASTLLM_MOE_EXCHANGE", o.exchange);
-    env("FASTLLM_CUDA_GRAPH", o.graph ? "1" : "0");
     SetCudaGraph(o.graph);
     // Sharding every expert across TP ranks can exhaust CUDA allocation
     // resources long before VRAM is full. Pack small weights by layer.

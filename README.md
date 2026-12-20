@@ -61,6 +61,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$BIN" "$M" --gpu --tp 8 --dp 8 --ep 8 \
 
 每次生成输出一行 `RESULT {…}`，包含文本和 token ID；勿把原始日志公开。`--repeat N` 重复整组。`--warm FILE` 在内置预热后、封池前逐条预跑并记录 `WARM`；开 `--history` 时此步骤也可以填充前缀缓存。`READY` 不包括额外热身与内存预留，真正可用的标记是 `SEALED`，HTTP 等待 `API`。
 
+推测解码统计直接取每次请求的计数差：`verify` 是有候选的校验轮数，`draft` 是送入校验的候选数，`accepted` 是接受数。汇总接受率用 Σaccepted / Σdraft；没有候选时不计算。运行不再需要额外的统计环境变量。
+
 ## 3. 本地 API
 
 ```bash

@@ -32,7 +32,6 @@
 #include "deepseekv4.h"
 #include "parallel/model.h"
 
-#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -121,7 +120,6 @@ namespace fastllm {
         int anchorPos = -1;
         // 已经校验通过、等待调度器逐个取走的 token：(期望的输入 token, 应返回的 token)
         std::deque<std::pair<int, int> > pending;
-        uint64_t rounds = 0, proposed = 0, accepted = 0;
         std::shared_ptr<DeepSeekV41BatchProposal> batchProposal;
         int proposalRow = -1;
     };
@@ -676,10 +674,6 @@ namespace fastllm {
                                     const std::vector<GenerationConfig> &configs);
         std::vector<char> v41IsDsparkTarget;  // [block_cnt]
         std::vector<std::vector<Data*> > v41DsparkMoeWeights, v41DsparkMoeBiass;
-        std::atomic<long long> v41DsparkRounds{0};
-        std::atomic<long long> v41DsparkProposedTokens{0};
-        std::atomic<long long> v41DsparkAcceptedTokens{0};
-        std::atomic<long long> v41DsparkVerifyRounds{0};
 
         void InitDsparkParams();
         void ApplyDsparkDevice(bool targetComplete = false);
@@ -730,7 +724,6 @@ namespace fastllm {
                            const std::vector<int> &validRows, std::vector<int> &tokens,
                            std::vector<float> &confidence, const GenerationConfig &config, bool deferGreedy = false);
         void DsparkBuildMoeWeights();
-        void DsparkReportStats();
 
         void LoadEngramMeta();
         void BuildEngramPrimes();

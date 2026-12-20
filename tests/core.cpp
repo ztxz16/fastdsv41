@@ -37,6 +37,15 @@ int main() {
     reject([] { void *(*volatile f)(size_t)=malloc; (void)f(1); });
     reject([] { void *volatile p=::operator new(128u<<20); (void)p; });
     dsv41::seal();
+    // CLI and API use the same counters; no diagnostics or heap required.
+    const auto before=dsv41::snapshot();
+    dsv41::record(5,0);
+    dsv41::record(3,2);
+    dsv41::record(5,5);
+    const auto after=dsv41::snapshot();
+    assert(after.rounds-before.rounds==3 && after.draft-before.draft==13 &&
+           after.accepted-before.accepted==7);
+
     auto *a=::operator new((2u<<20)-16);
     auto *b=::operator new((3u<<20)-16);
     auto *c=::operator new((1u<<20)-16);

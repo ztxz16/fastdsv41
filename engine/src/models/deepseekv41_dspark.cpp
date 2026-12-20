@@ -68,12 +68,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <exception>
 #include <limits>
 #include <mutex>
-#include <sstream>
 
 namespace fastllm {
     // Per-request inputs and outputs have stable addresses. Temporary tensors
@@ -340,7 +338,6 @@ namespace fastllm {
         ClearProposal();
         pending.clear();
         adaptiveWindow.reset();
-        rounds = proposed = accepted = 0;
         // Retain storage, not validity: only the freshly filled prefix can be
         // attended, and proposalProbs is unreadable until a new draft publishes q.
     }
@@ -537,8 +534,6 @@ namespace fastllm {
             return *((Executor*)GetExecutor());
         }
 
-
-
 #ifdef USE_CUDA
         bool DsDraftGraphEnabled() {
             const auto &env = GetFastllmEnv();
@@ -586,7 +581,6 @@ namespace fastllm {
                 {"post", &post}, {"comb", &comb}, {"output", &output}}, {}, {});
         }
 
-
         void DsHcApplyPreNorm(const Data &input, const Data &pre, Data &normWeight,
                              float eps, Data &scratch, Data &output, bool retainHidden = false) {
 #ifdef USE_CUDA
@@ -618,8 +612,6 @@ namespace fastllm {
             DsHcApplyPreNorm(input, previousPre, normWeight, normEps, scratch, output);
             return false;
         }
-
-
 
         void DsRotaryQuant(Data &x, const V41RopeParams &rope, int startPos, int posStep,
                            bool inverse, int quantMode, int quantBlock, int quantDim = -1,
@@ -682,408 +674,9 @@ namespace fastllm {
             return x >= 0.0f ? 1.0f / (1.0f + std::exp(-x)) : std::exp(x) / (1.0f + std::exp(x));
         }
 
-        // ---------------- 接受率与分段计时 ----------------
-        // FASTLLM_DSPARK_STATS 默认 1，打印总体及逐位置接受率；=0 关闭，=2 打印详细统计及逐轮耗时。
-        // FASTLLM_DSPARK_STATS_EVERY=N 控制中途汇总的频率（默认 32，0 表示只在退出时打印）。
-        //
-        // 草稿阶段（三个草稿层 + markov head + confidence head）与校验阶段分开计时。
-        // 草稿层的路由专家跑在 moe_device 上：放 cpu / numa 时是同步的，计时准确；
-        // 注意力等 GPU 上的部分是异步下发的，要拿到真实耗时需要同时设 FASTLLM_CUDA_SYNC=1，
-        // 否则这些项只反映 kernel launch 的时间。
-        //
-        // "校验前向"与"普通单 token 前向"分别累计，两者之差就是多校验 N 个候选的边际代价；
-        // 路由专家在 CPU 上时代价与"选中专家的权重字节数"成正比而不是与 token 数成正比，
-        // 所以这个差值通常远小于 N 倍。
-
         double DsNowMs() {
             return std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now().time_since_epoch()).count();
-        }
-
-        struct DsparkStat {
-            uint64_t verifyRounds = 0;      // 带候选的校验前向
-            uint64_t plainRounds = 0;       // 没有候选的单 token 前向（dspark 已开启）
-            uint64_t pendingHits = 0;       // 直接从待发队列出队、完全没有前向的轮
-            uint64_t proposed = 0;          // 实际参与校验的候选数
-            uint64_t accepted = 0;
-            uint64_t generatedByDraft = 0;  // 由草稿模型产出、还没经过置信度筛选的候选数
-            std::vector<uint64_t> verifyOfferHist;
-            std::vector<uint64_t> acceptHist;   // 接受长度 0..blockSize
-            std::vector<uint64_t> offerHist;    // 置信度截断后送去校验的候选数 0..blockSize
-            uint64_t noProposal = 0;        // 该轮没有可用候选（还没生成 / 锚点不匹配）
-            double verifyForward = 0.0, plainForward = 0.0, commit = 0.0;
-            double draftTotal = 0.0, draftLayers = 0.0;
-            double draftHead = 0.0, draftMarkov = 0.0, draftConf = 0.0;
-            double draftMarkovBias = 0.0, draftMarkovArgmax = 0.0;
-            uint64_t draftMarkovFused = 0;
-            uint64_t draftCalls = 0;        // 草稿前向批数，独立请求回退按一请求一批统计
-            double contextMs = 0.0;         // 按请求更新草稿滑窗；前向与采样按兼容请求合批统计
-            uint64_t contextCalls = 0;
-        };
-
-        // DsparkRunDraft 记录当前批的分段耗时，由 DsparkGenerateDrafts 汇总。
-        struct DsDraftTiming {
-            double layers = 0.0, head = 0.0, markov = 0.0, conf = 0.0;
-            // markov 内部再拆：bias 是 embed + [vocab, rank] 投影，argmax 含 TopK 与同步回主机。
-            // 后者每个位置一次，block_size 个位置就是 block_size 次设备同步。
-            double markovBias = 0.0, markovArgmax = 0.0;
-            bool markovFused = false;      // 走了融合 kernel（此时不再拆投影 / argmax）
-            void Reset() {
-                layers = head = markov = conf = markovBias = markovArgmax = 0.0;
-                markovFused = false;
-            }
-        };
-
-        DsDraftTiming &DsDraftTimingSlot() {
-            static thread_local DsDraftTiming timing;
-            return timing;
-        }
-
-        struct DsparkProfiler {
-            int level = 1;
-            uint64_t reportEvery = 32;
-            std::mutex mutex;
-            DsparkStat stat;
-            uint64_t sinceReport = 0;
-            int blockSize = 0;
-            // 头几轮包含 CUDA context、显存池、权重量化缓存的一次性开销，
-            // 会把均值拉得没法看（实测第一次 decode 比稳态慢一个数量级），默认跳过。
-            uint64_t warmupLeft = 3;
-            uint64_t warmupSkipped = 0;
-
-            DsparkProfiler() {
-                const char *v = std::getenv("FASTLLM_DSPARK_STATS");
-                if (v != nullptr && v[0] != '\0') {
-                    level = strcmp(v, "0") == 0 ? 0 : std::max(1, atoi(v));
-                }
-                const char *e = std::getenv("FASTLLM_DSPARK_STATS_EVERY");
-                if (e != nullptr && e[0] != '\0') {
-                    long long n = atoll(e);
-                    reportEvery = n > 0 ? (uint64_t)n : 0;
-                }
-                const char *w = std::getenv("FASTLLM_DSPARK_STATS_WARMUP");
-                if (w != nullptr && w[0] != '\0') {
-                    long long n = atoll(w);
-                    warmupLeft = n > 0 ? (uint64_t)n : 0;
-                }
-            }
-
-            // 调用方已经持有 mutex
-            bool WarmedLocked() const { return warmupLeft == 0; }
-
-            ~DsparkProfiler() {
-                if (level > 0) {
-                    Report("汇总");
-                }
-            }
-
-            bool On() const { return level > 0; }
-
-            void SetBlockSize(int n) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (blockSize != n) {
-                    blockSize = n;
-                    stat.acceptHist.assign((size_t)n + 1, 0);
-                    stat.verifyOfferHist.assign((size_t)n + 1, 0);
-                    stat.offerHist.assign((size_t)n + 1, 0);
-                }
-            }
-
-            void AddPendingHit() {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (!WarmedLocked()) {
-                    return;
-                }
-                stat.pendingHits++;
-            }
-
-            void AddNoProposal() {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (!WarmedLocked()) {
-                    return;
-                }
-                stat.noProposal++;
-            }
-
-            // 草稿模型产出了 generated 个候选，置信度筛选后送去校验 offered 个
-            void AddProposal(int generated, int offered) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (!WarmedLocked()) {
-                    return;
-                }
-                stat.generatedByDraft += (uint64_t)generated;
-                if (offered >= 0 && offered < (int)stat.offerHist.size()) {
-                    stat.offerHist[offered]++;
-                }
-            }
-
-            void AddDraft(double total, const DsDraftTiming &parts) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (!WarmedLocked()) {
-                    return;
-                }
-                stat.draftCalls++;
-                stat.draftTotal += total;
-                stat.draftLayers += parts.layers;
-                stat.draftHead += parts.head;
-                stat.draftMarkov += parts.markov;
-                stat.draftMarkovBias += parts.markovBias;
-                stat.draftMarkovArgmax += parts.markovArgmax;
-                stat.draftMarkovFused += parts.markovFused ? 1 : 0;
-                stat.draftConf += parts.conf;
-            }
-
-            void AddContext(double ms) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (!WarmedLocked()) {
-                    return;
-                }
-                stat.contextCalls++;
-                stat.contextMs += ms;
-            }
-
-            void AddPlainForward(double ms) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (warmupLeft > 0) {
-                    warmupLeft--;
-                    warmupSkipped++;
-                    return;
-                }
-                stat.plainRounds++;
-                stat.plainForward += ms;
-            }
-
-            void AddVerify(int drafts, int accepted, double forwardMs, double commitMs) {
-                if (level == 0) {
-                    return;
-                }
-                std::lock_guard<std::mutex> guard(mutex);
-                if (warmupLeft > 0) {
-                    warmupLeft--;
-                    warmupSkipped++;
-                    return;
-                }
-                stat.verifyRounds++;
-                if (drafts >= 0 && drafts < (int)stat.verifyOfferHist.size()) ++stat.verifyOfferHist[drafts];
-                stat.proposed += (uint64_t)drafts;
-                stat.accepted += (uint64_t)accepted;
-                stat.verifyForward += forwardMs;
-                stat.commit += commitMs;
-                if (accepted >= 0 && accepted < (int)stat.acceptHist.size()) {
-                    stat.acceptHist[accepted]++;
-                }
-                if (level >= 2) {
-                    printf("[DSpark] round %llu：候选 %d 接受 %d，校验前向 %.3f ms，回滚 %.3f ms\n",
-                           (unsigned long long)stat.verifyRounds, drafts, accepted, forwardMs, commitMs);
-                    fflush(stdout);
-                }
-                if (reportEvery > 0 && ++sinceReport >= reportEvery) {
-                    sinceReport = 0;
-                    ReportLocked("进行中");
-                }
-            }
-
-            void Report(const char *tag) {
-                std::lock_guard<std::mutex> guard(mutex);
-                ReportLocked(tag);
-            }
-
-            void ReportLocked(const char *tag) {
-                const DsparkStat &s = stat;
-                if (s.verifyRounds == 0 && s.plainRounds == 0 && s.draftCalls == 0) {
-                    return;
-                }
-                if (level == 1) {
-                    printf("[DeepSeek-V4.1 DSpark] accept_rate=%.2f%% (%llu/%llu), pos_accept_rate=[",
-                           s.proposed > 0 ? 100.0 * (double)s.accepted / (double)s.proposed : 0.0,
-                           (unsigned long long)s.accepted, (unsigned long long)s.proposed);
-                    for (int i = 0; i < blockSize; ++i) {
-                        uint64_t attempts = 0, accepts = 0;
-                        for (int j = i + 1; j <= blockSize; ++j) {
-                            attempts += s.verifyOfferHist[j];
-                            accepts += s.acceptHist[j];
-                        }
-                        printf("%s%.2f%%", i == 0 ? "" : ", ",
-                               attempts ? 100.0 * (double)accepts / attempts : 0.0);
-                    }
-                    printf("].\n");
-                    fflush(stdout);
-                    return;
-                }
-                const double verify = (double)std::max<uint64_t>(s.verifyRounds, 1);
-                const double plain = (double)std::max<uint64_t>(s.plainRounds, 1);
-                const double draft = (double)std::max<uint64_t>(s.draftCalls, 1);
-                const uint64_t forwards = s.verifyRounds + s.plainRounds;
-                const uint64_t outputs = forwards + s.pendingHits;
-
-                printf("[DSpark %s] 前向 %llu 次（校验 %llu + 普通 %llu），出队 %llu，共产出 %llu 个 token"
-                       "；每次前向 %.3f 个 token（已跳过 %llu 轮预热）\n",
-                       tag, (unsigned long long)forwards, (unsigned long long)s.verifyRounds,
-                       (unsigned long long)s.plainRounds, (unsigned long long)s.pendingHits,
-                       (unsigned long long)outputs,
-                       forwards > 0 ? (double)outputs / (double)forwards : 0.0,
-                       (unsigned long long)warmupSkipped);
-
-                if (s.verifyRounds > 0) {
-                    printf("[DSpark %s] 候选 %llu 接受 %llu（接受率 %.1f%%），平均每轮接受 %.2f 个"
-                           "；草稿产出 %llu 个候选，置信度筛掉 %.1f%%\n",
-                           tag, (unsigned long long)s.proposed, (unsigned long long)s.accepted,
-                           s.proposed > 0 ? 100.0 * (double)s.accepted / (double)s.proposed : 0.0,
-                           (double)s.accepted / verify,
-                           (unsigned long long)s.generatedByDraft,
-                           s.generatedByDraft > 0 ?
-                               100.0 * (double)(s.generatedByDraft - s.proposed) / (double)s.generatedByDraft : 0.0);
-                    PrintHist(tag, "接受长度", s.acceptHist, s.verifyRounds);
-                }
-                if (!s.offerHist.empty()) {
-                    uint64_t total = 0;
-                    for (uint64_t v : s.offerHist) {
-                        total += v;
-                    }
-                    if (total > 0) {
-                        PrintHist(tag, "送检候选数", s.offerHist, total);
-                    }
-                }
-                if (s.noProposal > 0) {
-                    printf("[DSpark %s] 没有可用候选的轮次 %llu\n", tag, (unsigned long long)s.noProposal);
-                }
-
-                printf("[DSpark %s] 每次前向：校验 %.3f ms（%llu 次）/ 普通 %.3f ms（%llu 次），"
-                       "差 %.3f ms；回滚 %.3f ms\n",
-                       tag, s.verifyForward / verify, (unsigned long long)s.verifyRounds,
-                       s.plainForward / plain, (unsigned long long)s.plainRounds,
-                       s.verifyRounds > 0 && s.plainRounds > 0 ?
-                           s.verifyForward / verify - s.plainForward / plain : 0.0,
-                       s.commit / verify);
-                printf("[DSpark %s] 每批草稿 %.3f ms（三层 %.3f + head %.3f + markov %.3f"
-                       " + confidence %.3f；%llu 批）\n",
-                       tag, s.draftTotal / draft, s.draftLayers / draft,
-                       s.draftHead / draft, s.draftMarkov / draft, s.draftConf / draft,
-                       (unsigned long long)s.draftCalls);
-                if (s.draftCalls > 0 && s.draftMarkovFused == s.draftCalls) {
-                    printf("[DSpark %s] 其中 markov %.3f ms（融合 kernel，%d 个位置的链留在设备上，"
-                           "主机只取回一次）\n", tag, s.draftMarkov / draft, blockSize);
-                } else {
-                    printf("[DSpark %s] 其中 markov %.3f ms = 投影 %.3f + argmax/同步 %.3f"
-                           "（%d 个位置逐位置串行，融合 kernel 用上 %llu / %llu 次）\n",
-                           tag, s.draftMarkov / draft, s.draftMarkovBias / draft,
-                           s.draftMarkovArgmax / draft, blockSize,
-                           (unsigned long long)s.draftMarkovFused, (unsigned long long)s.draftCalls);
-                }
-                if (s.contextCalls > 0) {
-                    printf("[DSpark %s] 草稿滑窗更新（按请求）%llu 次，每次 %.3f ms\n",
-                           tag, (unsigned long long)s.contextCalls,
-                           s.contextMs / (double)s.contextCalls);
-                }
-                // 每产出一个 token 的实际开销：目标前向 + 草稿 + 回滚
-                const double totalMs = s.verifyForward + s.plainForward + s.draftTotal + s.contextMs + s.commit;
-                if (outputs > 0) {
-                    printf("[DSpark %s] 每个输出 token 合计 %.3f ms（目标前向 %.3f + 草稿 %.3f + 回滚 %.3f）\n",
-                           tag, totalMs / (double)outputs,
-                           (s.verifyForward + s.plainForward) / (double)outputs,
-                           (s.draftTotal + s.contextMs) / (double)outputs,
-                           s.commit / (double)outputs);
-                }
-                fflush(stdout);
-            }
-
-            static void PrintHist(const char *tag, const char *name,
-                                  const std::vector<uint64_t> &hist, uint64_t total) {
-                if (hist.empty() || total == 0) {
-                    return;
-                }
-                std::string line;
-                char buffer[64];
-                for (size_t i = 0; i < hist.size(); i++) {
-                    snprintf(buffer, sizeof(buffer), "%s%d:%llu(%.0f%%)", i == 0 ? "" : " ",
-                             (int)i, (unsigned long long)hist[i], 100.0 * (double)hist[i] / (double)total);
-                    line += buffer;
-                }
-                printf("[DSpark %s] %s分布 %s\n", tag, name, line.c_str());
-            }
-        };
-
-        DsparkProfiler &DsProfiler() {
-            static DsparkProfiler profiler;
-            return profiler;
-        }
-
-        // 计时开销可以忽略，但关掉统计时连时钟都不读
-        inline double DsTick() {
-            return DsProfiler().On() ? DsNowMs() : 0.0;
-        }
-
-        inline double DsElapsed(double start) {
-            return DsProfiler().On() ? DsNowMs() - start : 0.0;
-        }
-
-        // ---- 测试用的调试钩子 ----
-        // FASTLLM_DSPARK_FORCE_DRAFTS：每行一组候选 token（空格分隔），按顺序替换模型
-        //   自己产生的候选，用来构造"接受 0 个 / 接受一部分 / 全部接受"三种回滚场景。
-        // FASTLLM_DSPARK_STATS_FILE：每轮校验追加一行 "round drafts accepted"。
-        struct DsForcedDrafts {
-            std::vector<std::vector<int> > lines;
-            size_t cursor = 0;
-            bool loaded = false;
-            std::mutex locker;
-        };
-
-        DsForcedDrafts &DsForced() {
-            static DsForcedDrafts forced;
-            return forced;
-        }
-
-        bool DsNextForcedDrafts(std::vector<int> &out) {
-            DsForcedDrafts &forced = DsForced();
-            std::lock_guard<std::mutex> guard(forced.locker);
-            if (!forced.loaded) {
-                forced.loaded = true;
-                const char *path = std::getenv("FASTLLM_DSPARK_FORCE_DRAFTS");
-                if (path != nullptr && path[0] != '\0') {
-                    std::ifstream file(path);
-                    std::string line;
-                    while (std::getline(file, line)) {
-                        std::istringstream stream(line);
-                        std::vector<int> row;
-                        int value = 0;
-                        while (stream >> value) {
-                            row.push_back(value);
-                        }
-                        if (!row.empty()) {
-                            forced.lines.push_back(row);
-                        }
-                    }
-                    printf("[Fastllm] DeepSeek-V4.1 DSpark: loaded %d forced draft rows from %s\n",
-                           (int)forced.lines.size(), path);
-                    fflush(stdout);
-                }
-            }
-            if (forced.cursor >= forced.lines.size()) {
-                return false;
-            }
-            out = forced.lines[forced.cursor++];
-            return true;
         }
 
         std::vector<int> DsReadIds(const Data &data) {
@@ -1245,7 +838,6 @@ namespace fastllm {
             this->cantQuantLinears.insert(pre + ".attn.wo_a.weight");
             this->cantQuantLinears.insert(pre + ".ffn.gate.weight");
         }
-        DsProfiler().SetBlockSize(v41DsparkTokens);
         printf("[Fastllm] DeepSeek-V4.1 DSpark: %d draft layers, trained block %d, draft block %d (verifying %d), "
                "%d experts (top-%d), target layers = [", v41DsparkLayers, trainedBlockSize, v41DsparkBlockSize,
                v41DsparkTokens, v41DsparkExperts, v41DsparkTopk);
@@ -1877,7 +1469,6 @@ namespace fastllm {
         if (previousToken == pending.front().first) {
             const int token = pending.front().second;
             pending.pop_front();
-            DsProfiler().AddPendingHit();
             return token;
         }
         // 不匹配：丢弃剩余的已校验 token，退回普通解码。缓存里多出来的 token
@@ -2043,26 +1634,22 @@ namespace fastllm {
         }
 #endif
         if (!state.dspark || state.dspark->disabled || state.dspark->drafts.empty()) {
-            DsProfiler().AddNoProposal();
             return 0;
         }
         DeepSeekV41DsparkState &dspark = *state.dspark;
         if (dspark.anchorPos != startPos || dspark.committed != startPos) {
             dspark.drafts.clear();
-            DsProfiler().AddNoProposal();
             return 0;
         }
         if (anchor != dspark.anchor) {
             dspark.drafts.clear();
-            DsProfiler().AddNoProposal();
             return 0;
         }
         // 置信度：conditional survival 低于阈值处截断本轮校验的候选数
-        const int generated = std::min((int)dspark.drafts.size(), v41DsparkTokens);
-        int count = generated;
+        int count = std::min((int)dspark.drafts.size(), v41DsparkTokens);
         // DSpark produces the whole block at once. Only shorten verification;
         // never resample the proposal or modify the target acceptance rule.
-        if (UseAdaptiveDspark() && !v41CudaGraphWarmingUp && !std::getenv("FASTLLM_DSPARK_FORCE_DRAFTS") &&
+        if (UseAdaptiveDspark() && !v41CudaGraphWarmingUp &&
             (int)dspark.confidence.size() >= count) {
             if (!dspark.adaptiveWindow) {
                 dspark.adaptiveWindow = std::make_shared<AdaptiveDraftWindow>();
@@ -2077,31 +1664,11 @@ namespace fastllm {
                 }
             }
         }
-        DsProfiler().AddProposal(generated, count);
         if (count <= 0) {
             dspark.drafts.clear();
             return 0;
         }
         drafts.assign(dspark.drafts.begin(), dspark.drafts.begin() + count);
-        {
-            // 测试钩子：用外部给定的候选替换模型的候选（构造指定的接受长度）
-            std::vector<int> forced;
-            if (DsNextForcedDrafts(forced)) {
-                if ((int)forced.size() > v41DsparkTokens) {
-                    forced.resize(v41DsparkTokens);
-                }
-                if (forced.empty()) {
-                    dspark.drafts.clear();
-                    return 0;
-                }
-                drafts = forced;
-                count = (int)forced.size();
-                // A forced test proposal is deterministic, hence its actual
-                // q is one-hot even when the request uses random sampling.
-                dspark.sampledProposal = false;
-                dspark.proposalTokens = forced;
-            }
-        }
         dspark.drafts.clear();
         return count;
     }
@@ -2268,8 +1835,7 @@ namespace fastllm {
             std::vector<float> tokens;
 #ifdef USE_CUDA
             const int proposalRows = FastllmV41OwnerVerifyRows;
-            const char *forced = std::getenv("FASTLLM_DSPARK_FORCE_DRAFTS");
-            const bool fullProposal = (!forced || !*forced) && v41DsparkTokens == proposalRows - 1 &&
+            const bool fullProposal = v41DsparkTokens == proposalRows - 1 &&
                 std::all_of(segments.begin(), segments.end(), [&](const auto &seg) {
                     const auto &ds = *seg.state->dspark;
                     const int64_t end = int64_t(seg.startPos) + proposalRows;
@@ -2333,7 +1899,6 @@ namespace fastllm {
                         auto *ids = reinterpret_cast<float *>(verifyIds.cpuData) + offset;
                         std::copy(scratch.draftTokens.begin(), scratch.draftTokens.end(), ids);
                     };
-                    DsProfiler().AddProposal(drafts, drafts);
                 } else
 #endif
                     drafts = DsparkBuildVerifyInput(*segment.state, anchor, segment.startPos, scratch.draftTokens);
@@ -2370,13 +1935,8 @@ namespace fastllm {
         auto window = v41DsparkAdaptive && verifyStep && numSegments == 1 && draftCounts[0] > 0 ?
             segments[0].state->dspark->adaptiveWindow : nullptr;
         const double roundStart = window ? DsNowMs() : 0.0;
-        const double forwardStart = DsTick();
         std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
                                                lastTokens, retLogits, samplingPastKeyValues);
-        const double forwardMs = DsElapsed(forwardStart);
-        if (numSegments == 1 && draftCounts[0] == 0 && originalSegments[0].seqlen == 1 && active[0])
-            DsProfiler().AddPlainForward(forwardMs);
-
         if (verifyStep) {
             ret.resize(numSegments);
             for (int i = 0; i < numSegments; ++i) {
@@ -2393,22 +1953,11 @@ namespace fastllm {
                 const int drafts = draftCounts[i], startPos = segments[i].startPos;
                 const int accepted = scratch.acceptedDrafts;
                 if (window) window->ObservePrefix(state.dspark->confidence, drafts, accepted);
-                const double commitStart = DsTick();
                 DsparkCommitPrefix(state, scratch, startPos, accepted + 1, drafts + 1);
-                const double commitMs = DsElapsed(commitStart);
-                if (drafts > 0) DsProfiler().AddVerify(drafts, accepted, forwardMs / numSegments, commitMs);
                 ret[i] = scratch.tokens[0];
                 for (int j = 1; j <= accepted; ++j)
                     state.dspark->pending.emplace_back(scratch.tokens[j - 1], scratch.tokens[j]);
-                if (drafts > 0) {
-                    v41DsparkVerifyRounds.fetch_add(1);
-                    v41DsparkProposedTokens.fetch_add(drafts);
-                    v41DsparkAcceptedTokens.fetch_add(accepted);
-                    dsv41::record(drafts, accepted);
-                    state.dspark->rounds++;
-                    state.dspark->proposed += drafts;
-                    state.dspark->accepted += accepted;
-                }
+                if (drafts > 0) dsv41::record(drafts, accepted);
             }
             std::vector<DeepSeekV41DsparkState*> draftStates;
             std::vector<int> draftAnchors;
@@ -2937,7 +2486,6 @@ namespace fastllm {
             dspark.filled = 0;
         }
 
-        const double advanceStart = DsTick();
         // Full verification joins every rank before sampling, and prefix
         // commit joins its worker streams before returning. The target's
         // hidden states are ready; do not also wait for cache admissions.
@@ -3075,9 +2623,6 @@ namespace fastllm {
 #endif
         dspark.committed = committed;
         dspark.filled = std::min(dspark.filled + rows, window_size);
-        const double mainMs = DsElapsed(advanceStart);
-
-        if (DsProfiler().On()) DsProfiler().AddContext(mainMs);
     }
 
     void DeepSeekV41Model::DsparkGenerateDrafts(const std::vector<DeepSeekV41DsparkState*> &states,
@@ -3109,8 +2654,6 @@ namespace fastllm {
             state.anchor = anchors[request]; state.anchorPos = state.committed;
         };
         for (const auto &group : groups) {
-            DsDraftTimingSlot().Reset();
-            const double begin = DsTick();
             bool completed = false;
 #ifdef USE_CUDA
             // SM120 DP can share a draft graph. Its immutable batch snapshot
@@ -3196,13 +2739,8 @@ namespace fastllm {
                 }
             }
 #endif
-            if (completed) {
-                if (DsProfiler().On()) DsProfiler().AddDraft(DsElapsed(begin), DsDraftTimingSlot());
-                continue;
-            }
+            if (completed) continue;
             for (int request : group) {
-                DsDraftTimingSlot().Reset();
-                const double requestBegin = DsTick();
                 auto &state = *states[request];
                 const int valid = std::min({state.filled, window_size, state.committed});
                 std::vector<int> tokens;
@@ -3210,7 +2748,6 @@ namespace fastllm {
                 DsparkRunDraft(state, {state.committed}, {anchors[request]}, {valid},
                                tokens, confidence, configs[request], states.size() == 1);
                 publish(request, tokens, confidence);
-                if (DsProfiler().On()) DsProfiler().AddDraft(DsElapsed(requestBegin), DsDraftTimingSlot());
             }
         }
     }
@@ -3552,7 +3089,6 @@ namespace fastllm {
             Data ffnInput, ffnOut, expertIndex, expertScore;
             Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
 
-            const double layersStart = DsTick();
             for (int stage = 0; stage < v41DsparkLayers; stage++) {
                 const std::string pre = "mtp." + std::to_string(stage);
                 const int layerId = std::max(0, block_cnt - v41DsparkLayers + stage);
@@ -3892,12 +3428,9 @@ namespace fastllm {
                 layerPreMix = &ffnPre;
             }
 
-            DsDraftTimingSlot().layers = DsElapsed(layersStart);
-
             DsHcApplyPreNorm(*curHidden, *layerPreMix, weight[last + ".norm.weight"],
                              rms_norm_eps, headHidden, normed, confidenceWeight != nullptr);
             // ---- head：mtp.<last>.norm + 共享 lm_head ----
-            const double headStart = DsTick();
             bool headProjected = false, shardedMarkov = false;
 #ifdef USE_CUDA
             // Sharded sampling retains an unfiltered proposal distribution.
@@ -3937,7 +3470,6 @@ namespace fastllm {
             }
             if (!shardedMarkov) ToDataType(logits, DataType::FLOAT32);
 
-            DsDraftTimingSlot().head = DsElapsed(headStart);
 #ifdef USE_CUDA
             if (graphState && !v41DsparkTpDevices.empty() && !draftHead) graphState->disabled = true;
             if (graphState && !shardedMarkov) {
@@ -3998,7 +3530,6 @@ namespace fastllm {
         //
         // CUDA 融合路径把串行 token 依赖留在设备上，每轮只回读一次。
         // 截断采样、工具约束及不支持的 dtype / 布局继续使用通用实现。
-        const double markovStart = DsTick();
         dspark.sampledProposal = randomDraft;
         const int markovRank = markovEmbedWeight.dims.size() == 2 ? markovEmbedWeight.dims[1]
                                                                   : v41DsparkMarkovRank;
@@ -4037,7 +3568,6 @@ namespace fastllm {
             for (int b = 0; b < batch; ++b)
                 std::copy_n(allTokens.begin() + b * (block + 1) + 1, block, tokens.begin() + b * block);
             fusedMarkov = true;
-            DsDraftTimingSlot().markovFused = true;
         }
         if (!fusedMarkov && fusedMarkovAllowed && logits.dataDevice == DataDevice::CUDA &&
             (!randomDraft || (sampledMarkov && graphMarkov))) {
@@ -4060,7 +3590,6 @@ namespace fastllm {
                 fusedMarkov = FastllmCudaDeepSeekV41MarkovChain(logits, markovEmbedWeight, markovHeadWeight,
                     anchorToken, block, tokens, markovAll);
             }
-            DsDraftTimingSlot().markovFused = fusedMarkov;
         }
 #endif
         if (!fusedMarkov) {
@@ -4070,7 +3599,6 @@ namespace fastllm {
             tokens.clear();
             tokens.reserve(block);
             for (int i = 0; i < block; i++) {
-                const double biasStart = DsTick();
                 Data ids(DataType::FLOAT32, {1, 1}, {(float)previous});
                 Data embedOut, bias, stepLogits;
                 EmbeddingDirect(ids, markovEmbedWeight, embedOut);
@@ -4080,8 +3608,6 @@ namespace fastllm {
                 Split(logits, 1, i, i + 1, stepLogits);
                 AddTo(stepLogits, bias);
                 DsparkMaskToolLogits(stepLogits, stepConfig, {});
-                DsDraftTimingSlot().markovBias += DsElapsed(biasStart);
-                const double argmaxStart = DsTick();
                 std::vector<int> best;
 #ifdef USE_CUDA
                 if (randomDraft) {
@@ -4100,7 +3626,6 @@ namespace fastllm {
                 {
                     best = DsArgmaxRows(stepLogits);
                 }
-                DsDraftTimingSlot().markovArgmax += DsElapsed(argmaxStart);
                 AssertInFastLLM(best.size() == 1, "DeepSeekV41 DSpark: draft sampling failed.");
                 previous = best[0];
                 tokens.push_back(previous);
@@ -4119,10 +3644,7 @@ namespace fastllm {
             markovAll.Reshape({1, block, markovRank});
         }
 
-        DsDraftTimingSlot().markov = DsElapsed(markovStart);
-
         // ---- confidence head：sigmoid(proj(cat(hidden, markov_embed))) ----
-        const double confStart = DsTick();
         confidence.assign(rows, 1.0f);
         if (confidenceWeight && markovAll.dims.size() == 3) {
             Data confLogits;
@@ -4146,22 +3668,6 @@ namespace fastllm {
                 confidence[i] = std::isfinite(p) ? p : 1.0f;
             }
         }
-        DsDraftTimingSlot().conf = DsElapsed(confStart);
         return true;
-    }
-
-    void DeepSeekV41Model::DsparkReportStats() {
-        const long long rounds = v41DsparkVerifyRounds.load();
-        if (rounds <= 0) {
-            return;
-        }
-        const long long proposed = v41DsparkProposedTokens.load();
-        const long long accepted = v41DsparkAcceptedTokens.load();
-        printf("[Fastllm] DeepSeek-V4.1 DSpark: %lld verify rounds, %lld / %lld drafts accepted "
-               "(%.1f%%), %.2f tokens per target forward.\n",
-               rounds, accepted, proposed,
-               proposed > 0 ? 100.0 * (double)accepted / (double)proposed : 0.0,
-               1.0 + (double)accepted / (double)rounds);
-        fflush(stdout);
     }
 }
