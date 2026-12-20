@@ -1,5 +1,8 @@
 # Extracted from the optimized 1214 CUDA build. All paths are source-relative.
 add_library(dsv41_engine SHARED
+    # Submit the longest nvcc compilations first on small Ninja pools.
+    src/devices/cuda/moe/fastllm-moe-gguf-cache.cu
+    src/devices/cuda/models/naive-n05-kernels.cu
     src/dsv41_io.cpp
     src/devices/verify_plan.cpp
     src/dsv41_capture.cpp
@@ -139,7 +142,6 @@ add_library(dsv41_engine SHARED
     src/devices/cuda/models/fastllm-deepseekv4-woa-deepgemm-sm120.cu
     src/devices/cuda/models/glm5-hybrid-prefill.cu
     src/devices/cuda/models/naive-n05-experts.cu
-    src/devices/cuda/models/naive-n05-kernels.cu
     src/devices/cuda/models/qwen4-fusion-backend.cpp
     src/devices/cuda/models/qwen4-fusion-kernels.cu
     src/devices/cuda/models/qwen4-hc-prefill-sm120.cu
@@ -156,7 +158,6 @@ add_library(dsv41_engine SHARED
     src/devices/cuda/moe/dsv41_grouped.cu
     src/devices/cuda/moe/fastllm-moe-deepgemm-sm120.cu
     src/devices/cuda/moe/fastllm-moe-fp8.cu
-    src/devices/cuda/moe/fastllm-moe-gguf-cache.cu
     src/devices/cuda/moe/fastllm-moe-mxfp4-sm120.cu
     src/devices/cuda/moe/fastllm-moe-v41-gguf.cu
     src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
@@ -240,9 +241,19 @@ target_link_libraries(dsv41_engine PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cud
 target_link_options(dsv41_engine PRIVATE -Wl,--gc-sections -Wl,--no-undefined)
 set_target_properties(dsv41_engine PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Shared LINKER_LANGUAGE CXX)
 set(ARCH "--generate-code=arch=compute_120f,code=[compute_120f,sm_120f]")
+# Opt in only on high-core-count builders. Do not reduce optimization
+# levels or drop CUDA backends to meet the incremental-build budget.
+option(DSV41_PARALLEL_NVCC "Split heavy SM120 compiles across additional CPU threads" OFF)
 get_target_property(all dsv41_engine SOURCES)
 foreach(src IN LISTS all)
     if(src MATCHES "[.]cu$")
+        if(DSV41_PARALLEL_NVCC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+            if(src MATCHES "/(fastllm-moe-gguf-cache|naive-n05-kernels|fastllm-gguf-t8-extended-iq2|fastllm-gguf-mmvq-k|fastllm-cuda)[.]cu$")
+                set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS "--split-compile=16")
+            elseif(src MATCHES "/(fastllm-(gguf-|linear-fp8|moe-|ggml-cuda)|exl3[.]cu|deepseekv41-kernels)")
+                set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS "--split-compile=4")
+            endif()
+        endif()
         if(src MATCHES "deepseekv41-(indexer|flashinfer)-sm120")
             set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS "--generate-code=arch=compute_120a,code=sm_120a")
         else()
