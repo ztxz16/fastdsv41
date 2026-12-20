@@ -40,6 +40,16 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     if (!o.gpu) {
         SetLayeredMoeDeviceMap({{"numa",1}});
         SetMoeDeviceLayers(o.layers);
+        // A verifier sees several consecutive tokens at once. Adapt to
+        // changes of subject quickly, but require a larger heat margin
+        // to avoid replacing a resident expert on a single extra hit.
+        if (o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
+            o.path.find(".gguf") == std::string::npos) {
+            MoeCacheConfig cache;
+            cache.halfLife = 16;
+            cache.replacementMargin = 2;
+            SetMoeCacheConfig(cache);
+        }
         SetMoeCudaCacheBytes(uint64_t(o.cache)<<30);
         for(size_t i=0;i<o.perRank.size();++i)
             SetMoeCudaCacheDeviceBytes(int(i),uint64_t(o.perRank[i])<<30);
