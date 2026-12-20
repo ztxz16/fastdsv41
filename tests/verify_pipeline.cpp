@@ -1,0 +1,50 @@
+#include "devices/numas/verify_pipeline.h"
+
+#include <cassert>
+#include <thread>
+#include <vector>
+
+using fastllm::VerifyPipeline;
+
+static void exercise(VerifyPipeline &queue, int shards, int groups, int gate, int down, int workers) {
+    assert(VerifyPipeline::Fits(shards, groups));
+    queue.Reset(shards, groups, gate);
+    std::vector<int> inputs(groups * shards * gate, -1);
+    std::vector<std::atomic<int>> seen(groups * shards * down);
+    for (auto &v : seen) v.store(0);
+    std::vector<std::thread> threads;
+    for (int node = 0; node < shards; ++node) {
+        for (int lane = 0; lane < workers; ++lane) {
+            threads.emplace_back([&, node, lane] {
+                for (int id = lane; id < groups * gate; id += workers) {
+                    const int group = id / gate;
+                    const int pos = (group * shards + node) * gate + id % gate;
+                    if (lane == 0 && node == 0) std::this_thread::yield();
+                    inputs[pos] = pos;
+                    queue.Publish(group);
+                }
+                queue.Consume(node, groups * down, down, [&](int id) {
+                    assert(id >= 0 && id < groups * down);
+                    const int start = (id / down) * shards * gate;
+                    for (int i = start; i < start + shards * gate; ++i) assert(inputs[i] == i);
+                    ++seen[node * groups * down + id];
+                });
+            });
+        }
+    }
+    for (auto &thread : threads) thread.join();
+    for (auto &v : seen) assert(v.load() == 1);
+}
+
+int main() {
+    assert(VerifyPipeline::Fits(16, 64));
+    assert(!VerifyPipeline::Fits(17, 64) && !VerifyPipeline::Fits(2, 65));
+    assert(!VerifyPipeline::Fits(0, 1) && !VerifyPipeline::Fits(2, 0));
+    VerifyPipeline queue;
+    for (int i = 0; i < 20; ++i) {
+        exercise(queue, 2, 64, 6, 14, 5);
+        exercise(queue, 4, 3, 1, 2, 3);
+        exercise(queue, 1, 1, 1, 1, 1);
+        exercise(queue, 2, 7, 11, 3, 4);
+    }
+}

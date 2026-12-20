@@ -18,6 +18,7 @@
 #include "utils/hostbufferreclaim.h"
 #include "utils/hybrid_moe.h"
 #include "devices/moe_prefill_policy.h"
+#include "devices/numas/verify_pipeline.h"
 #include "utils/autotune.h"
 
 #include <cstdlib>
@@ -1559,6 +1560,8 @@ namespace fastllm {
         NumasMoeGemmQueueContext *context;
         std::atomic<int> *next;
         int firstTask;
+        NumasMoeGemmQueueContext *down = nullptr;
+        VerifyPipeline *pipeline = nullptr;
 
         MultiThreadNumasMoeGemmQueueOp(
             NumasMoeGemmQueueContext *context,
@@ -1676,18 +1679,17 @@ namespace fastllm {
         }
 
         void Run() override {
-            int taskCount = context->TaskCount();
-            if (firstTask < taskCount) {
-                RunTask(firstTask);
+            const int tasks = context->TaskCount();
+            for (int id = firstTask; id < tasks; id = next->fetch_add(1, std::memory_order_relaxed)) {
+                RunTask(id);
+                if (pipeline) pipeline->Publish(id / context->chunksPerExpert);
             }
-            while (true) {
-                int taskId =
-                    next->fetch_add(1, std::memory_order_relaxed);
-                if (taskId >= taskCount) {
-                    break;
-                }
-                RunTask(taskId);
-            }
+            if (!pipeline) return;
+            // All local gate tasks have been claimed. Only wait for the
+            // expert being consumed, never for work still in our own queue.
+            context = down;
+            pipeline->Consume(down->nid, down->TaskCount(), down->chunksPerExpert,
+                              [this](int id) { RunTask(id); });
         }
     };
 
@@ -1699,11 +1701,16 @@ namespace fastllm {
 
     static void ScheduleNumasMoeGemmQueue(
         std::vector<NumasMoeGemmQueueContext> &contexts,
-        const std::function<void()> *submitGpu = nullptr
+        const std::function<void()> *submitGpu = nullptr,
+        std::vector<NumasMoeGemmQueueContext> *down = nullptr
     ) {
         auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         static thread_local NumasMoeGemmSchedulerWorkspace workspace;
+        static thread_local VerifyPipeline pipeline;
+        if (down)
+            pipeline.Reset(numaConfig->numaCnt, contexts.front().groupedExperts->size(),
+                           contexts.front().chunksPerExpert);
         workspace.next.resize(numaConfig->numaCnt);
         auto &workers = workspace.workers;
         auto &workerThreadIds = workspace.workerThreadIds;
@@ -1728,6 +1735,10 @@ namespace fastllm {
             for (int i = 0; i < workerCount; i++) {
                 workers.emplace_back(
                     &context, workspace.next[nid].get(), i);
+                if (down) {
+                    workers.back().pipeline = &pipeline;
+                    workers.back().down = &(*down)[nid];
+                }
                 workerThreadIds.push_back(nodeThreads[i].first);
             }
         }
@@ -8418,8 +8429,16 @@ namespace fastllm {
             }
         }
 
+        // Scored block-32 workers produce complete down-input blocks.
+        // Defer dispatch until both sets of shards have been validated.
+        // Keep the two-pass path for callbacks, other formats and large batches.
+        const bool pipeline = fusedScored && !submitGpu && !fp8EagerMode &&
+            VerifyPipeline::Fits(numaConfig->numaCnt, groupedGemmExperts.size()) &&
+            std::all_of(numaConfig->numaToCpuDict.begin(), numaConfig->numaToCpuDict.end(),
+                        [](const auto &cpus) { return !cpus.empty(); });
+        std::vector<NumasMoeGemmQueueContext> gateContexts;
         if (useGroupedGemmQueue) {
-            std::vector<NumasMoeGemmQueueContext> contexts;
+            auto &contexts = gateContexts;
             contexts.reserve(numaConfig->numaCnt);
             const size_t inputRowBytes =
                 GetDataBytes(startDataType, 1, inputDim);
@@ -8445,7 +8464,7 @@ namespace fastllm {
                     contexts.back().downInputType = downInputDataType;
                 }
             }
-            ScheduleNumasMoeGemmQueue(contexts, submitGpu);
+            if (!pipeline) ScheduleNumasMoeGemmQueue(contexts, submitGpu);
         } else if (useGroupedScratch) {
             if (submitGpu) (*submitGpu)();
             for (int nid = 0; nid < numaConfig->numaCnt; nid++) {
@@ -8679,7 +8698,8 @@ namespace fastllm {
                     contexts.back().routeSlots = routeSlots.data();
                 }
             }
-            ScheduleNumasMoeGemmQueue(contexts);
+            if (pipeline) ScheduleNumasMoeGemmQueue(gateContexts, nullptr, &contexts);
+            else ScheduleNumasMoeGemmQueue(contexts);
             if (fusedScored) return;
         } else if (useGroupedScratch) {
             for (int nid = 0; nid < numaConfig->numaCnt; nid++) {
