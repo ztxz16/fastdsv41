@@ -469,6 +469,11 @@ struct NativeMoeMailbox {
         cudaSetDevice(cache.device);
         layers.clear(); fullLayers.clear(); fullCopy.reset(); copy.reset();
     }
+    bool GroupedCosts(const Layer &w) const {
+        // The exchange CPU branch still reports per-route work.
+        return w.mixedMma && !group.exchange;
+    }
+
     void Observe(Layer &w, bool synchronize = true) {
         if (!w.pending) return;
         if (synchronize) checkCudaErrors("Native mailbox completion", cudaEventSynchronize(w.completed));
@@ -483,7 +488,8 @@ struct NativeMoeMailbox {
                 w.fullGraph ? w.uploadDone : copy->copyDone));
             w.cost.copiedExpert.Observe(ms * 1000 / w.staged);
             checkCudaErrors("Native staged timing", cudaEventElapsedTime(&ms, w.fullGraph ? w.uploadDone : w.stagedBegin, w.done));
-            w.cost.stagedExpert.Observe(ms * 1000 / (w.rows > 1 ? w.stagedRoutes : w.staged));
+            const int units = w.rows == 1 || GroupedCosts(w) ? w.staged : w.stagedRoutes;
+            w.cost.stagedExpert.Observe(ms * 1000 / units);
         }
         w.pending = false;
     }
@@ -728,7 +734,9 @@ struct NativeMoeMailbox {
         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
         const bool probe = w.fullGraph ? w.probe.Due(w.cost.calls, w.table, w.timed) : w.cost.PeriodicProbe();
-        w.staged = std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data(), probe));
+        const bool grouped = GroupedCosts(w);
+        w.staged = grouped ? w.cost.SelectGroupedMisses(missed.size(), w.hits, kMaxTopK, probe)
+                           : std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data(), probe));
         w.stagedRoutes = 0;
         for (int i = 0; i < w.staged; ++i) {
             box.stagedExperts[i] = missed[i]; box.stagedSlots[i] = i;
@@ -762,7 +770,8 @@ struct NativeMoeMailbox {
                 w.hostData + w.rows * w.hidden, w.rows, w.weights.data(), w.weights.size(),
                 box.ids(), box.gpu(), box.scores(), w.topk, w.modelLayer, layout.swigluLimit,
                 true, 32, {}, nullptr, group.cpuDecodeReady);
-            w.cost.cpuExpert.Observe((HybridNowUs() - begin) / cpuRoutes);
+            const int units = grouped ? int(missed.size()) - w.staged : cpuRoutes;
+            w.cost.cpuExpert.Observe((HybridNowUs() - begin) / units);
         }
         ++w.cost.calls;
         const uint64_t d[8] = {1, uint64_t(activeRoutes), uint64_t(w.hits), uint64_t(activeRoutes-w.hits),
@@ -1056,7 +1065,6 @@ struct NativeMoeMailbox {
         w.owner = this; w.table = table; w.modelLayer = layer;
         w.weights.assign(weights, weights + weightsBatch);
         auto measured = layers.find(table);
-        if (measured != layers.end()) w.cost = measured->second->cost;
         output.dataType = w.standard ? fastllm::FLOAT32 : input.dataType; output.Resize({w.rows, w.hidden});
         output.ToDevice(fastllm::CUDA, {cache.device}, false); output.Allocate(false);
         w.pointers = {input.cudaData, index.cudaData, score.cudaData, output.cudaData};
@@ -1067,6 +1075,8 @@ struct NativeMoeMailbox {
             layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0 &&
             w.hidden % 64 == 0 && layout.inter % 32 == 0 && input.dataType == fastllm::BFLOAT16 &&
             prop.major == 12 && prop.minor == 0;
+        // Per-route measurements from the eager path have different units.
+        if (measured != layers.end() && !GroupedCosts(w)) w.cost = measured->second->cost;
         WarmupGGUF(w,layout);
         const auto launch = fastllm::cuda::RecordCopyConfiguration(layout.recordStride, kMaxTopK, prop);
         if (layout.weightType==fastllm::EXL3) {

@@ -4,6 +4,7 @@ modified engine/include/devices/cuda/cudaworkspace.h
 modified engine/include/devices/cuda/fastllm-awq-sm70.cuh
 modified engine/include/devices/cuda/fastllm-cuda.cuh
 modified engine/include/devices/cuda/fastllm-nvfp4-prefill.h
+modified engine/include/devices/moe_decode_scheduler.h
 added engine/include/devices/numas/verify_pipeline.h
 added engine/include/dsv41_io.h
 added engine/include/dsv41_memory.h

@@ -1,3 +1,4 @@
+#include "devices/moe_decode_scheduler.h"
 #include "devices/numas/verify_pipeline.h"
 
 #include <cassert>
@@ -36,7 +37,29 @@ static void exercise(VerifyPipeline &queue, int shards, int groups, int gate, in
     for (auto &v : seen) assert(v.load() == 1);
 }
 
+static void scheduling() {
+    fastllm::MoeDecodeOverlapScheduler s;
+    assert(!s.SelectGroupedMisses(0, 5, 16, true));
+    assert(!s.SelectGroupedMisses(1, 0, 16, false));
+    assert(s.SelectGroupedMisses(12, 0, 16, false) == 1);
+    s.cpuExpert.Observe(50);
+    assert(s.SelectGroupedMisses(1, 0, 16, false) == 1);
+    // 8 CPU experts take 400 us; even one complete upload plus
+    // compute needs 410 us. Two uploads must finish before either runs.
+    s.copiedExpert.Observe(380);
+    s.stagedExpert.Observe(30);
+    s.residentExpert.Observe(15);
+    assert(!s.SelectGroupedMisses(8, 10, 16, false));
+    assert(s.SelectGroupedMisses(8, 10, 16, true) == 1);
+    assert(s.SelectGroupedMisses(14, 13, 16, false) == 1);
+    assert(s.SelectGroupedMisses(20, 14, 16, false) == 2);
+    assert(s.SelectGroupedMisses(20, 14, 1, false) == 1);
+    assert(s.SelectGroupedMisses(20, 14, 0, true) == 0);
+    assert(s.SelectGroupedMisses(11, 40, 16, false) == 0);
+}
+
 int main() {
+    scheduling();
     assert(VerifyPipeline::Fits(16, 64));
     assert(!VerifyPipeline::Fits(17, 64) && !VerifyPipeline::Fits(2, 65));
     assert(!VerifyPipeline::Fits(0, 1) && !VerifyPipeline::Fits(2, 0));
