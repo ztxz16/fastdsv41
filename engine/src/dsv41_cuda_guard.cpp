@@ -2,7 +2,6 @@
 #include "cudaworkspace.h"
 #include <cuda_runtime_api.h>
 #include <cuda.h>
-#include <numa.h>
 #include <cstdio>
 #include <stdexcept>
 
@@ -205,9 +204,6 @@ void reserveDevice(int rank,size_t bytes) {
         if(dsv41::sealed()) dsv41::deny(#name,n,__builtin_return_address(0)); \
         return __real_##name args; \
     }
-WRAP(void*,numa_alloc_onnode,(size_t n,int i),(n,i),n)
-WRAP(bitmask*,numa_allocate_cpumask,(),(),0)
-WRAP(bitmask*,numa_allocate_nodemask,(),(),0)
 WRAP(cudaError_t,cudaMalloc,(void**p,size_t n),(p,n),n)
 WRAP(cudaError_t,cudaMallocHost,(void**p,size_t n),(p,n),n)
 WRAP(cudaError_t,cudaHostAlloc,(void**p,size_t n,unsigned f),(p,n,f),n)

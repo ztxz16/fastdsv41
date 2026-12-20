@@ -6314,7 +6314,13 @@ namespace fastllm {
     }
 
     void SetLayeredMoeDeviceMap(const std::map <std::string, int> &deviceMap) {
-        defaultLayeredMoeDeviceMap = deviceMap;
+        // CPU and NUMA are compatibility names for the same hybrid backend.
+        // Keep ordinary CPU tensors and GPU placement outside this normalization.
+        defaultLayeredMoeDeviceMap.clear();
+        for (const auto &entry : deviceMap) {
+            const auto &name = entry.first;
+            defaultLayeredMoeDeviceMap[name == "cpu" || name == "host" ? "numa" : name] += entry.second;
+        }
     }
 
     std::map <std::string, int> GetLayeredMoeDeviceMap() {

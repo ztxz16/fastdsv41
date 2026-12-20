@@ -171,6 +171,7 @@ add_library(dsv41_engine SHARED
     src/devices/multicuda/fastllm-multicuda.cu
     src/devices/multicuda/multicudadevice.cpp
     src/devices/multicuda/parallel_runtime.cu
+    src/devices/numas/host_placement.cpp
     src/devices/numas/numas.cpp
     src/devices/numas/numasdevice.cpp
     src/devices/numas/verify_queue.cpp
@@ -237,7 +238,7 @@ target_compile_definitions(dsv41_engine PUBLIC USE_CUDA USE_NUMAS PRIVATE
 target_compile_options(dsv41_engine PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-pthread;-ffunction-sections;-fdata-sections>"
     "$<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>")
-target_link_libraries(dsv41_engine PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl numa dl pthread)
+target_link_libraries(dsv41_engine PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl dl pthread)
 target_link_options(dsv41_engine PRIVATE -Wl,--gc-sections -Wl,--no-undefined)
 set_target_properties(dsv41_engine PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Shared LINKER_LANGUAGE CXX)
 set(ARCH "--generate-code=arch=compute_120f,code=[compute_120f,sm_120f]")

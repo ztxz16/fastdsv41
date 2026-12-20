@@ -38,7 +38,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     SetDeviceMap(devices);
     SetMoeDeviceMap(devices);
     if (!o.gpu) {
-        SetLayeredMoeDeviceMap({{"numa",1}});
+        SetLayeredMoeDeviceMap({{"host",1}});
         SetMoeDeviceLayers(o.layers);
         // A verifier sees several consecutive tokens at once. Adapt to
         // changes of subject quickly, but require a larger heat margin

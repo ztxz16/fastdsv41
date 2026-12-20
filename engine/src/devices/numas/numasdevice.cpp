@@ -1,13 +1,12 @@
-#include <linux/mempolicy.h>
 #include "exl3.h"
 #include "utils/bfloat16_silu.h"
 //
 // Created by huangyuyang on 10/15/24.
 //
 
+#if defined(__linux__)
 #include <sys/mman.h>
-#include <unistd.h>
-#include <fcntl.h>
+#endif
 
 #include "devices/numas/numasdevice.h"
 #include "dsv41_memory.h"
@@ -685,7 +684,7 @@ namespace fastllm {
                 hostMoeWorkerAffinityValid = sched_getaffinity(0,
                     sizeof(hostMoeWorkerAffinity), &hostMoeWorkerAffinity) == 0;
 #endif
-            numaPoolConfigured.store(true, std::memory_order_release);
+            numaPoolConfigured.store(host::topology().shards(activeThreads) > 1, std::memory_order_release);
             if (fastllmNumaConfig == nullptr) fastllmNumaConfig = new NumaConfig();
             // Keep the config object's address stable, but refresh worker
             // assignments after a pool resize (including newly grown workers).
@@ -699,7 +698,7 @@ namespace fastllm {
     std::vector<std::vector<int>> GetNumasCudaWorkerCpuSets(
             const std::vector<int> &devices) {
         std::vector<std::vector<int>> result(devices.size());
-        if (devices.empty() || HostMoeIsUnbound()) return result;
+        if (devices.empty() || HostMoeIsUnbound() || GetNumaConfig()->numaCnt == 1) return result;
 #if defined(USE_CUDA) && defined(__linux__)
         cpu_set_t allowed;
         if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return result;
@@ -737,7 +736,7 @@ namespace fastllm {
             // Keep one logical CPU per unused physical core. SMT siblings of
             // an expert worker must not compete with its vector kernels.
             if (occupied.insert(core).second) {
-                const int node = numa_node_of_cpu(cpu);
+                const int node = host::topology().nodeForCpu(cpu);
                 if (node >= 0) available[node].push_back(cpu);
             }
         }
@@ -1601,25 +1600,7 @@ namespace fastllm {
         }
     }
 
-    // Each complete 32-element block stores 16 weight bytes followed by its scale.
-    static inline uint8_t PackHostBlock32Row(int columns, const uint8_t *src,
-                                             const uint8_t *scales, uint8_t *dst) {
-        const int blocks = columns / 32;
-        uint8_t maxScale = 0;
-        for (int block = 0; block < blocks; ++block) {
-            memcpy(dst, src + size_t(block) * 16, 16);
-            dst[16] = scales[block];
-            maxScale = std::max(maxScale, scales[block]);
-            dst += 17;
-        }
-        if (columns % 32) {
-            memset(dst, 0, 16);
-            memcpy(dst, src + size_t(blocks) * 16, (columns % 32 + 1) / 2);
-            dst[16] = scales[blocks];
-            maxScale = std::max(maxScale, scales[blocks]);
-        }
-        return maxScale;
-    }
+    using host::PackHostBlock32Row;
 
     void Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
         int blockK, int blockM, uint8_t *dst, int dstRowStart, int dstRows, bool isCrossSwiglu,
@@ -2911,22 +2892,10 @@ namespace fastllm {
     }
 
     namespace {
-        using NumaMask = std::unique_ptr<bitmask, decltype(&numa_bitmask_free)>;
-
-        // Each NUMA shard starts on a new page, including when the last row is partial.
-        bool MoeMatrixSpan(size_t shardBytes, int count, size_t &stride, size_t &bytes) {
-            const size_t page = getpagesize();
-            if (count <= 0 || !shardBytes || shardBytes > SIZE_MAX - page) return false;
-            stride = (shardBytes + page - 1) / page * page;
-            if (size_t(count - 1) > (SIZE_MAX - 63 - shardBytes) / stride) return false;
-            bytes = (count - 1) * stride + shardBytes;
-            return true;
-        }
-
         struct NumasMoeWeightArena {
             size_t bytes;
             size_t mappingBytes = 0;
-            NumaMask placement{nullptr, numa_bitmask_free};
+            std::unique_ptr<host::NodeSet> placement;
             std::vector<uint8_t*> nodes;
             std::vector<bool> pinned;
 
@@ -2939,17 +2908,16 @@ namespace fastllm {
 #ifdef USE_CUDA
                     if (pinned[node]) FastllmCudaHostUnregister(nodes[node]);
 #endif
-                    // allocate_aligned_numa reserves 63 extra bytes for alignment.
-                    if (!mappingBytes) free_aligned_numa(nodes[node], bytes + 63);
+                    if (!mappingBytes) free_aligned_numa(nodes[node], bytes);
                 }
-                if (mappingBytes) free_aligned_numa(nodes[0], mappingBytes + 63);
+                if (mappingBytes) free_aligned_numa(nodes[0], mappingBytes);
             }
 
             // All copy workers have joined. Changing policy without MPOL_MF_MOVE
             // coalesces shard VMAs while leaving their resident pages in place.
             void FinishPlacement() {
                 if (placement) {
-                    mbind(nodes[0], mappingBytes, MPOL_BIND, placement->maskp, placement->size, 0);
+                    placement->bind(nodes[0], mappingBytes);
                     placement.reset(); // On failure the per-node bindings remain valid.
                 }
             }
@@ -2957,7 +2925,7 @@ namespace fastllm {
 
         std::shared_ptr<NumasMoeWeightArena> AllocateMoeBatchArena(size_t shardBytes, int count) {
             size_t stride, span;
-            if (count > 1 && !HostMoeIsUnbound() && MoeMatrixSpan(shardBytes, count, stride, span)) {
+            if (count > 1 && !HostMoeIsUnbound() && host::matrixSpan(shardBytes, count, stride, span)) {
                 auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
                 {
                     HostMoePlacementScope unbound(true);
@@ -2965,24 +2933,17 @@ namespace fastllm {
                 }
                 if (arena->nodes[0]) {
                     arena->mappingBytes = span;
-                    arena->placement.reset(numa_allocate_nodemask());
-                    NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
-                    bool bound = arena->placement && single;
+                    arena->placement = std::make_unique<host::NodeSet>();
+                    bool bound = true;
 #ifdef MADV_NOHUGEPAGE
                     bound = bound && madvise(arena->nodes[0], span, MADV_NOHUGEPAGE) == 0;
 #endif
                     for (int i = 0; bound && i < count; ++i) {
                         const int node = GetNumasPhysicalNode(i);
-                        if (node < 0 || static_cast<unsigned>(node) >= single->size) {
-                            bound = false;
-                            break;
-                        }
+                        host::NodeSet single;
                         arena->nodes[i] = arena->nodes[0] + i * stride;
-                        numa_bitmask_clearall(single.get());
-                        numa_bitmask_setbit(single.get(), node);
-                        numa_bitmask_setbit(arena->placement.get(), node);
-                        const size_t bindBytes = i == 0 ? span : shardBytes;
-                        bound = mbind(arena->nodes[i], bindBytes, MPOL_BIND, single->maskp, single->size, 0) == 0;
+                        bound = single.add(node) && arena->placement->add(node) &&
+                                single.bind(arena->nodes[i], i == 0 ? span : shardBytes);
                         // Fault the first page on node zero before splitting policies.
                         // The split VMAs then inherit one anonymous-memory identity
                         // and can merge again after parallel workers fault their rows.
@@ -3011,35 +2972,6 @@ namespace fastllm {
             return *owners;
         }
 
-        class ScopedMoeThreadPolicy {
-            NumaMask saved{numa_allocate_nodemask(), numa_bitmask_free};
-            int mode = MPOL_DEFAULT;
-            bool changed = false;
-            bool available;
-        public:
-            ScopedMoeThreadPolicy()
-                : available(saved && get_mempolicy(&mode, saved->maskp, saved->size, nullptr, 0) == 0 &&
-                            (mode == MPOL_DEFAULT || mode == MPOL_BIND || mode == MPOL_PREFERRED ||
-                             mode == MPOL_LOCAL)) {}
-
-            bool bind(const bitmask &node) {
-                if (!available || set_mempolicy(MPOL_BIND, node.maskp, node.size) != 0) return false;
-                changed = true;
-                return true;
-            }
-            bool restore() {
-                if (!changed) return true;
-                const bool empty = mode == MPOL_DEFAULT || mode == MPOL_LOCAL;
-                if (set_mempolicy(mode, empty ? nullptr : saved->maskp, empty ? 0 : saved->size) != 0)
-                    return false;
-                changed = false;
-                return true;
-            }
-            ~ScopedMoeThreadPolicy() {
-                if (!restore()) perror("FastLLM: cannot restore MoE loader thread memory policy");
-            }
-        };
-
         // The CPU packer first-touches each page on its target node. A common policy
         // on the populated mapping keeps one VMA per matrix and one CUDA registration.
         template<class WriteShard>
@@ -3048,7 +2980,7 @@ namespace fastllm {
             if (shardBytes == 0 || numaShards < 0) return false;
             const int count = std::max(numaShards, 1);
             size_t stride, bytes;
-            if (!MoeMatrixSpan(shardBytes, count, stride, bytes)) return false;
+            if (!host::matrixSpan(shardBytes, count, stride, bytes)) return false;
             auto arena = std::make_shared<NumasMoeWeightArena>(bytes, 1);
             {
                 HostMoePlacementScope unbound(true);
@@ -3063,28 +2995,20 @@ namespace fastllm {
             std::vector<uint8_t*> shards(count);
             for (int i = 0; i < count; ++i) shards[i] = arena->nodes[0] + i * stride;
 
-            if (numaShards == 0) {
+            if (count == 1) {
                 write(0, shards[0]);
             } else {
-                NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
-                NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
-                if (!nodes || !single) return false;
-                ScopedMoeThreadPolicy policy;
+                host::NodeSet nodes;
+                host::ScopedPolicy policy;
                 for (int i = 0; i < count; ++i) {
-                    int physical = GetNumasPhysicalNode(i);
-                    if (physical < 0 || static_cast<unsigned>(physical) >= nodes->size) return false;
-                    numa_bitmask_setbit(nodes.get(), physical);
-                    numa_bitmask_clearall(single.get());
-                    numa_bitmask_setbit(single.get(), physical);
-                    // Retain explicit shard binding when task policies are restricted.
-                    if (!policy.bind(*single) &&
-                        mbind(shards[i], i == 0 ? bytes : shardBytes, MPOL_BIND, single->maskp, single->size, 0) != 0)
+                    host::NodeSet single;
+                    const int physical = GetNumasPhysicalNode(i);
+                    if (!nodes.add(physical) || !single.add(physical)) return false;
+                    if (!policy.bind(single) && !single.bind(shards[i], i == 0 ? bytes : shardBytes))
                         return false;
                     write(i, shards[i]);
                 }
-                if (!policy.restore()) return false;
-                if (mbind(arena->nodes[0], bytes, MPOL_BIND, nodes->maskp, nodes->size, 0) != 0)
-                    return false;
+                if (!policy.restore() || !nodes.bind(arena->nodes[0], bytes)) return false;
             }
 #ifdef USE_CUDA
             if (pin) {
@@ -5018,35 +4942,23 @@ namespace fastllm {
     // Keep the canonical compact byte layout for bidirectional GPU transfers.
     // Bind only complete payload pages, never allocator headers or neighbours.
     bool PlaceMoeExchangePages(uint8_t *data, size_t bytes, int numaNode) {
-        const long page = sysconf(_SC_PAGESIZE);
-        if (!data || page <= 0) return false;
+        if (!data || !bytes) return false;
+        HostMoePlacementScope bound(false);
+        const int count = GetNumasMoeShardCount();
+        if (count == 1) return true;
+        const auto page = host::pageSize();
         const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+        if (!page || addr > UINTPTR_MAX - bytes || addr > UINTPTR_MAX - page) return false;
         const uintptr_t begin = (addr + page - 1) / page * page;
         const uintptr_t end = (addr + bytes) / page * page;
         if (begin >= end) return false;
-        HostMoePlacementScope bound(false);
-        NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
-        if (!nodes) return false;
-        const int count = GetNumasMoeShardCount();
-        if (count <= 0) return false;
-        if (numaNode >= 0) {
-            const int id = GetNumasPhysicalNode(numaNode % count);
-            if (id >= 0 && static_cast<unsigned>(id) < nodes->size) {
-                numa_bitmask_clearall(nodes.get());
-                numa_bitmask_setbit(nodes.get(), id);
-                if (mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_BIND,
-                          nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0)
-                    return true;
-            }
-        }
-        numa_bitmask_clearall(nodes.get());
-        for (int i = 0; i < count; ++i) {
-            int id = GetNumasPhysicalNode(i);
-            if (id < 0 || static_cast<unsigned>(id) >= nodes->size) return false;
-            numa_bitmask_setbit(nodes.get(), id);
-        }
-        return mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_INTERLEAVE,
-                     nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
+        auto *base = reinterpret_cast<void *>(begin);
+        host::NodeSet nodes;
+        if (numaNode >= 0 && nodes.add(GetNumasPhysicalNode(numaNode % count)) &&
+            nodes.bind(base, end - begin, true)) return true;
+        for (int i = 0; i < count; ++i)
+            if (!nodes.add(GetNumasPhysicalNode(i))) return false;
+        return nodes.bind(base, end - begin, true, true);
     }
 
     std::vector<std::vector<int>> GetNumasExpertWorkerIds() {
