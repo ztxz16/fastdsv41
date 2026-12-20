@@ -1246,33 +1246,18 @@ namespace fastllm {
                     }
                     return;
                 }
-                size_t dataBytes = dstType == DataType::NVFP4 ? GetNVFP4WeightBytes(n, m) : (size_t)n * m;
-                size_t scaleBytes = dstType == DataType::NVFP4 ? scale.bytes : 0;
-                buffer = new uint8_t[dataBytes + scaleBytes];
-                FILE *fi = fopen(this->fileName.c_str(), "rb");
-#if defined(_WIN32) || defined(_WIN64)
-                _fseeki64(fi, this->data_offsets[0], 0);
-#else
-                fseek(fi, this->data_offsets[0], 0);
-#endif
-                size_t ret = fread(buffer, 1, this->bytes, fi);
-                fclose(fi);
-                AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
+                const bool packed = dstType == DataType::NVFP4;
+                const size_t dataBytes = packed ? GetNVFP4WeightBytes(n, m) : size_t(n) * m;
+                const size_t scaleBytes = packed ? GetNVFP4ScaleBytes(n, m, blockN, blockM) : 0;
+                AssertInFastLLM(this->bytes == dataBytes && (!packed || scale.bytes == scaleBytes) &&
+                                dataBytes <= SIZE_MAX - scaleBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
-
-                if (dstType == DataType::NVFP4) {
-                    AssertInFastLLM(scale.bytes == GetNVFP4ScaleBytes(n, m, blockN, blockM),
-                                    "CreateBufferWithScale error: NVFP4 scale bytes mismatch.");
-                    FILE *fs = fopen(scale.fileName.c_str(), "rb");
-#if defined(_WIN32) || defined(_WIN64)
-                    _fseeki64(fs, scale.data_offsets[0], 0);
-#else
-                    fseek(fs, scale.data_offsets[0], 0);
-#endif
-                    ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
-                    fclose(fs);
-                    AssertInFastLLM(ret == scale.bytes,
-                                    "CreateBufferWithScale error: read NVFP4 scale failed.");
+                buffer = new uint8_t[dataBytes + scaleBytes];
+                // Shard workers already run in parallel. Use one positional
+                // reader per tensor; never spawn a nested team per expert.
+                dsv41::readTensor(fileName, data_offsets[0], buffer, dataBytes);
+                if (packed) {
+                    dsv41::readTensor(scale.fileName, scale.data_offsets[0], buffer + dataBytes, scaleBytes);
                 } else {
                     AssertInFastLLM(scale.buffer != nullptr,
                                     "CreateBufferWithScale error: scale buffer is empty.");
@@ -2142,6 +2127,31 @@ namespace fastllm {
                                          bool needsTranspose,
                                          bool hasLora) {
         const bool sameStorageType = weight.dataType == sourceDataType;
+        // The safetensors reader placed both planes in one new[] buffer.
+        // Adopt it only when the exact untransformed destination layout agrees.
+        // The NUMA importer can then pack directly from it, without a second
+        // planar copy. Unsupported or shared mappings still use CreateFromOriData.
+        if (sameStorageType && sourceDataType == NVFP4 && hasUniqueMapping && !needsTranspose &&
+            !hasLora && !weight.isFake && !weight.isDiskWeight && !weight.mapFile &&
+            !weight.multiDeviceData && weight.dataDevice == CPU && !weight.cpuData && !weight.cudaData &&
+            weight.numasData.empty() && weight.scales.empty() && !weight.expansionSize &&
+            weight.dims.size() == 2 && tensor.shape.size() == 2 && tensor.blockK == 1 &&
+            tensor.blockM == 32 && weight.dims[0] > 0 && weight.dims[1] > 0 &&
+            weight.dims[0] == tensor.shape[0] && weight.dims[1] == 2 * tensor.shape[1] &&
+            weight.dims[1] % 32 == 0 && tensor.buffer && !tensor.minsBuffer && !tensor.scalesBuffer &&
+            tensor.bytes == GetNVFP4WeightBytes(weight.dims[0], weight.dims[1])) {
+            weight.blockK = tensor.blockK;
+            weight.blockM = tensor.blockM;
+            weight.UpdateUnitSize();
+            if (weight.GetBytes() == GetNVFP4StorageBytes(weight.dims[0], weight.dims[1], 1, 32)) {
+                weight.weightType = WeightType::AUTO;
+                weight.expansionSize = weight.Count(0);
+                weight.expansionBytes = weight.GetBytes();
+                weight.cpuData = tensor.buffer;
+                tensor.buffer = nullptr;
+                return true;
+            }
+        }
         const bool convertBfloat16InPlace =
             sourceDataType == DataType::BFLOAT16 &&
             weight.dataType == DataType::FLOAT16;

@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 #include <array>
+#include <algorithm>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -29,7 +30,13 @@ int main() {
     close(fd);
     dsv41::readRange(path,93,copy.data()+1,len-93);
     assert(copy.front()==77 && copy[len-92]==77 && !memcmp(input.data()+93,copy.data()+1,len-93));
+    std::fill(copy.begin(),copy.end(),77);
+    dsv41::readTensor(path,93,copy.data()+1,len-93);
+    assert(copy.front()==77 && copy[len-92]==77 && !memcmp(input.data()+93,copy.data()+1,len-93));
     bool error=false;
+    try { dsv41::readTensor(path,UINT64_MAX,copy.data(),1); } catch(...) { error=true; }
+    assert(error);
+    error=false;
     try { dsv41::readRange(path,2,copy.data(),len); } catch(...) { error=true; }
     unlink(path);
     assert(error);

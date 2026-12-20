@@ -28,7 +28,7 @@ void record(int d, int h) {
 
 // The caller owns an unpublished, writable final table. Each page has exactly
 // one writer. No per-worker bounce buffer or serial zero-fill.
-void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size) {
+static void readFile(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size, int concurrency) {
     if (!size) return;
     if (!dest) throw std::invalid_argument("null destination");
     File file{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
@@ -38,7 +38,7 @@ void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t
     if (st.st_size < 0 || offset > uint64_t(st.st_size) || size > uint64_t(st.st_size) - offset)
         throw std::runtime_error("truncated weight range: " + path);
     constexpr uint64_t tile = 8 << 20;
-    const unsigned n = std::min<uint64_t>(std::clamp(loadThreads/2, 1, 24), 1+(size-1)/tile);
+    const unsigned n = std::min<uint64_t>(concurrency, 1+(size-1)/tile);
     std::atomic<uint64_t> cursor{0};
     std::atomic<int> error{0};
     auto work = [&] {
@@ -61,5 +61,11 @@ void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t
     work();
     for (auto& t : threads) t.join();
     if (int e = error.load()) throw std::system_error(e, std::generic_category(), path);
+}
+void readTensor(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size) {
+    readFile(path, offset, dest, size, 1);
+}
+void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size) {
+    readFile(path, offset, dest, size, std::clamp(loadThreads/2, 1, 24));
 }
 }
