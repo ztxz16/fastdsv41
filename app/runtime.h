@@ -15,7 +15,7 @@ using Clock = std::chrono::steady_clock;
 using Stream = std::function<void(const std::string&)>;
 struct Options {
     std::string path, prompt, suite, warm, kv = "fp4", engram = "cpu", exchange = "auto";
-    std::string base, draft, projector, policy = "auto";
+    std::string capture, base, draft, projector, policy = "auto";
     int tp=1, pp=1, dp=1, ep=1, threads=96, cache=36, layers=40, batch=1, chunk=4096;
     int context=98304, resident=0, dspark=5, limit=256, repeat=1, port=0, vocab=129280;
     int hostMB=4096, deviceMB=3072;

@@ -1,6 +1,7 @@
 # Extracted from the optimized 1214 CUDA build. All paths are source-relative.
 add_library(dsv41_engine SHARED
     src/dsv41_io.cpp
+    src/dsv41_capture.cpp
     src/models/yarn.cpp
     fastkv/src/buffer_pool.cpp
     fastkv/src/core.cpp

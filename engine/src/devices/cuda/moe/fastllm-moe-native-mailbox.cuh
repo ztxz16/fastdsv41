@@ -1,4 +1,5 @@
 #include "utils/decode_graph.h"
+#include "dsv41_capture.h"
 #pragma once
 
 // Native, single-GPU decode handoff. A CPU dispatcher owns NUMA execution;
@@ -1342,6 +1343,20 @@ struct NativeMoeMailbox {
         for (const auto &entry : groups) {
             for (auto *w : entry.second) w->pending = true;
             entry.first->fullLast = entry.second.back();
+        }
+        // Only the final layer still owns the shared activation, upload
+        // scratch and partial output. Synchronize before any cache updates.
+        if (dsv41::capturing() && groups.size() == 1) {
+            auto &owner = *groups.begin()->first;
+            auto &w = *owner.fullLast;
+            if (w.mixedMma && !w.pure && w.rows == NativeBatchTileRows(owner.group.LayerLayout(w.table), w.rows)) {
+                checkCudaErrors("Grouped fixture completion", cudaStreamSynchronize(cudaStreamPerThread));
+                auto &layout = owner.group.LayerLayout(w.table);
+                auto &box = *w.host;
+                dsv41::captureGrouped(w.rows, w.hidden, layout.inter, w.topk, layout.recordStride,
+                    layout.downOffset, layout.swigluLimit, w.hostData, box.ids(), box.scores(),
+                    box.resident(), box.staged(), owner.cache.records, owner.fullCopy->records, w.compute->partial);
+            }
         }
         return true;
     }

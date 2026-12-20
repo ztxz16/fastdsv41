@@ -9,3 +9,4 @@
 *.gguf
 compile_commands.json
 /local-bench/
+*.moe

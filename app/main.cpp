@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "dsv41_capture.h"
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
@@ -14,7 +15,7 @@ static Options parse(int argc,char** argv) {
              "  --threads N --cache GiB[,GiB...] --layers N --engram cpu|disk|cuda --exchange auto|off|N --kvmem N\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
-             "  --load-threads N --warm FILE --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
+             "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
              "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
         exit(0);
     }
@@ -74,6 +75,7 @@ static Options parse(int argc,char** argv) {
         else if(key=="--repeat") o.repeat=number();
         else if(key=="--port") o.port=number(1,65535);
         else if(key=="--suite") o.suite=arg();
+        else if(key=="--capture-moe") o.capture=arg();
         else if(key=="--warm") o.warm=arg();
         else if(key=="--prompt") o.prompt=arg();
         else if(key=="--think") o.think=true;
@@ -90,6 +92,9 @@ static Options parse(int argc,char** argv) {
     }
     if(!o.perRank.empty() && (o.gpu || o.perRank.size()!=size_t(std::max(o.tp,o.pp))))
         throw std::invalid_argument("pass one --cache budget or one per hybrid CUDA device");
+    if(!o.capture.empty() && (o.port || o.tp!=1 || o.pp!=1 || o.gpu || !o.graph ||
+                              !o.dspark || o.warm.empty() || o.batch!=1))
+        throw std::invalid_argument("--capture-moe requires single-GPU hybrid DSpark --warm, batch 1, no server");
     if(o.port && (!o.prompt.empty() || !o.suite.empty()))
         throw std::invalid_argument("choose either --port or --suite/--prompt; use --warm for HTTP warmup");
     if(o.dp>1 && (o.resident || o.ep!=o.tp))
@@ -118,8 +123,10 @@ static void run(int argc,char** argv) {
     std::vector<Request> work;
     if(!o.suite.empty()) work=suite(rt,o.suite);
     if(!o.prompt.empty()) work.push_back(rt.request(Json::object{{o.raw?"raw":"prompt",o.prompt}}));
+    if(!o.capture.empty()) dsv41::beginCapture(o.capture);
     if(!o.warm.empty()) for(const auto& q:suite(rt,o.warm))
         fprintf(stderr,"WARM %s\n",rt.generate(q).report(q).dump().c_str());
+    if(!o.capture.empty()) dsv41::endCapture();
     if (!o.port) freeze(rt);
     auto execute=[&](const Request& q) {
         auto r=rt.generate(q);
