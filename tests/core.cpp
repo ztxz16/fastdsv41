@@ -23,10 +23,14 @@ int main() {
     char path[]="/tmp/fastdsv41-io.XXXXXX";
     int fd=mkstemp(path);
     assert(fd>=0);
-    const size_t len=17*1024*1024+321;
+    const size_t len=65*1024*1024+321;
     std::vector<uint8_t> input(len), copy(len+1,77);
     for(size_t j=0;j<len;++j) input[j]=uint8_t(j*251+j/511);
     assert(write(fd,input.data(),len)==ssize_t(len));
+    // The reader may bypass the page cache for cold tables. Eviction
+    // is advisory; a filesystem without direct I/O tests the fallback.
+    assert(!fdatasync(fd));
+    (void)posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
     close(fd);
     dsv41::readRange(path,93,copy.data()+1,len-93);
     assert(copy.front()==77 && copy[len-92]==77 && !memcmp(input.data()+93,copy.data()+1,len-93));

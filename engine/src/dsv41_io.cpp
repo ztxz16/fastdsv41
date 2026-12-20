@@ -2,6 +2,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <stdexcept>
 #include <system_error>
@@ -18,6 +23,33 @@ struct File {
     int fd;
     ~File() { if (fd >= 0) close(fd); }
 };
+
+#if defined(__linux__) && defined(O_DIRECT)
+// Avoid populating a second, file-backed copy of a cold Engram table.
+// Sample the interior, not the header page touched by metadata parsing.
+int openColdTable(const std::string &path, int fd, const struct stat &st,
+                  uint64_t offset, uint64_t size) {
+    if (size < (64u << 20) || !S_ISREG(st.st_mode) || sysconf(_SC_PAGESIZE) != 4096) return -1;
+    for (int i : {1, 4, 7}) {
+        const auto pos = (offset + size / 8 * i) & ~uint64_t(4095);
+        constexpr size_t span = 1 << 20;
+        void *view = mmap(nullptr, span, PROT_NONE, MAP_PRIVATE, fd, off_t(pos));
+        if (view == MAP_FAILED) return -1;
+        unsigned char pages[span / 4096];
+        int rc = mincore(view, span, pages);
+        munmap(view, span);
+        if (rc || std::any_of(std::begin(pages), std::end(pages),
+                              [](unsigned char p) { return (p & 1) != 0; })) return -1;
+    }
+    int direct = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (direct < 0) return -1;
+    struct stat other{};
+    if (!fstat(direct, &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino &&
+        other.st_size == st.st_size) return direct;
+    close(direct);
+    return -1;
+}
+#endif
 }
 Stats snapshot() { return {rounds.load(), draft.load(), hits.load()}; }
 void record(int d, int h) {
@@ -27,7 +59,7 @@ void record(int d, int h) {
 }
 
 // The caller owns an unpublished, writable final table. Each page has exactly
-// one writer. No per-worker bounce buffer or serial zero-fill.
+// one writer. No serial zero-fill or change in final table alignment.
 static void readFile(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size, int concurrency) {
     if (!size) return;
     if (!dest) throw std::invalid_argument("null destination");
@@ -38,14 +70,35 @@ static void readFile(const std::string& path, uint64_t offset, uint8_t* dest, ui
     if (st.st_size < 0 || offset > uint64_t(st.st_size) || size > uint64_t(st.st_size) - offset)
         throw std::runtime_error("truncated weight range: " + path);
     constexpr uint64_t tile = 8 << 20;
+    File direct{-1};
+#if defined(__linux__) && defined(O_DIRECT)
+    if (concurrency > 1) direct.fd = openColdTable(path, file.fd, st, offset, size);
+#endif
     const unsigned n = std::min<uint64_t>(concurrency, 1+(size-1)/tile);
     std::atomic<uint64_t> cursor{0};
     std::atomic<int> error{0};
     auto work = [&] {
+        // Safetensors payloads usually start a few hundred bytes into a page.
+        // Keep only one aligned tile per loader, never a whole table.
+        constexpr uint64_t align = 4096;
+        std::unique_ptr<void, decltype(&std::free)> scratch(
+            direct.fd >= 0 ? std::aligned_alloc(align, tile + align) : nullptr, std::free);
         while (!error.load(std::memory_order_relaxed)) {
             uint64_t pos = cursor.fetch_add(tile, std::memory_order_relaxed);
             if (pos >= size) break;
             uint64_t end = std::min(pos+tile, size);
+            if (scratch) {
+                const uint64_t skip = (offset + pos) % align, needed = end - pos + skip;
+                const uint64_t request = (needed + align - 1) & ~(align - 1);
+                const ssize_t got = pread(direct.fd, scratch.get(), request, off_t(offset+pos-skip));
+                if (got >= ssize_t(needed)) {
+                    std::memcpy(dest + pos, static_cast<uint8_t *>(scratch.get()) + skip, end - pos);
+                    continue;
+                }
+                // Unsupported alignment, short read or interruption: retry
+                // the entire tile from the original checked descriptor.
+                scratch.reset();
+            }
             while (pos < end) {
                 ssize_t got = pread(file.fd, dest+pos, end-pos, off_t(offset+pos));
                 if (got < 0 && errno == EINTR) continue;
