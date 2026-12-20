@@ -1,0 +1,252 @@
+#include "runtime.h"
+#include "deepseekv41.h"
+#include "kvmem.h"
+#include "moe_cache_config.h"
+#include "dsv41_memory.h"
+#include <cmath>
+#include <fstream>
+#include <thread>
+#include <stdexcept>
+
+namespace ds {
+using namespace fastllm;
+static void env(const char* key, const std::string& x) {
+    if (setenv(key, x.c_str(), 1)) throw std::runtime_error(key);
+}
+Runtime::Runtime(Options options): o(std::move(options)) {
+    const auto start = Clock::now();
+    env("FASTLLM_CUDA_TRITON", "0");
+    env("FT_THREADS", std::to_string(o.threads));
+    env("FASTLLM_PREFIX_CACHE", o.history ? "1" : "0");
+    env("FASTLLM_ACTIVATE_NUMA", o.gpu ? "OFF" : "ON");
+    env("FASTLLM_EXECUTION_MODE", o.gpu ? "gpu" : "hybrid");
+    env("FASTLLM_EP", std::to_string(o.ep));
+    env("FASTLLM_DSPARK_TOKENS", std::to_string(o.dspark));
+    env("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD", o.policy);
+    env("FASTLLM_DSPARK_GPU_RESIDENT", o.dspark && !o.gpu ? "1" : "0");
+    env("FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY", o.fast ? "1" : "0");
+    env("FASTLLM_MOE_EXCHANGE", o.exchange);
+    env("FASTLLM_CUDA_GRAPH", o.graph ? "1" : "0");
+    SetCudaGraph(o.graph);
+    // Sharding every expert across TP ranks can exhaust CUDA allocation
+    // resources long before VRAM is full. Pack small weights by layer.
+    if (o.gpu && o.tp > 1 && o.ep == 1) SetCudaSlabMB(48);
+    std::map<std::string,int> devices;
+    if (o.tp>1) {
+        std::string group = "multicuda:0";
+        for (int i=1;i<o.tp;i++) group += "," + std::to_string(i);
+        devices[group]=1;
+    } else {
+        for (int i=0;i<o.pp;i++) devices["cuda:"+std::to_string(i)]=1;
+    }
+    SetDeviceMap(devices);
+    SetMoeDeviceMap(devices);
+    if (!o.gpu) {
+        SetLayeredMoeDeviceMap({{"numa",1}});
+        SetMoeDeviceLayers(o.layers);
+        SetMoeCudaCacheBytes(uint64_t(o.cache)<<30);
+        for(size_t i=0;i<o.perRank.size();++i)
+            SetMoeCudaCacheDeviceBytes(int(i),uint64_t(o.perRank[i])<<30);
+    }
+    SetNgramDevice(o.engram);
+    SetThreads(o.threads);
+    SetCudaEmbedding(o.gpu);
+    SetCudaSharedExpert(true);
+    SetGpuMemRatio(0.99f);
+    ContextOptions context;
+    context.maxLength=o.context;
+    if (o.path.find(".gguf")!=std::string::npos)
+        model=CreateLLMModelFromGGUFFile(o.path,o.base,o.draft,o.projector,context);
+    else
+        model=CreateLLMModelFromHF(o.path,DATA_AUTO_SOURCE,-1,false,"","",false,false,FLOAT32,-1,"",context);
+    auto* ds = dynamic_cast<DeepSeekV41Model*>(model.get());
+    if (!ds) throw std::runtime_error("not a DeepSeek V4.1 checkpoint");
+    if (o.dp>1) ds->ConfigureAttentionParallel(o.dp);
+    model->maxBatch=o.batch;
+    model->SetSaveHistoryChat(o.history);
+    model->SetChunkedPrefillSize(o.chunk);
+    model->SetKVCacheDataType(o.kv=="fp4"?FP4_E2M1:o.kv=="fp8"?FP8_E4M3:BFLOAT16);
+    if (o.resident) {
+        KvMemConfig cfg;
+        cfg.enabled=true;
+        cfg.maxTokens=o.context;
+        cfg.residentTokens=o.resident;
+        cfg.prefillTokens=o.chunk;
+        model->ConfigureKvMem(cfg);
+    }
+    const double load=std::chrono::duration<double>(Clock::now()-start).count();
+    fprintf(stderr,"WEIGHTS %.3fs\n",load);
+    if(!o.gpu)
+        dsv41::reserveTransfers(size_t(std::min(o.chunk,o.context))*model->embed_dim*sizeof(float),
+                                std::max(o.pp,o.tp));
+    model->AutoWarmup();
+    fprintf(stderr,"READY load=%.3f warm=%.3f total=%.3f\n",load,
+        std::chrono::duration<double>(Clock::now()-start).count()-load,
+        std::chrono::duration<double>(Clock::now()-start).count());
+}
+Ids Runtime::encode(const std::string& text) {
+    std::lock_guard<std::mutex> g(tokenizer);
+    Data data=model->weight.tokenizer.Encode(text);
+    if (data.dims.empty() || !data.cpuData) throw std::runtime_error("empty tokenization");
+    auto *p=reinterpret_cast<const float*>(data.cpuData);
+    return Ids(p,p+data.Count(0));
+}
+std::string Runtime::decode(const Ids& ids) {
+    std::lock_guard<std::mutex> g(tokenizer);
+    return model->weight.tokenizer.DecodeTokens(ids);
+}
+
+// Tokens can split a UTF-8 code point. Retain only a possible trailing
+// partial character between chunks; replace malformed bytes, never emit invalid JSON.
+std::string takeUtf8(std::string& bytes, bool finish) {
+    std::string s;
+    size_t i=0;
+    while (i<bytes.size()) {
+        unsigned char c=bytes[i];
+        size_t n=c<128?1:c<194?0:c<224?2:c<240?3:c<245?4:0;
+        if (i+n>bytes.size() && !finish) break;
+        bool ok=n && i+n<=bytes.size();
+        for(size_t k=1;ok && k<n;k++) {
+            unsigned char b=bytes[i+k];
+            ok=b>=128 && b<192 && (k!=1 || !((c==224&&b<160)||(c==237&&b>=160)||
+                                             (c==240&&b<144)||(c==244&&b>=144)));
+        }
+        if(ok){s.append(bytes,i,n);i+=n;}
+        else {s+="�";++i;}
+    }
+    bytes.erase(0,i);
+    return s;
+}
+
+static double param(const Json& obj,const std::string& key,double fallback,double lo,double hi,bool integer=false) {
+    const auto& field=obj[key];
+    double v=field.is_null()?fallback:field.number_value();
+    if ((!field.is_null() && !field.is_number()) || !std::isfinite(v) || v<lo || v>hi || (integer && v!=std::floor(v)))
+        throw std::invalid_argument("invalid "+key);
+    return v;
+}
+Request Runtime::request(const Json& obj) {
+    Request q;
+    q.name=obj["name"].string_value();
+    auto& c=q.gen;
+    c.output_token_limit=param(obj,obj["max_tokens"].is_null()?"max_completion_tokens":"max_tokens",
+                               o.limit,1,o.context,true);
+    c.output_token_least=param(obj,"min_tokens",0,0,c.output_token_limit,true);
+    q.stops=stopStrings(obj);
+    if (!obj["presence_penalty"].is_null() && obj["presence_penalty"]!=0)
+        throw std::invalid_argument("additive presence_penalty is unsupported");
+    c.temperature=param(obj,"temperature",o.temp,0,5);
+    c.top_p=param(obj,"top_p",o.topP,1e-6,1);
+    c.repeat_penalty=param(obj,"repetition_penalty",o.penalty,1e-6,10);
+    // Match ftllm's V4.1 alias. It is a repeat multiplier, not an additive logit penalty.
+    if (!obj["frequency_penalty"].is_null() && obj["frequency_penalty"]!=0) {
+        if(!obj["repetition_penalty"].is_null())throw std::invalid_argument("choose one repetition penalty");
+        c.repeat_penalty=param(obj,"frequency_penalty",o.penalty,1e-6,10);
+    }
+    c.top_k=param(obj,"top_k",o.topK,0,o.vocab,true);
+    c.last_n=param(obj,"last_n",64,1,o.context,true);
+    if (!obj["stop_token_ids"].is_null()) {
+        if (!obj["stop_token_ids"].is_array()) throw std::invalid_argument("expected stop_token_ids array");
+        for(const auto &id:obj["stop_token_ids"].array_items()) {
+            if(!id.is_number() || id.number_value()<0 || id.number_value()>=o.vocab ||
+                    std::floor(id.number_value())!=id.number_value())
+                throw std::invalid_argument("invalid stop token");
+            c.stop_token_ids.insert(int(id.number_value()));
+        }
+    }
+    c.do_sample=c.temperature>0 && c.top_k!=1;
+    if (!c.do_sample) { c.top_k=1; c.temperature=1; }
+    if (obj["ids"].is_array()) {
+        for (const auto& j:obj["ids"].array_items()) {
+            double x=j.number_value();
+            if (!j.is_number() || x<0 || x>=o.vocab || x!=std::floor(x)) throw std::invalid_argument("invalid token id");
+            q.ids.push_back(int(x));
+        }
+    } else {
+        if (obj["raw"].is_string())q.ids=encode(obj["raw"].string_value());
+        else {
+            auto chat=formatChat(obj,o.think);
+            q.thinking=chat.thinking;
+            q.ids=encode(chat.prompt);
+        }
+    }
+    if (!obj["images"].is_null()) {
+        if (o.dp>1 || o.path.find(".gguf")!=std::string::npos || !model->weight.weight.count("image_start"))
+            throw std::invalid_argument("images require a 1214 HF vision tower with DP=1");
+        expandImages(q,obj["images"]);
+    }
+    if (q.ids.empty() || q.ids.size()+c.output_token_limit>size_t(o.context))
+        throw std::invalid_argument("input empty or exceeds context budget");
+    return q;
+}
+Result Runtime::generate(const Request& q, Stream stream) {
+    Result r;
+    r.ids.reserve(q.gen.output_token_limit);
+    auto before=dsv41::snapshot();
+    StopFilter filter{q.stops};
+    const bool match=!filter.stops.empty();
+    int buf[64], stats[3]{};
+    const auto start=Clock::now();
+    int h=q.images.empty()?model->LaunchResponseTokens(q.ids,q.gen):launchImageRequest(*model,q);
+    if (h<0) throw std::runtime_error("launch failed");
+    try {
+        for (;;) {
+            int n=model->FetchResponseTokensBatch(h,buf,64,stats);
+            if (n<0) {
+                h=-1;
+                if(n!=-1) throw std::runtime_error(n==-2?"too many input tokens":"inference failed");
+                break;
+            }
+            if (!n) { std::this_thread::sleep_for(std::chrono::microseconds(100)); continue; }
+            r.elapsed=std::chrono::duration<double>(Clock::now()-start).count();
+            if (r.ids.empty()) r.first=r.elapsed;
+            r.ids.insert(r.ids.end(),buf,buf+n);
+            if (match) {
+                auto part=filter.push(decode(Ids(buf,buf+n)));
+                r.text+=part;
+                if(stream && !part.empty())stream(part);
+                if(filter.stopped) {
+                    r.stopped=true;
+                    model->AbortResponse(h);
+                    h=-1;
+                    break;
+                }
+            } else if(stream)stream(decode(Ids(buf,buf+n)));
+        }
+    } catch (...) {
+        if (h>=0) model->AbortResponse(h);
+        throw;
+    }
+    r.cached=std::max(0,stats[0]);
+    auto after=dsv41::snapshot();
+    r.stats={after.rounds-before.rounds,after.draft-before.draft,after.accepted-before.accepted};
+    if(match) {
+        auto tail=filter.push({},true);
+        r.text+=tail;
+        if(stream && !tail.empty())stream(tail);
+    }
+    auto raw=match?std::move(r.text):decode(r.ids);
+    r.text=takeUtf8(raw,true);
+    return r;
+}
+Json Result::report(const Request& q) const {
+    const double seconds=elapsed-first, n=ids.size(), rounds=n-1-stats.accepted;
+    return Json::object{{"name",q.name},{"in",int(q.ids.size())},{"cached",cached},{"out",int(n)},
+        {"ttft",first},{"prefill",first>0?(q.ids.size()-double(cached))/first:0},
+        {"decode_s",seconds},{"tps",seconds>0?(n-1)/seconds:0},
+        {"stopped",stopped},{"verify",double(stats.rounds)},{"accepted",double(stats.accepted)},{"draft",double(stats.draft)},
+        {"round_ms",rounds>0?1000*seconds/rounds:0},{"text",text},{"ids",Json::array(ids.begin(),ids.end())}};
+}
+std::vector<Request> suite(Runtime& rt, const std::string& path) {
+    std::ifstream f(path);
+    std::vector<Request> work;
+    std::string line,err;
+    while (std::getline(f,line)) if(!line.empty()) {
+        auto obj=Json::parse(line,err);
+        if (!err.empty()) throw std::invalid_argument(err);
+        work.push_back(rt.request(obj));
+    }
+    if (!f.eof() || work.empty()) throw std::runtime_error("invalid suite: "+path);
+    return work;
+}
+}

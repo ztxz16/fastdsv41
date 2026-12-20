@@ -1,0 +1,11 @@
+/out/
+/build*/
+/.cache/
+/.ninja*
+*.log
+*.sqlite
+*.nsys-rep
+*.safetensors
+*.gguf
+compile_commands.json
+/local-bench/

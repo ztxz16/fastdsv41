@@ -1,0 +1,21 @@
+{
+  global:
+    DisableCudaMalloc;
+    _ZN5dsv41*;
+    _ZN6json11*;
+    _ZNK6json11*;
+    _ZN7fastllm3Set*;
+    _ZN7fastllm*Set*;
+    _ZN7fastllm*CreateLLMModel*;
+    _ZN7fastllm4Data*;
+    _ZNK7fastllm4Data*;
+    _ZN7fastllm7basellm*;
+    _ZN7fastllm9Tokenizer*;
+    _ZTI*;
+    _Znwm*;
+    _Znam*;
+    _ZdlPv*;
+    _ZdaPv*;
+    __wrap_*;
+  local: *;
+};

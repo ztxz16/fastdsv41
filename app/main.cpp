@@ -1,0 +1,151 @@
+#include "runtime.h"
+#include <iostream>
+#include <fstream>
+#include <stdexcept>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace ds {
+static Options parse(int argc,char** argv) {
+    Options o;
+    if (argc<2 || std::string(argv[1])=="--help") {
+        puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N] [--gpu --ep N --dp N]\n"
+             "  --threads N --cache GiB[,GiB...] --layers N --engram cpu|disk|cuda --exchange auto|off|N --kvmem N\n"
+             "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
+             "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
+             "  --load-threads N --warm FILE --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
+             "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
+        exit(0);
+    }
+    o.path=argv[1];
+    for(int i=2;i<argc;i++){
+        std::string key=argv[i];
+        auto arg=[&]() -> std::string {
+            if (++i==argc) throw std::invalid_argument("missing "+key);
+            return argv[i];
+        };
+        auto number=[&](int min=1,int max=1000000) {
+            std::string x=arg();
+            size_t used=0;
+            int v=std::stoi(x,&used);
+            if(used!=x.size() || v<min || v>max) throw std::invalid_argument(key);
+            return v;
+        };
+        if(key=="--tp") o.tp=number(1,8);
+        else if(key=="--pp") o.pp=number(1,8);
+        else if(key=="--ep") o.ep=number(1,8);
+        else if(key=="--dp") o.dp=number(1,8);
+        else if(key=="--gpu") o.gpu=true;
+        else if(key=="--batch") o.batch=number(1,256);
+        else if(key=="--layers") o.layers=number(0,40);
+        else if(key=="--threads") o.threads=number(1,1024);
+        else if(key=="--load-threads") dsv41::loadThreads=number(1,64);
+        else if(key=="--cache") {
+            const auto x=arg();
+            size_t start=0;
+            o.perRank.clear();
+            for(;;) {
+                size_t end=x.find(',',start);
+                auto field=x.substr(start,end-start);
+                size_t used=0;
+                int n=std::stoi(field,&used);
+                if(used!=field.size() || n<0 || n>512)throw std::invalid_argument(key);
+                o.perRank.push_back(n);
+                if(end==std::string::npos)break;
+                start=end+1;
+            }
+            o.cache=*std::max_element(o.perRank.begin(),o.perRank.end());
+            if(o.perRank.size()==1)o.perRank.clear();
+        }
+        else if(key=="--context") o.context=number(128,4194304);
+        else if(key=="--kvmem") o.resident=number(0,4194304);
+        else if(key=="--host-mb") o.hostMB=number(64,262144);
+        else if(key=="--device-mb") o.deviceMB=number(64,131072);
+        else if(key=="--chunk") o.chunk=number();
+        else if(key=="--dspark") o.dspark=number(0,7);
+        else if(key=="--confidence") o.policy=arg();
+        else if(key=="--max-tokens") o.limit=number();
+        else if(key=="--temperature") o.temp=std::stod(arg());
+        else if(key=="--top-p") o.topP=std::stod(arg());
+        else if(key=="--top-k") o.topK=number(0);
+        else if(key=="--penalty") o.penalty=std::stod(arg());
+        else if(key=="--history") o.history=true;
+        else if(key=="--repeat") o.repeat=number();
+        else if(key=="--port") o.port=number(1,65535);
+        else if(key=="--suite") o.suite=arg();
+        else if(key=="--warm") o.warm=arg();
+        else if(key=="--prompt") o.prompt=arg();
+        else if(key=="--think") o.think=true;
+        else if(key=="--raw") o.raw=true;
+        else if(key=="--no-graph") o.graph=false;
+        else if(key=="--no-fast-prefill") o.fast=false;
+        else if(key=="--kv") o.kv=arg();
+        else if(key=="--engram") o.engram=arg();
+        else if(key=="--exchange") o.exchange=arg();
+        else if(key=="--base") o.base=arg();
+        else if(key=="--projector") o.projector=arg();
+        else if(key=="--draft") o.draft=arg();
+        else throw std::invalid_argument("unknown option "+key);
+    }
+    if(!o.perRank.empty() && (o.gpu || o.perRank.size()!=size_t(std::max(o.tp,o.pp))))
+        throw std::invalid_argument("pass one --cache budget or one per hybrid CUDA device");
+    if(o.port && (!o.prompt.empty() || !o.suite.empty()))
+        throw std::invalid_argument("choose either --port or --suite/--prompt; use --warm for HTTP warmup");
+    if(o.dp>1 && (o.resident || o.ep!=o.tp))
+        throw std::invalid_argument("DP requires world EP and cannot use KVMem");
+    if(o.policy!="auto") {
+        size_t used=0;
+        double confidence=std::stod(o.policy,&used);
+        if (used!=o.policy.size() || !(confidence>=0 && confidence<=1))
+            throw std::invalid_argument("invalid --confidence");
+    }
+    if(o.exchange!="auto" && o.exchange!="off") {
+        size_t used=0;
+        int v=std::stoi(o.exchange,&used);
+        if(used!=o.exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
+    }
+    if ((o.tp>1 && o.pp>1) || (o.ep!=1 && o.ep!=o.tp) || o.dp>o.tp || o.tp%o.dp ||
+        (!o.gpu && (o.ep>1 || o.dp>1)) || o.resident>o.context ||
+        (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
+        (o.kv!="fp4" && o.kv!="fp8" && o.kv!="bf16"))
+        throw std::invalid_argument("incompatible layout or memory options");
+    return o;
+}
+static void run(int argc,char** argv) {
+    auto o=parse(argc,argv);
+    Runtime rt(o);
+    std::vector<Request> work;
+    if(!o.suite.empty()) work=suite(rt,o.suite);
+    if(!o.prompt.empty()) work.push_back(rt.request(Json::object{{o.raw?"raw":"prompt",o.prompt}}));
+    if(!o.warm.empty()) for(const auto& q:suite(rt,o.warm))
+        fprintf(stderr,"WARM %s\n",rt.generate(q).report(q).dump().c_str());
+    if (!o.port) freeze(rt);
+    auto execute=[&](const Request& q) {
+        auto r=rt.generate(q);
+        printf("\nRESULT %s\n",r.report(q).dump().c_str());
+        fflush(stdout);
+        memoryReport();
+    };
+    for(int i=0;i<o.repeat;i++) for(const auto& q:work) execute(q);
+    if(o.port) serve(rt);
+    if(!o.port && work.empty()) {
+        std::string line,err;
+        while(std::getline(std::cin,line)) {
+            try {
+                auto json=Json::parse(line,err);
+                if(!err.empty()) throw std::invalid_argument(err);
+                execute(rt.request(json));
+            }
+            catch (const std::exception& e) { fprintf(stderr,"ERROR %s\n",e.what()); }
+        }
+    }
+    memoryReport();
+}
+}
+int main(int argc,char** argv){
+    try { ds::run(argc,argv); }
+    catch(const std::exception& e){ fprintf(stderr,"ERROR %s\n",e.what()); return 1; }
+    catch(const std::string& e){ fprintf(stderr,"ERROR %s\n",e.c_str()); return 1; }
+    catch(const char* e){ fprintf(stderr,"ERROR %s\n",e); return 1; }
+}

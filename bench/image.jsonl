@@ -1,0 +1,2 @@
+{"name":"red","prompt":"图中这块纯色的颜色是什么？只回答颜色。","images":[{"width":2,"height":2,"rgb_hex":"ff0000ff0000ff0000ff0000"}],"max_tokens":20}
+{"name":"blue","prompt":"图中这块纯色的颜色是什么？只回答颜色。","images":[{"width":2,"height":2,"rgb_hex":"0000ff0000ff0000ff0000ff"}],"max_tokens":20}
