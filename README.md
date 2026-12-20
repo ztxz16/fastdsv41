@@ -7,7 +7,7 @@ DeepSeek-V4.1 Flash 1214 专用推理项目，Linux x86-64 + glibc + SM120。**�
 
 ## 1. 编译与测试
 
-需要 CMake ≥3.25、Ninja、GCC、CUDA 13（实测 13.5，包括 nvcc、cuBLAS、CUDA 驱动开发库）、NCCL 和 libnuma 开发包。仅支持 glibc，实测 Ubuntu 24.04 / glibc 2.39；不要与第三方堆替换器混用。使用本机 CPU 指令集，实测 AMD EPYC，含 AVX512 BF16。当前构建指定 SM120f/120a，不能把二进制直接用于 SM90、SM100 或 SM103。Windows 目录是开发副本，请在目标 Linux 上编译。
+需要 CMake ≥3.25、Ninja、GCC、CUDA 13（实测 13.5，包括 nvcc、cuBLAS、CUDA 驱动开发库）和 NCCL 开发包。不再依赖 libnuma。完整推理服务仅支持 glibc，实测 Ubuntu 24.04 / glibc 2.39；不要与第三方堆替换器混用。使用本机 CPU 指令集，实测 AMD EPYC，含 AVX512 BF16。当前构建指定 SM120f/120a，不能把二进制直接用于 SM90、SM100 或 SM103。Windows 可编译和运行主机模块测试，不能构建完整服务。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
@@ -19,12 +19,22 @@ build/fastdsv41 --help
 
 只改应用层时用 `ninja -C build fastdsv41`，无需重新配置。主机逻辑可在 Linux CPU 环境单测：`cmake -S . -B build-host -G Ninja -DDSV41_CUDA=OFF && ninja -C build-host && ctest --test-dir build-host --output-on-failure`。该开关不构建 CPU 推理服务。
 
+在 Windows 的 C++17 开发环境下，以下命令只构建分配、专家打包、路由与多线程调度测试，不依赖 CUDA、NCCL 或 NUMA 库：
+
+~~~powershell
+cmake -S . -B build-host
+cmake --build build-host --config Release
+ctest --test-dir build-host -C Release --output-on-failure
+~~~
+
 ## 2. 快速推理
+
+混推不需要选择 CPU 或 NUMA。启动日志中 `HOST workers=96 shards=2 placement=numa` 表示跨节点分片；`shards=1 placement=local` 表示普通主机内存，不强制绑核。可选的 `FT_NUMAS` 仅限制可用节点数，`FT_NUMAS=1` 可用于对照。
 
 ```bash
 M=/data/models/DeepSeek-V4.1-Flash-1214
 BIN=build/fastdsv41
-export FT_NUMAS=2 OMP_NUM_THREADS=1
+export OMP_NUM_THREADS=1
 # TP2：默认每卡 36 GiB 专家预算，DSpark5，4K 分块，FP4 KV，Engram 在 CPU
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --kvmem 4096 \
   --prompt '只输出算式 17 × 19 的结果，不要解释。' --max-tokens 32
@@ -86,7 +96,7 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 |---|---|
 |`--tp N` / `--pp N`|张量并行 / 按层顺序切卡，互斥。GPU 号按 CUDA_VISIBLE_DEVICES 重排|
 |`--gpu --tp N --ep N --dp N`|GPU 专家，DP 需要全组 EP 且不与 KVMem 组合。DP 不是请求并发数|
-|`--threads 96 --load-threads 24`|NUMA 推理线程数、权重加载并发上限。FT_NUMAS 按实际 NUMA 调整|
+|`--threads 96 --load-threads 12`|主机推理线程数、HF 权重加载并发（默认混推 12，全 GPU 24）。主机分片自动选择|
 |`--cache 36 --layers 40`|混推每卡专家 GiB 预算和混推层数；可按设备传 `--cache 36,36`。完整草稿在其所在卡预算内扣除|
 |`--exchange auto`|交换模式；另有 off 和数值策略。以日志中 Block32 exchange 及 replacements 为准|
 |`--engram cpu`|也有 disk / cuda 接口；完整 1214 的表很大，默认 CPU|
