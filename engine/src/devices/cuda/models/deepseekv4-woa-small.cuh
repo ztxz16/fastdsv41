@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -63,7 +64,15 @@ __global__ void WoaWarpRows(const __nv_bfloat16 *input, const uint8_t *weight, c
 
 __device__ __forceinline__ unsigned PackedBf16(const uint8_t *weight, float scale) {
     unsigned codes = *reinterpret_cast<const uint16_t *>(weight);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    // E4M3, including its subnormals, is exactly representable in half.
+    // Keep the scale multiply in FP32 and round only the result to BF16.
+    const __half2 halves = __nv_cvt_fp8x2_to_halfraw2(codes, __NV_E4M3);
+    const float2 f = __half22float2(halves);
+    const auto pair = __floats2bfloat162_rn(f.x * scale, f.y * scale);
+#else
     auto pair = __floats2bfloat162_rn(WeightValue<true>(codes & 255, scale), WeightValue<true>(codes >> 8, scale));
+#endif
     return (unsigned(__bfloat16_as_ushort(pair.y)) << 16) | __bfloat16_as_ushort(pair.x);
 }
 
