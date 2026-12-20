@@ -25,21 +25,37 @@ struct File {
 };
 
 #if defined(__linux__) && defined(O_DIRECT)
-// Avoid populating a second, file-backed copy of a cold Engram table.
-// Sample the interior, not the header page touched by metadata parsing.
-int openColdTable(const std::string &path, int fd, const struct stat &st,
-                  uint64_t offset, uint64_t size) {
-    if (size < (64u << 20) || !S_ISREG(st.st_mode) || sysconf(_SC_PAGESIZE) != 4096) return -1;
+// Avoid a second, file-backed copy of a cold checkpoint. Probe the table
+// itself for Engram, or the shard once per worker for smaller tensor reads.
+// Sampling every projection creates thousands of short-lived VMAs while
+// the other workers are registering packed matrices with CUDA.
+bool cold(int fd, uint64_t offset, uint64_t size) {
     for (int i : {1, 4, 7}) {
         const auto pos = (offset + size / 8 * i) & ~uint64_t(4095);
-        constexpr size_t span = 1 << 20;
+        constexpr size_t span = 64 << 10;
         void *view = mmap(nullptr, span, PROT_NONE, MAP_PRIVATE, fd, off_t(pos));
-        if (view == MAP_FAILED) return -1;
+        if (view == MAP_FAILED) return false;
         unsigned char pages[span / 4096];
         int rc = mincore(view, span, pages);
         munmap(view, span);
         if (rc || std::any_of(std::begin(pages), std::end(pages),
-                              [](unsigned char p) { return (p & 1) != 0; })) return -1;
+                              [](unsigned char p) { return (p & 1) != 0; })) return false;
+    }
+    return true;
+}
+int openCold(const std::string &path, int fd, const struct stat &st,
+             uint64_t offset, uint64_t size, bool table) {
+    constexpr uint64_t minimum = 64u << 20;
+    if (!S_ISREG(st.st_mode) || st.st_size < off_t(minimum) || sysconf(_SC_PAGESIZE) != 4096) return -1;
+    if (table) {
+        if (size < minimum || !cold(fd, offset, size)) return -1;
+    } else {
+        if (size < (256u << 10)) return -1;
+        struct Sample { dev_t dev; ino_t ino; off_t bytes; bool bypass; };
+        static thread_local Sample last{};
+        if (last.dev != st.st_dev || last.ino != st.st_ino || last.bytes != st.st_size)
+            last = {st.st_dev, st.st_ino, st.st_size, cold(fd, 0, st.st_size)};
+        if (!last.bypass) return -1;
     }
     int direct = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (direct < 0) return -1;
@@ -72,7 +88,7 @@ static void readFile(const std::string& path, uint64_t offset, uint8_t* dest, ui
     constexpr uint64_t tile = 8 << 20;
     File direct{-1};
 #if defined(__linux__) && defined(O_DIRECT)
-    if (concurrency > 1) direct.fd = openColdTable(path, file.fd, st, offset, size);
+    direct.fd = openCold(path, file.fd, st, offset, size, concurrency > 1);
 #endif
     const unsigned n = std::min<uint64_t>(concurrency, 1+(size-1)/tile);
     std::atomic<uint64_t> cursor{0};
@@ -81,13 +97,14 @@ static void readFile(const std::string& path, uint64_t offset, uint8_t* dest, ui
         // Safetensors payloads usually start a few hundred bytes into a page.
         // Keep only one aligned tile per loader, never a whole table.
         constexpr uint64_t align = 4096;
-        std::unique_ptr<void, decltype(&std::free)> scratch(
-            direct.fd >= 0 ? std::aligned_alloc(align, tile + align) : nullptr, std::free);
+        // Reuse the aligned tile across all tensors assigned to this reader.
+        static thread_local std::unique_ptr<void, decltype(&std::free)> scratch(nullptr, std::free);
+        if (direct.fd >= 0 && !scratch) scratch.reset(std::aligned_alloc(align, tile + align));
         while (!error.load(std::memory_order_relaxed)) {
             uint64_t pos = cursor.fetch_add(tile, std::memory_order_relaxed);
             if (pos >= size) break;
             uint64_t end = std::min(pos+tile, size);
-            if (scratch) {
+            if (direct.fd >= 0 && scratch) {
                 const uint64_t skip = (offset + pos) % align, needed = end - pos + skip;
                 const uint64_t request = (needed + align - 1) & ~(align - 1);
                 const ssize_t got = pread(direct.fd, scratch.get(), request, off_t(offset+pos-skip));

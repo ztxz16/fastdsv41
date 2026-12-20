@@ -5392,6 +5392,21 @@ namespace fastllm {
         model->InitParams();
         if (model->contextPlan.configured) model->max_positions = model->contextPlan.effectiveLength;
 
+        // Snapshot paths before tensor workers mutate the weight map. The
+        // safetensors reader owns only immutable metadata and engramTables.
+        std::future<void> tables;
+        if (model->ngramDevice == "cpu" && model->weight.dicts.count("model_directory")) {
+            auto *ds = dynamic_cast<DeepSeekV41Model *>(model);
+            if (ds) {
+                std::string dir = model->weight.dicts.at("model_directory");
+                const auto extra = model->weight.dicts.find("engram_table_dir");
+                if (extra != model->weight.dicts.end() && !extra->second.empty()) dir = extra->second;
+                if (const char *path = std::getenv("FASTLLM_DSV41_ENGRAM_PATH"); path && *path) dir = path;
+                if (!dir.empty() && dir.back() != '/') dir += '/';
+                tables = std::async(std::launch::async, [ds,dir] { ds->LoadTables(dir, false); });
+            }
+        }
+
         // 4.1 读取权重
         if (!dsparkPath.empty()) {
             const auto required = model->PDDraftContextWeightNames();
@@ -5816,20 +5831,6 @@ namespace fastllm {
             }
         }
 #endif
-        // Snapshot paths before tensor workers mutate the weight map. The
-        // safetensors reader owns only immutable metadata and engramTables.
-        std::future<void> tables;
-        if (model->ngramDevice == "cpu" && model->weight.dicts.count("model_directory")) {
-            auto *ds = dynamic_cast<DeepSeekV41Model *>(model);
-            if (ds) {
-                std::string dir = model->weight.dicts.at("model_directory");
-                const auto extra = model->weight.dicts.find("engram_table_dir");
-                if (extra != model->weight.dicts.end() && !extra->second.empty()) dir = extra->second;
-                if (const char *path = std::getenv("FASTLLM_DSV41_ENGRAM_PATH"); path && *path) dir = path;
-                if (!dir.empty() && dir.back() != '/') dir += '/';
-                tables = std::async(std::launch::async, [ds,dir] { ds->LoadTables(dir, false); });
-            }
-        }
         auto loadSafeTensorRange = [&](int st, int end) {
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];

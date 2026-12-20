@@ -37,6 +37,14 @@ int main() {
     std::fill(copy.begin(),copy.end(),77);
     dsv41::readTensor(path,93,copy.data()+1,len-93);
     assert(copy.front()==77 && copy[len-92]==77 && !memcmp(input.data()+93,copy.data()+1,len-93));
+    // Reuse a reader across a misaligned scale plane, a large tiled
+    // projection and a buffered tail. No neighbouring bytes may be copied.
+    for (size_t count : {size_t(368640), size_t((9u<<20)+17), size_t(23)}) {
+        const size_t pos = len - count;
+        std::fill_n(copy.data(),count+2,77);
+        dsv41::readTensor(path,pos,copy.data()+1,count);
+        assert(copy[0]==77 && copy[count+1]==77 && !memcmp(input.data()+pos,copy.data()+1,count));
+    }
     bool error=false;
     try { dsv41::readTensor(path,UINT64_MAX,copy.data(),1); } catch(...) { error=true; }
     assert(error);

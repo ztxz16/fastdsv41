@@ -19,6 +19,7 @@ static Options parse(int argc,char** argv) {
              "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
         exit(0);
     }
+    int loadThreads=0;
     o.path=argv[1];
     for(int i=2;i<argc;i++){
         std::string key=argv[i];
@@ -41,7 +42,7 @@ static Options parse(int argc,char** argv) {
         else if(key=="--batch") o.batch=number(1,256);
         else if(key=="--layers") o.layers=number(0,40);
         else if(key=="--threads") o.threads=number(1,1024);
-        else if(key=="--load-threads") dsv41::loadThreads=number(1,64);
+        else if(key=="--load-threads") loadThreads=number(1,64);
         else if(key=="--cache") {
             const auto x=arg();
             size_t start=0;
@@ -115,6 +116,9 @@ static Options parse(int argc,char** argv) {
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
         (o.kv!="fp4" && o.kv!="fp8" && o.kv!="bf16"))
         throw std::invalid_argument("incompatible layout or memory options");
+    // Hybrid workers also pack, place and register host experts. Extra
+    // readers beyond saturation compete for the same memory-map lock.
+    dsv41::loadThreads = loadThreads ? loadThreads : (o.gpu ? 24 : 12);
     return o;
 }
 static void run(int argc,char** argv) {

@@ -11,6 +11,7 @@
 //
 
 #include "deepseekv41.h"
+#include "devices/numas/host_placement.h"
 #include "devices/cuda/deepseekv41-fusion.h"
 #include "pd.h"
 #include "deepseekv41_execution.h"
@@ -2219,6 +2220,18 @@ namespace fastllm {
                     table->scaleStorage.resize(scaleInfo.bytes);
                     dataPtr = table->dataStorage.data();
                     scalePtr = table->scaleStorage.data();
+                }
+                // Engram lookups are shared by all workers. Avoid concentrating
+                // the two large tables on the socket of the first reader.
+                if (anon && ngramDevice == "cpu") {
+                    const auto &topology = host::topology();
+                    const int shards = topology.shards(GetThreads());
+                    if (shards > 1) {
+                        host::NodeSet set;
+                        for (int i = 0; i < shards; ++i) set.add(topology.nodes[i]);
+                        set.bind(dataPtr, weightInfo.bytes, false, true);
+                        set.bind(scalePtr, scaleInfo.bytes, false, true);
+                    }
                 }
                 dsv41::readRange(weightInfo.fileName, weightInfo.offset, dataPtr, weightInfo.bytes);
                 dsv41::readRange(scaleInfo.fileName, scaleInfo.offset, scalePtr, scaleInfo.bytes);
