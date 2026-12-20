@@ -4,6 +4,8 @@
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdexcept>

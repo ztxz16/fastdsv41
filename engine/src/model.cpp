@@ -1008,6 +1008,7 @@ namespace fastllm {
         std::vector <std::uint64_t> data_offsets;
 
         uint64_t len, bytes;
+        uint64_t packedBufferBytes = 0;
         uint8_t *buffer = nullptr;
         float *minsBuffer = nullptr, *scalesBuffer = nullptr;
         int blockK = -1, blockM = -1;
@@ -1258,6 +1259,7 @@ namespace fastllm {
                 dsv41::readTensor(fileName, data_offsets[0], buffer, dataBytes);
                 if (packed) {
                     dsv41::readTensor(scale.fileName, scale.data_offsets[0], buffer + dataBytes, scaleBytes);
+                    packedBufferBytes = dataBytes + scaleBytes;
                 } else {
                     AssertInFastLLM(scale.buffer != nullptr,
                                     "CreateBufferWithScale error: scale buffer is empty.");
@@ -1677,6 +1679,7 @@ namespace fastllm {
         }
 
         void ClearBuffer() {
+            packedBufferBytes = 0;
             delete[] buffer;
             buffer = nullptr;
             delete[] minsBuffer;
@@ -2137,20 +2140,21 @@ namespace fastllm {
             weight.numasData.empty() && weight.scales.empty() && !weight.expansionSize &&
             weight.dims.size() == 2 && tensor.shape.size() == 2 && tensor.blockK == 1 &&
             tensor.blockM == 32 && weight.dims[0] > 0 && weight.dims[1] > 0 &&
-            weight.dims[0] == tensor.shape[0] && weight.dims[1] == 2 * tensor.shape[1] &&
+            weight.strides.size() == 2 && weight.strides[1] == 1 && weight.strides[0] == weight.dims[1] &&
+            weight.dims[0] == tensor.shape[0] && weight.dims[1] / 2 == tensor.shape[1] &&
             weight.dims[1] % 32 == 0 && tensor.buffer && !tensor.minsBuffer && !tensor.scalesBuffer &&
-            tensor.bytes == GetNVFP4WeightBytes(weight.dims[0], weight.dims[1])) {
+            tensor.bytes == GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]) &&
+            tensor.packedBufferBytes == GetNVFP4StorageBytes(weight.dims[0], weight.dims[1], 1, 32)) {
             weight.blockK = tensor.blockK;
             weight.blockM = tensor.blockM;
             weight.UpdateUnitSize();
-            if (weight.GetBytes() == GetNVFP4StorageBytes(weight.dims[0], weight.dims[1], 1, 32)) {
-                weight.weightType = WeightType::AUTO;
-                weight.expansionSize = weight.Count(0);
-                weight.expansionBytes = weight.GetBytes();
-                weight.cpuData = tensor.buffer;
-                tensor.buffer = nullptr;
-                return true;
-            }
+            weight.weightType = WeightType::AUTO;
+            weight.expansionSize = weight.Count(0);
+            weight.expansionBytes = tensor.packedBufferBytes;
+            weight.cpuData = tensor.buffer;
+            tensor.buffer = nullptr;
+            tensor.packedBufferBytes = 0;
+            return true;
         }
         const bool convertBfloat16InPlace =
             sourceDataType == DataType::BFLOAT16 &&
