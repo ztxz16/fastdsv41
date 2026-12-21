@@ -918,6 +918,13 @@ struct NativeMoeMailbox {
                 resident ? 0 : 1, w.routeMap, w.routes), "EXL3 graph expert compute failed");
             return;
         }
+        // The single-row mailbox has no route map. Keep native Blackwell
+        // and non-planar dispatch intact; padded MMA also handles misses.
+        if (FastllmCudaRuntimeArch() < 100 && CanUsePlanarMxfp4Mma(layout)) {
+            LaunchPlanarMxfp4(w.compute->quantized, w.compute->gate, layout, records, slots,
+                scores, w.topk, w.compute->partial, nullptr, w.topk, stream);
+            return;
+        }
         if (resident && w.hidden % 256 == 0 && layout.inter % 32 == 0 && FastllmCudaRuntimeArch() == 120) {
             if (layout.planarMxfp4)
                 fastllm::cuda::dsv41_cache::LaunchPlanarGateResident(
@@ -1048,7 +1055,8 @@ struct NativeMoeMailbox {
         w.pointers = {input.cudaData, index.cudaData, score.cudaData, output.cudaData};
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, cache.device) != cudaSuccess) return nullptr;
-        if (layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0) (void)Mxfp4BatchMmaSupported();
+        // Probe kernel attributes outside graph capture.
+        (void)CanUsePlanarMxfp4Mma(layout);
         w.mixedMma = !w.standard && w.rows > 1 && w.routes <= 65535 && w.routeMap &&
             layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0 &&
             w.hidden % 64 == 0 && layout.inter % 32 == 0 && input.dataType == fastllm::BFLOAT16 &&

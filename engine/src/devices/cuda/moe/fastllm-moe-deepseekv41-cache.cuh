@@ -46,33 +46,41 @@ __device__ inline float2 DotGateUp(const __nv_bfloat16 *input, const uint8_t *ga
     }
     return make_float2(gs, us);
 }
-// Shared activation epilogue for ordinary and tiled single-token projections.
+// Match the BF16 rounding boundaries in the scalar and MMA projections.
+__device__ __forceinline__ float ScoredGate(float2 pair, float score, float limit, const float *siluTable) {
+    float gate = BFloat(pair.x), up = BFloat(pair.y);
+    if (limit > 0) {
+        gate = fminf(gate, limit);
+        up = fmaxf(-limit, fminf(up, limit));
+    }
+    const float value = __fmul_rn(FastllmCudaBFloat16Silu(gate, siluTable), up);
+    return BFloat(__fmul_rn(value, score));
+}
+
+// A full warp quantizes one block of 32 channels.
+__device__ __forceinline__ void StoreGateBlock(float value, __nv_bfloat16 *activation,
+        int route, int inter, int lane) {
+    float amax = fmaxf(1e-4f, fabsf(value));
+    for (int delta = 16; delta; delta >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta));
+    const unsigned bits = __float_as_uint(amax / 448.0f);
+    const int exponent = int((bits >> 23) & 255) - 127 + ((bits & 0x7fffff) != 0);
+    const float scale = exp2f(float(exponent));
+    const float q = fmaxf(-448.0f, fminf(448.0f, value / scale));
+    activation[size_t(route) * inter + blockIdx.x * 32 + lane] =
+        __float2bfloat16_rn(float(__nv_fp8_e4m3(q)) * scale);
+}
+
 __device__ inline void StoreGate(float2 pair, float score, __nv_bfloat16 *activation,
         int route, int inter, float limit, const float *siluTable) {
-    float gate = BFloat(pair.x), up = BFloat(pair.y);
     __shared__ float values[32];
-    if ((threadIdx.x & 15) == 0) {
-        if (limit > 0) {
-            gate = fminf(gate, limit);
-            up = fmaxf(-limit, fminf(up, limit));
-        }
-        float value = __fmul_rn(FastllmCudaBFloat16Silu(gate, siluTable), up);
-        values[threadIdx.x / 16] = BFloat(__fmul_rn(value, score));
-    }
+    if ((threadIdx.x & 15) == 0)
+        values[threadIdx.x / 16] = ScoredGate(pair, score, limit, siluTable);
     __syncthreads();
-    if (threadIdx.x < 32) {
-        float value = values[threadIdx.x];
-        float amax = fmaxf(1e-4f, fabsf(value));
-        for (int delta = 16; delta; delta >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta));
-        const unsigned bits = __float_as_uint(amax / 448.0f);
-        const int exponent = int((bits >> 23) & 255) - 127 + ((bits & 0x7fffff) != 0);
-        const float scale = exp2f(float(exponent));
-        const float q = fmaxf(-448.0f, fminf(448.0f, value / scale));
-        activation[route * inter + blockIdx.x * 32 + threadIdx.x] =
-            __float2bfloat16_rn(float(__nv_fp8_e4m3(q)) * scale);
-    }
+    if (threadIdx.x < 32)
+        StoreGateBlock(values[threadIdx.x], activation, route, inter, threadIdx.x);
 }
+
 template <bool Batched = false, bool Disk = false>
 __global__ void Gate(const __nv_bfloat16 *input, const int32_t *slots, const uint8_t *records, const float *scores,
                      __nv_bfloat16 *activation, int hidden, int inter, size_t stride, float limit, int topk = 1,
@@ -248,28 +256,24 @@ static __global__ void Down(const __nv_bfloat16 *activation, const int32_t *slot
 // boundaries are independent of request count; partial and nonrepeated groups
 // retain the same accumulation and BF16/FP8 rounding as the scalar route path.
 constexpr int kExpertRouteTile = 4;
-constexpr int kExpertMmaRouteTile = 16;
-template<int Capacity = kExpertRouteTile>
 __device__ inline int ExpertRouteTile(const int32_t *slots, int selected, int routes) {
     const int slot = slots[selected];
     if (slot < 0) return 0;
     int first = selected;
-    while (first % Capacity && slots[first - 1] == slot) --first;
+    while (first % kExpertRouteTile && slots[first - 1] == slot) --first;
     int count = 1;
-    while (count < Capacity - first % Capacity && first + count < routes &&
+    while (count < kExpertRouteTile - first % kExpertRouteTile && first + count < routes &&
            slots[first + count] == slot) ++count;
     // A pair is already served efficiently from L2 by the scalar CTAs.
     // Register reuse pays off only when it removes more repeated decodes.
     if (count <= 2) return 1;
     return first == selected ? count : 0;
 }
-template<bool SmallOnly = false>
-__global__ void GateReuse(const __nv_bfloat16 *input, const int32_t *slots,
+static __global__ void GateReuse(const __nv_bfloat16 *input, const int32_t *slots,
         const uint8_t *records, const float *scores, __nv_bfloat16 *activation,
         int hidden, int inter, size_t stride, float limit, int topk,
         const int32_t *routeMap, int routes, bool planar, const float *siluTable = nullptr) {
     const int selected = blockIdx.y;
-    if constexpr (SmallOnly) if (ExpertRouteTile<kExpertMmaRouteTile>(slots,selected,routes) != 1) return;
     const int count = ExpertRouteTile(slots, selected, routes);
     if (!count) return;
     const int lane = threadIdx.x & 15, column = blockIdx.x * 32 + threadIdx.x / 16;
@@ -313,12 +317,10 @@ __global__ void GateReuse(const __nv_bfloat16 *input, const int32_t *slots,
         __syncthreads();
     }
 }
-template<bool SmallOnly = false>
-__global__ void DownReuse(const __nv_bfloat16 *activation, const int32_t *slots,
+static __global__ void DownReuse(const __nv_bfloat16 *activation, const int32_t *slots,
         const uint8_t *records, float *output, int hidden, int inter, size_t stride,
         size_t downOffset, const int32_t *routeMap, int routes, bool planar) {
     const int selected=blockIdx.y;
-    if constexpr (SmallOnly) if (ExpertRouteTile<kExpertMmaRouteTile>(slots,selected,routes) != 1) return;
     const int count=ExpertRouteTile(slots,selected,routes);
     if(!count)return;
     const int lane=threadIdx.x&15,column=blockIdx.x*8+threadIdx.x/16,blocks=inter/32;

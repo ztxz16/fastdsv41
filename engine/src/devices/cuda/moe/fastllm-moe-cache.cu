@@ -4626,10 +4626,11 @@ static bool Mxfp4BatchMmaSupported() {
 #if defined(CUDA_NO_TENSOR_CORE) || defined(USE_ROCM)
     return false;
 #else
-    static thread_local std::map<int, bool> supported;
+    // Cache the common device ordinals without allocating on a worker thread.
+    static thread_local std::array<int8_t, 16> supported{};
     const int device = FastllmCudaGetDevice();
-    auto found = supported.find(device);
-    if (found != supported.end()) return found->second;
+    const bool cached = size_t(device) < supported.size();
+    if (cached && supported[device]) return supported[device] > 0;
     if (FastllmCudaGraphIsCapturingFast()) return false;
     cudaDeviceProp properties{};
     cudaFuncAttributes gate{}, down{};
@@ -4641,9 +4642,28 @@ static bool Mxfp4BatchMmaSupported() {
         gate.ptxVersion >= 80 && down.ptxVersion >= 80 &&
         gate.maxThreadsPerBlock >= 512 && down.maxThreadsPerBlock >= 256;
     if (!ok) (void)cudaGetLastError();
-    supported.emplace(device, ok);
+    if (cached) supported[device] = ok ? 1 : -1;
     return ok;
 #endif
+}
+
+static bool CanUsePlanarMxfp4Mma(const OffloadLayout &layout) {
+    return layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0 && layout.planarMxfp4 &&
+        layout.hidden % 32 == 0 && layout.inter % 32 == 0 && Mxfp4BatchMmaSupported();
+}
+
+static void LaunchPlanarMxfp4(const fastllm::Data &input, fastllm::Data &activation,
+        const OffloadLayout &layout, const uint8_t *records, const int32_t *slots,
+        const float *scores, int topk, float *perExpert, const int32_t *routeMap,
+        int routes, cudaStream_t stream) {
+    using namespace fastllm::cuda::dsv41_cache;
+    GateMmaBatch<<<dim3(layout.inter / 32, routes), 512, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(input.cudaData), slots, records, scores,
+        static_cast<__nv_bfloat16 *>(activation.cudaData), layout.hidden, layout.inter,
+        layout.recordStride, layout.swigluLimit, topk, routeMap, routes, FastllmCudaBFloat16SiluTable());
+    DownMmaBatch<<<dim3(layout.hidden / 16, routes), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(activation.cudaData), slots, records, perExpert,
+        layout.hidden, layout.inter, layout.recordStride, layout.downOffset, routeMap, routes);
 }
 
 static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activation,
@@ -4665,27 +4685,9 @@ static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activ
             scores, topk, perExpert, view.routeMap, view.routeCount);
     if (layout.weightType != fastllm::NVFP4_BLOCK_32_E8M0) return false;
     using namespace fastllm::cuda::dsv41_cache;
-    if (grouped && view.routeMap && layout.hidden % 32 == 0 && layout.inter % 32 == 0 &&
-            Mxfp4BatchMmaSupported()) {
-        // Select by actual expert reuse on device. One/two-route groups retain
-        // the existing SIMT geometry; larger groups share decoded MMA fragments.
-        const int tiles = (view.routeCount + batch_mma::Tokens - 1) / batch_mma::Tokens;
-        GateReuse<true><<<dim3(layout.inter / 32, view.routeCount), 512, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)input.cudaData, view.routeSlots, view.records, scores,
-            (__nv_bfloat16 *)activation.cudaData, layout.hidden, layout.inter,
-            layout.recordStride, layout.swigluLimit, topk, view.routeMap, view.routeCount, layout.planarMxfp4, FastllmCudaBFloat16SiluTable());
-        GateMmaBatch<<<dim3(layout.inter / 32, tiles), 512, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)input.cudaData, view.routeSlots, view.records, scores,
-            (__nv_bfloat16 *)activation.cudaData, layout.hidden, layout.inter,
-            layout.recordStride, layout.swigluLimit, topk, view.routeMap, view.routeCount, layout.planarMxfp4, FastllmCudaBFloat16SiluTable());
-        DownReuse<true><<<dim3(layout.hidden / 8, view.routeCount), 128, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)activation.cudaData, view.routeSlots, view.records, perExpert,
-            layout.hidden, layout.inter, layout.recordStride, layout.downOffset,
-            view.routeMap, view.routeCount, layout.planarMxfp4);
-        DownMmaBatch<<<dim3(layout.hidden / 16, tiles), 256, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)activation.cudaData, view.routeSlots, view.records, perExpert,
-            layout.hidden, layout.inter, layout.recordStride, layout.downOffset,
-            view.routeMap, view.routeCount, layout.planarMxfp4);
+    if (view.routeMap && CanUsePlanarMxfp4Mma(layout)) {
+        LaunchPlanarMxfp4(input, activation, layout, view.records, view.routeSlots, scores,
+            topk, perExpert, view.routeMap, view.routeCount, cudaStreamPerThread);
     } else if (grouped && view.routeMap) {
         GateReuse<<<dim3(layout.inter / 32, view.routeCount), 512, 0, cudaStreamPerThread>>>(
             (const __nv_bfloat16 *)input.cudaData, view.routeSlots, view.records, scores,
@@ -5139,8 +5141,10 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         cpuCount += work.Owners()[r] == -1;
     }
     const int gpuCount = hits + stagedRoutes;
-    const bool groupedEnabled = v41Batch && layout.weightType == NVFP4_BLOCK_32_E8M0 &&
-        layout.planarMxfp4;
+    // MMA already handles singleton and repeated runs in one launch.
+    // Only the SIMT fallback needs separate reuse and scalar batches.
+    const bool groupedSimt = v41Batch && layout.weightType == NVFP4_BLOCK_32_E8M0 &&
+        layout.planarMxfp4 && !CanUsePlanarMxfp4Mma(layout);
     int groupedResident = 0;
     std::array<int, maxRoutes + 1> stagedOffsets;
     stagedOffsets[0] = hits;
@@ -5155,11 +5159,11 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             return left != right ? left < right : a < b;
         });
         for (int i = 0; i < hits; ++i) work.BatchSlots()[i] = work.Resident()[work.BatchRoutes()[i]];
-        if (groupedEnabled && hits >= 12) {
+        if (groupedSimt && hits >= 12) {
             // Larger resident batches amortize padded rows across enough
             // experts. Keep small singleton batches on the CUDA GEMV path.
             groupedResident = hits;
-        } else if (groupedEnabled) {
+        } else if (groupedSimt) {
             // Keep repeated slots together at the front. Singleton experts
             // retain GEMV instead of wasting a padded Tensor Core tile.
             std::array<int, maxRoutes> slots, maps;
@@ -5189,13 +5193,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         // The final slot holds a dynamic resident count for graph replay.
         allocate(work.batchSlots, INT32, {maxRoutes + 1});
         allocate(work.batchRoutes, INT32, {routes});
-        const size_t bytes = v41Batch
-            ? FastllmCudaMoeGGUFCacheWorkspaceBytes(hidden, layout.inter)
-            : FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(hidden, layout.inter, rows, topk);
-        if (groupedEnabled && !layout.planarMxfp4) {
-            const size_t rawBytes = size_t(routes) * 2 * layout.inter * sizeof(uint16_t);
-            allocate(work.batchWorkspace, INT8, {int(std::max(bytes, rawBytes))});
-        } else if (batchGGUF && bytes) allocate(work.batchWorkspace, INT8, {int(bytes)});
+        if (batchGGUF) {
+            const size_t bytes = v41Batch
+                ? FastllmCudaMoeGGUFCacheWorkspaceBytes(hidden, layout.inter)
+                : FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(hidden, layout.inter, rows, topk);
+            if (bytes) allocate(work.batchWorkspace, INT8, {int(bytes)});
+        }
     }
     const int admissionSlots = !work.cache ? 0 : work.cache->layerSlots.empty()
         ? work.cache->slots : work.cache->layerSlots[work.table].count;
@@ -5383,7 +5386,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                     temporary.routeSlots, temporary.routeMap, temporary.routeCount, nullptr, topk, work.GpuOutput())
                     : ComputeBatchExperts(*gpuInput, work.gate, output,
                     layout, temporary, static_cast<float *>(work.scores.cudaData), topk, work.GpuOutput(),
-                    groupedEnabled && temporary.routeCount >= 4);
+                    groupedSimt && temporary.routeCount >= 4);
                 AssertInFastLLM(computed, "Verify staged expert batch failed.\n");
                 temporary.q8InputPrepared = true;
                 checkCudaErrors("Verify staged done", cudaEventRecord(overlap->stagedDone[i], cudaStreamPerThread));

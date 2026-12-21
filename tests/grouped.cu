@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "../engine/src/devices/cuda/moe/fastllm-moe-mxfp4-batch.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -16,7 +17,7 @@ template<class T> T* alloc(size_t n){
     OK(cudaMallocManaged(&p,n*sizeof(T)));
     return p;
 }
-static void check(int hidden,int inter,int k,int rows) {
+static void check(int hidden,int inter,int k,int rows,bool portable) {
     const int n=rows*k, experts=4;
     const size_t down=2*inter*hidden/32*17, stride=down+inter*hidden/32*17+64;
     auto *slots=alloc<int>(n),*routes=alloc<int>(n);
@@ -30,7 +31,9 @@ static void check(int hidden,int inter,int k,int rows) {
         scores[i]=float(i%4+1)/4;
         routes[i]=i;
     }
-    std::shuffle(routes,routes+n,rng);
+    // Single-row mailbox launches use the identity mapping without a route table.
+    const bool direct = portable && rows == 1;
+    if (!direct) std::shuffle(routes,routes+n,rng);
     std::fill_n(out,n*hidden,-1234.f);
     for(int i=0;i<experts;++i)for(int pass=0;pass<2;++pass){
         uint8_t*m=w+i*stride+(pass?down:0);
@@ -48,20 +51,33 @@ static void check(int hidden,int inter,int k,int rows) {
         }
         return float(BF(sum));
     };
-    auto *packed=alloc<BF>(rows*hidden);
-    assert(dsv41::packInput(x,packed,rows,hidden));
-    assert(dsv41::launchGrouped(packed,a,w,slots,routes,scores,out,n,hidden,inter,k,stride,down,10,nullptr));
+    auto *packed = portable ? nullptr : alloc<BF>(rows*hidden);
+    if (portable) {
+        // These inputs are exactly representable after block quantization.
+        // Exercise mixed runs, a tile crossing, missing slots and the tail.
+        using namespace fastllm::cuda::dsv41_cache;
+        const auto *map = direct ? nullptr : routes;
+        GateMmaBatch<<<dim3(inter/32,n),512>>>(x,slots,w,scores,a,hidden,inter,stride,10,k,map,n);
+        DownMmaBatch<<<dim3(hidden/16,n),256>>>(a,slots,w,out,hidden,inter,stride,down,map,n);
+    } else {
+        assert(dsv41::packInput(x,packed,rows,hidden));
+        assert(dsv41::launchGrouped(packed,a,w,slots,routes,scores,out,n,hidden,inter,k,stride,down,10,nullptr));
+    }
     OK(cudaDeviceSynchronize());
-    auto unpack=[](BF *p,int width,int row,int i) {
+    auto unpack=[portable](BF *p,int width,int row,int i) {
+        if (portable) return float(p[row*width+i]);
         auto *raw=reinterpret_cast<uint8_t*>(p)+row*2*width;
         __nv_fp8_e4m3 q;
         q.__x=raw[i];
         return std::ldexp(float(q),int(raw[width+i/32])-127);
     };
-    for(int i=0;i<rows*hidden;i++)assert(unpack(packed,hidden,i/hidden,i%hidden)==float(x[i]));
+    if (!portable) for(int i=0;i<rows*hidden;i++)assert(unpack(packed,hidden,i/hidden,i%hidden)==float(x[i]));
     for(int j=0;j<n;j++){
         int r=routes[j];
-        if(slots[j]<0){assert(out[r*hidden]==-1234.f);continue;}
+        if (slots[j] < 0) {
+            for (int i = 0; i < hidden; ++i) assert(out[r*hidden+i] == -1234.f);
+            continue;
+        }
         auto *m=w+slots[j]*stride;
         auto *input=x+(r/k)*hidden;
         for(int block=0;block<inter;block+=32){
@@ -82,8 +98,11 @@ static void check(int hidden,int inter,int k,int rows) {
     for(void *p:std::vector<void*>{slots,routes,scores,out,x,a,w,packed})OK(cudaFree(p));
 }
 int main(){
-    check(128,96,3,5);
-    check(320,256,6,6);
-    check(384,288,4,9);
+    check(128,96,3,1,true);
+    for (bool portable : {false, true}) {
+        check(128,96,3,5,portable);
+        check(320,256,6,6,portable);
+        check(384,288,4,9,portable);
+    }
     puts("OK CUDA grouped vs independent CPU unpack, SwiGLU, block quantization, down and route order");
 }
