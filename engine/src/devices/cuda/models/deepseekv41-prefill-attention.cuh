@@ -31,7 +31,9 @@ __global__ void V41PrefillKeys(const __nv_bfloat16 *chunk, const __nv_bfloat16 *
 __global__ void V41PrefillCandidates(const int32_t *compressed, int32_t *output,
                                     int rows, int window, int start, int ringRows,
                                     int capacity, int top) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
+    // A long chunk can exceed the 65535-block grid.y limit.
+    const int token = blockIdx.x;
+    const int c = blockIdx.y * blockDim.x + threadIdx.x;
     const int width = window + top;
     if (c >= width) return;
     int id = -1;
@@ -75,9 +77,10 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
     const size_t keyBytes = size_t(total) * 512 * sizeof(__nv_bfloat16);
     const size_t indexBytes = size_t(rows) * width * sizeof(int32_t);
     const size_t scratchBytes = keyBytes + indexBytes + sizeof(int);
-    // Leave ample room for the generic MMA packer's separate bounded scratch.
+    // Bound staging independently from the MMA packer. The full index
+    // matrix alone can exceed 64 MiB. TryMalloc still permits fallback.
     if (!width || total > std::numeric_limits<int>::max() ||
-        scratchBytes > 64ull * 1024 * 1024) return false;
+        scratchBytes > 384ull * 1024 * 1024) return false;
     void *allocation = nullptr;
     if (FastllmCudaTryMalloc(&allocation, scratchBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
     struct Scratch {
@@ -103,7 +106,7 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
         cmpPacked ? static_cast<const uint8_t *>(compressed->cudaData) : nullptr,
         static_cast<__nv_bfloat16 *>(latent.cudaData), rows, ringRows,
         ringMode, ringPacked ? ring->dims[2] : 0, cmpMode, cmpPacked ? compressed->dims[2] : 0, unsafe);
-    V41PrefillCandidates<<<dim3((width + 255) / 256, rows), 256, 0, cudaStreamPerThread>>>(
+    V41PrefillCandidates<<<dim3(rows, (width + 255) / 256), 256, 0, cudaStreamPerThread>>>(
         hasCompressed ? static_cast<const int32_t *>(indices->cudaData) : nullptr,
         static_cast<int32_t *>(selected.cudaData), rows, window, start, ringRows, cap, top);
     FastllmCudaHybridCheck(cudaGetLastError());

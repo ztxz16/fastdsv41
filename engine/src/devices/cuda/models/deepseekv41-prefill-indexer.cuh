@@ -11,44 +11,45 @@ __global__ void V41IndexerUnpackKeys(const T *keys, const uint8_t *packed,
         : V41Load<T>(keys, size_t(row) * 128 + d);
 }
 
-__global__ void V41IndexerPrefillDots(const __nv_bfloat16 *query, const float *keys,
-                                     float *dots, int candidates, int first,
-                                     int ratio, int startPos) {
-    const int token = blockIdx.z, head = blockIdx.y * 8 + threadIdx.x / 32;
-    const int visible = min(candidates, (startPos + first + token + 1) / ratio);
-    if (blockIdx.x * 32 >= visible) return;
-    const int candidate = blockIdx.x * 32 + threadIdx.x % 32;
-    __shared__ float keyTile[128][33], queryTile[8][128];
-    for (int i = threadIdx.x; i < 32 * 128; i += 256) {
-        const int row = i / 128, d = i % 128, source = blockIdx.x * 32 + row;
-        keyTile[d][row] = source < visible ? keys[size_t(source) * 128 + d] : 0.f;
-    }
-    for (int i = threadIdx.x; i < 8 * 128; i += 256)
-        queryTile[i / 128][i % 128] = __bfloat162float(
-            query[(size_t(token) * 32 + blockIdx.y * 8) * 128 + i]);
-    __syncthreads();
-    if (candidate >= visible) return;
-    float sum = 0.f;
-    // Same 128 FMAs, in the same order, as the scalar score kernel.
-    #pragma unroll
-    for (int d = 0; d < 128; ++d)
-        sum += queryTile[threadIdx.x / 32][d] * keyTile[d][threadIdx.x % 32];
-    dots[(size_t(token) * 32 + head) * candidates + candidate] = sum;
-}
-
-__global__ void V41IndexerPrefillReduce(const float *dots, const float *weights,
-                                       float *output, int candidates, int first,
+// One warp per 4-head slice, four independent dot products per lane.
+// Reuse the key tile across all heads and preserve both FMA orders.
+__global__ void V41IndexerPrefillScores(const __nv_bfloat16 *query, const float *keys,
+                                       const float *weights, float *output, int candidates,
                                        int ratio, int startPos) {
-    const int candidate = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
-    if (candidate >= candidates) return;
-    if (candidate >= (startPos + first + token + 1) / ratio) {
-        output[size_t(token) * candidates + candidate] = -INFINITY;
+    const int token = blockIdx.x, first = blockIdx.y * 32;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int visible = min(candidates, (startPos + token + 1) / ratio);
+    if (first >= visible) {
+        if (!warp && first + lane < candidates)
+            output[size_t(token) * candidates + first + lane] = -INFINITY;
         return;
     }
-    float sum = 0.f;
-    for (int h = 0; h < 32; ++h)
-        sum += fmaxf(dots[(size_t(token) * 32 + h) * candidates + candidate], 0.f) * weights[token * 32 + h];
-    output[size_t(token) * candidates + candidate] = sum;
+    __shared__ float keyTile[128][33], q[32][128], dots[32][32];
+    for (int i = threadIdx.x; i < 32 * 128; i += 256) {
+        const int row = i / 128, d = i % 128;
+        keyTile[d][row] = first + row < visible ? keys[size_t(first + row) * 128 + d] : 0.f;
+        q[row][d] = __bfloat162float(query[size_t(token) * 32 * 128 + i]);
+    }
+    __syncthreads();
+    float sum[4] = {};
+#pragma unroll 8
+    for (int d = 0; d < 128; ++d) {
+        const float key = keyTile[d][lane];
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            sum[h] += q[warp * 4 + h][d] * key;
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+        dots[warp * 4 + h][lane] = fmaxf(sum[h], 0.f);
+    __syncthreads();
+    if (!warp && first + lane < candidates) {
+        float score = 0.f;
+#pragma unroll
+        for (int h = 0; h < 32; ++h)
+            score += dots[h][lane] * weights[size_t(token) * 32 + h];
+        output[size_t(token) * candidates + first + lane] = first + lane < visible ? score : -INFINITY;
+    }
 }
 
 static bool V41TryIndexerPrefill(const Data &query, const Data &weights,
@@ -62,17 +63,15 @@ static bool V41TryIndexerPrefill(const Data &query, const Data &weights,
     const int rows = query.dims[1], candidates = keys.dims[1];
     constexpr size_t budget = 32ull * 1024 * 1024;
     const size_t keyBytes = size_t(candidates) * 128 * sizeof(float);
-    const size_t rowBytes = size_t(candidates) * 32 * sizeof(float);
-    if (!rowBytes || keyBytes >= budget || rowBytes > budget - keyBytes) return false;
-    const int batch = std::min(32, int((budget - keyBytes) / rowBytes));
+    if (!keyBytes || keyBytes > budget) return false;
     void *allocation = nullptr;
-    if (FastllmCudaTryMalloc(&allocation, keyBytes + batch * rowBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (FastllmCudaTryMalloc(&allocation, keyBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
         return false;
     struct Scratch {
         void *ptr;
         ~Scratch() { if (!FastllmCudaFreeAfterCurrentThreadStream(ptr)) FastllmCudaFree(ptr); }
     } scratch{allocation};
-    auto *decoded = static_cast<float *>(allocation), *dots = decoded + size_t(candidates) * 128;
+    auto *decoded = static_cast<float *>(allocation);
     const bool packed = keys.dataType == DataType::INT8;
     if (packed || keys.dataType == DataType::BFLOAT16)
         V41IndexerUnpackKeys<<<candidates, 128, 0, cudaStreamPerThread>>>(
@@ -83,16 +82,9 @@ static bool V41TryIndexerPrefill(const Data &query, const Data &weights,
         V41IndexerUnpackKeys<<<candidates, 128, 0, cudaStreamPerThread>>>(
             static_cast<const float *>(keys.cudaData), nullptr, decoded, mode, 0);
     FastllmCudaHybridCheck(cudaGetLastError());
-    for (int first = 0; first < rows; first += batch) {
-        const int count = std::min(batch, rows - first);
-        V41IndexerPrefillDots<<<dim3((candidates + 31) / 32, 4, count), 256, 0, cudaStreamPerThread>>>(
-            static_cast<const __nv_bfloat16 *>(query.cudaData) + size_t(first) * 32 * 128,
-            decoded, dots, candidates, first, ratio, startPos);
-        V41IndexerPrefillReduce<<<dim3((candidates + 255) / 256, count), 256, 0, cudaStreamPerThread>>>(
-            dots, static_cast<const float *>(weights.cudaData) + size_t(first) * 32,
-            static_cast<float *>(output.cudaData) + size_t(first) * candidates,
-            candidates, first, ratio, startPos);
-        FastllmCudaHybridCheck(cudaGetLastError());
-    }
+    V41IndexerPrefillScores<<<dim3(rows, (candidates + 31) / 32), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const __nv_bfloat16 *>(query.cudaData), decoded, static_cast<const float *>(weights.cudaData),
+        static_cast<float *>(output.cudaData), candidates, ratio, startPos);
+    FastllmCudaHybridCheck(cudaGetLastError());
     return true;
 }

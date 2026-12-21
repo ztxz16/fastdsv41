@@ -17,7 +17,15 @@ __device__ __forceinline__ float WeightValue(unsigned code, float scale) {
     float pseudoHalf = __half2float(__ushort_as_half(bits));
     if constexpr (Compact) {
         if ((code & 127) == 127) return __int_as_float(0x7fffffff);
-        return __bfloat162float(__float2bfloat16_rn((pseudoHalf * 256.0f) * scale));
+        const float value = (pseudoHalf * 256.0f) * scale;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // E4M3 is exact in BF16. Skip the software BF16 round-trip on
+        // Turing for powers of two keeping every nonzero code normal.
+        // Finite E4M3 spans [2^-9, 448]; restrict scale to [2^-117, 2^119].
+        const unsigned scaleBits = __float_as_uint(scale);
+        if (!(scaleBits & 0x7fffffu) && scaleBits >= (10u << 23) && scaleBits <= (246u << 23)) return value;
+#endif
+        return __bfloat162float(__float2bfloat16_rn(value));
     } else {
         return __half2float(__float2half_rn((pseudoHalf * scale) * 256.0f));
     }
@@ -30,6 +38,9 @@ __device__ __forceinline__ void WarpDot(const __nv_bfloat16 *input, const uint8_
     const int group = blockIdx.y, first = blockIdx.z * Rows, lane = threadIdx.x % 32;
     const size_t weightRow = size_t(group) * rank + row;
     float sums[Rows] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 4
+#endif
     for (int k = lane * 4; k < hidden; k += 128) {
         uint32_t packed = *reinterpret_cast<const uint32_t *>(weight + weightRow * hidden + k);
         float scale = scales[(weightRow / 32) * (hidden / 32) + k / 32];
