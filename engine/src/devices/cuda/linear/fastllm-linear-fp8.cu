@@ -5855,6 +5855,18 @@ __global__ void FastllmCudaNVFP4Block16E8M02BFloat16Kernel(
 
     uint8_t *rowData = a + (size_t)row * perRow;
     __nv_bfloat16 *rowOut = b + (size_t)row * m;
+#ifndef USE_ROCM
+    if (block32 && m % 32 == 0) {
+        // A half warp consumes one complete E2M1 block. Decode a
+        // packed pair per lane and write a single aligned BF16x2.
+        for (int i = tid; i < m / 2; i += blockDim.x) {
+            const auto *block = rowData + (i >> 4) * 17;
+            const auto pair = fastllm::cuda::mxfp4::FP4Pair(block[i & 15], block[16]);
+            reinterpret_cast<__nv_bfloat162 *>(rowOut)[i] = __floats2bfloat162_rn(pair.x, pair.y);
+        }
+        return;
+    }
+#endif
     for (int i = tid; i < m; i += blockDim.x) {
         int block = block32 ? (i >> 5) : (i >> 4);
         int offset = block32 ? (i & 31) : (i & 15);
@@ -6701,7 +6713,9 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
         weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0;
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
-    if (FastllmCudaNVFP4UseGemv(n)) {
+    // The block-32 GEMV decodes weights for every four rows. Once
+    // multiple full tiles are needed, reuse a single dequantized matrix.
+    if (block32 ? n < 8 : FastllmCudaNVFP4UseGemv(n)) {
 #ifndef USE_ROCM
         if (block32 && m % 32 == 0) {
             // Use the smallest power-of-two row tile that is useful. Every
@@ -6730,56 +6744,37 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
     }
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
-    size_t wsBytes = 0;
     bool ownScratch = false;
-    __nv_bfloat16 *cudaBF16Weight = (__nv_bfloat16 *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(__nv_bfloat16), &wsBytes, &ownScratch);
-    size_t bytesPerRow = (size_t)m * sizeof(__nv_bfloat16);
-    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+    // Do not release a per-call FP32 output to the allocator while a
+    // queued GEMM or cast still uses it. The prefill upload stream could
+    // reuse that same address for the next expert. Keep both temporaries
+    // in the compute stream's dequant workspace until the final cast.
+    const size_t outBytes = block32 ? (size_t)n * k * sizeof(float) : 0;
+    const size_t weightOffset = (outBytes + 255) & ~size_t(255);
+    const size_t weightBytes = size_t(k) * m * sizeof(__nv_bfloat16);
+    auto *scratch = static_cast<uint8_t *>(FastllmBorrowDequantScratch(
+        weightOffset + weightBytes, nullptr, &ownScratch));
+    if (!scratch) throw std::runtime_error("NVFP4 dequantization workspace unavailable");
+    auto *cudaBF16Weight = reinterpret_cast<__nv_bfloat16 *>(scratch + weightOffset);
+    FastllmCudaNVFP4Block16E8M02BFloat16Kernel<<<k, std::min(256, m)>>>(
+        static_cast<uint8_t *>(weight.cudaData), cudaBF16Weight, m, packedBytesPerRow, block32);
 
-    float h_alpha = 1.0f, h_beta = 0.0f;
-    cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_16BF, ComputeType = CUDA_R_32F;
-    // BF16 output lets cuBLAS reduce partial sums in BF16 even with FP32
-    // compute. V4.1 requires FP32 accumulation followed by one BF16 cast.
-    // A FP32 destination preserves that boundary without changing the shared
-    // cuBLAS handle's math mode or disabling tensor cores.
-    fastllm::Data floatOutput(fastllm::DataType::FLOAT32, {n, k});
-    if (block32) {
-        floatOutput.ToDevice(fastllm::DataDevice::CUDA);
-        floatOutput.Allocate();
-        CType = CUDA_R_32F;
+    // Use FP32 output for block32 to prevent BF16 reduction of partial sums.
+    const float alpha = 1.0f, beta = 0.0f;
+    void *result = block32 ? static_cast<void *>(scratch) : static_cast<void *>(cudaOutput);
+    const auto status = cublasGemmEx(fastllmCublasHandle, CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
+        &alpha, cudaBF16Weight, CUDA_R_16BF, m, cudaInput, CUDA_R_16BF, m, &beta,
+        result, block32 ? CUDA_R_32F : CUDA_R_16BF, k, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        FastllmReleaseDequantScratch(scratch, ownScratch);
+        throw std::runtime_error("cublas error (BFloat16MatMulNVFP4Block16E8M0)");
     }
-    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-    int dequantThreads = std::min(256, m);
-
-    for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
-        int kc = std::min(maxRowsPerChunk, k - kOff);
-        FastllmCudaNVFP4Block16E8M02BFloat16Kernel <<< kc, dequantThreads >>>(
-            (uint8_t*)weight.cudaData + (size_t)kOff * packedBytesPerRow,
-            cudaBF16Weight, m, packedBytesPerRow, block32);
-
-        status = cublasGemmEx(fastllmCublasHandle,
-                              CUBLAS_OP_T, CUBLAS_OP_N,
-                              kc, n, m,
-                              &h_alpha, cudaBF16Weight, AType,
-                              m, cudaInput, BType,
-                              m, &h_beta,
-                              block32 ? (void*)((float*)floatOutput.cudaData + kOff) : (void*)(cudaOutput + kOff), CType,
-                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-        if (status != CUBLAS_STATUS_SUCCESS) {
-            printf("Error: cublas error (BFloat16MatMulNVFP4Block16E8M0).\n");
-            throw("cublas error");
-            exit(0);
-        }
-    }
-
-    if (block32) {
-        FastllmFloatToBF16(floatOutput.cudaData, cudaOutput, (size_t)n * k);
-    }
+    if (block32) FastllmFloatToBF16(result, cudaOutput, size_t(n) * k);
     if (cudaBiasData != nullptr) {
         FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
     }
 
-    FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
+    FastllmReleaseDequantScratch(scratch, ownScratch);
     FastllmCudaFinishInput(input, cudaInput);
     FastllmCudaFinishOutput(output, cudaOutput);
     return true;

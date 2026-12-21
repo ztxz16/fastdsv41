@@ -51,7 +51,9 @@ __device__ __forceinline__ float2 FP4Pair(unsigned packed, unsigned exponent) {
     unsigned halves = __byte_perm(lut, 0u, 0x1404u);
     halves |= ((packed & 8u) << 12) | ((packed & 128u) << 24);
     const float2 values = __half22float2(*reinterpret_cast<const __half2 *>(&halves));
-    return make_float2(BFloat(__fmul_rn(values.x,scale)), BFloat(__fmul_rn(values.y,scale)));
+    // E2M1 times an E8M0 power of two is exact in BF16 (including
+    // subnormals). Avoid two software BF16 round trips on pre-Ampere.
+    return make_float2(__fmul_rn(values.x, scale), __fmul_rn(values.y, scale));
 #endif
 }
 template<bool Planar = false>
