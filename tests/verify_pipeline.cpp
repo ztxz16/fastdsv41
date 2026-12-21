@@ -1,3 +1,4 @@
+#include "devices/moe_prefill_policy.h"
 #include "devices/verify_plan.h"
 #include "devices/numas/verify_pipeline.h"
 
@@ -79,7 +80,22 @@ static void routes() {
     }
 }
 
+static void prefillBudget() {
+    using namespace fastllm;
+    // A threshold cannot split a tie; maxCpuRoutes must reject the
+    // whole group without changing the cost of pinned GPU work.
+    const std::vector<MoePrefillExpertCost> routes{{4,false},{1,true},{4,false},{2,false}};
+    const auto whole = PredictSingleGpuPrefillSplit(routes, 0.1, 2.);
+    const auto limited = PredictSingleGpuPrefillSplit(routes, 0.1, 2., 9);
+    const auto exact = PredictSingleGpuPrefillSplit(routes, 0.1, 2., 10);
+    const auto none = PredictSingleGpuPrefillSplit(routes, 0.1, 2., 0);
+    assert(whole.limit == 5 && whole.gpuMs == 2. && exact.limit == whole.limit);
+    assert(limited.limit == 3 && limited.gpuMs == 6. && limited.cpuMs == 0.2);
+    assert(none.limit == 1 && none.cpuMs == 0. && none.gpuMs == 8.);
+}
+
 int main() {
+    prefillBudget();
     routes();
     scheduling();
     assert(VerifyPipeline::Fits(16, 64));

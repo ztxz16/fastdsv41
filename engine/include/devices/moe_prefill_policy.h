@@ -78,7 +78,7 @@ public:
 // strict improvement retains the original lowest-threshold tie break.
 inline MoePrefillSplit PredictSingleGpuPrefillSplit(
         const std::vector<MoePrefillExpertCost> &experts,
-        double cpuMsPerRoute, double gpuMsPerExpert) {
+        double cpuMsPerRoute, double gpuMsPerExpert, size_t maxCpuRoutes = SIZE_MAX) {
     std::vector<int> movable;
     size_t active = 0;
     for (const auto &e : experts) if (e.routes > 0) {
@@ -91,10 +91,12 @@ inline MoePrefillSplit PredictSingleGpuPrefillSplit(
     std::vector<double> gpuCosts(active + 1, 0);
     for (size_t i = 1; i <= active; ++i) gpuCosts[i] = gpuCosts[i - 1] + gpuMsPerExpert;
     MoePrefillSplit best{1, 0, gpuCosts[active]};
-    double routes = 0, bestCost = best.gpuMs;
+    size_t routes = 0;
+    double bestCost = best.gpuMs;
     for (size_t i = 0; i < movable.size();) {
         const int count = movable[i];
         do { routes += movable[i++]; } while (i < movable.size() && movable[i] == count);
+        if (routes > maxCpuRoutes) break;
         const double cpuMs = routes * cpuMsPerRoute, gpuMs = gpuCosts[active - i];
         const double cost = std::max(cpuMs, gpuMs);
         if (cost < bestCost) { best = {count + 1, cpuMs, gpuMs}; bestCost = cost; }

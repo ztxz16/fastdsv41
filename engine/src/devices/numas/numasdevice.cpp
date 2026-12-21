@@ -468,6 +468,9 @@ namespace fastllm {
         return sizes[probeExperts - 1] + 1;
     }
 
+    // Keep the CPU route budget aligned with the gathered-input workspace.
+    constexpr int kGatheredRouteTile = 2048;
+
     // 每张卡跑一个 GPU 专家的实测耗时（毫秒，EMA）。assist 卡与承载稠密层的卡
     // 共享同一条主存通路，实际吞吐不一定相同，按 route 数均分会让快卡空等慢卡。
     // 这里用真实层的耗时反馈，不做额外的合成 benchmark。
@@ -580,12 +583,20 @@ namespace fastllm {
                 // The CPU sample ends before the compact rows travel back
                 // to the GPU. Leave headroom for that transfer and worker
                 // skew when most routes already hit throughput-sized GEMMs.
+                size_t maxCpuRoutes = SIZE_MAX;
                 if (nativePrefill && weightsBatch > 2 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_32_E8M0 && !costs.empty()) {
                     size_t routes = 0;
                     for (const auto &e : costs) routes += e.routes;
                     if (routes >= costs.size() * 128) cpuUnit *= 1.16;
+                    // A flat routes/s estimate can move nearly all the experts
+                    // to the CPU at once. Bound each pipeline workspace: BF16
+                    // gathered input, FP32 gate/up + SwiGLU, BF16 down input
+                    // and FP32 output. Keep the explicit expert limit intact.
+                    const size_t rowBytes = 6ull * weights[2]->dims[1] + 7ull * weights[2]->dims[0];
+                    constexpr size_t scratchBudget = size_t{1} << 30;
+                    if (rowBytes) maxCpuRoutes = scratchBudget / rowBytes / kGatheredRouteTile * kGatheredRouteTile;
                 }
-                const auto split = PredictSingleGpuPrefillSplit(costs, cpuUnit, unitCost[0]);
+                const auto split = PredictSingleGpuPrefillSplit(costs, cpuUnit, unitCost[0], maxCpuRoutes);
                 if (outCpuMs) *outCpuMs = split.cpuMs;
                 if (outGpuMs) *outGpuMs = split.gpuMs;
                 return split.limit;
@@ -7776,7 +7787,7 @@ namespace fastllm {
         // New route splits often grow by just a few rows. Reserve a few
         // extra row tiles instead of reallocating every expert scratch array.
         if (quantizeGathered && alignTotalLines >= 1024 && alignTotalLines < INT_MAX / 2)
-            alignTotalLines = ((alignTotalLines + 2047) / 2048) * 2048;
+            alignTotalLines = ((alignTotalLines + kGatheredRouteTile - 1) / kGatheredRouteTile) * kGatheredRouteTile;
         size_t realInputSize = quantizeGathered ? 0 : GetDataBytes(startDataType, bs, inputDim);
         size_t inputFloat32Size = (input.dataType == startDataType && !fp8EagerMode) ?
             0 : (size_t)bs * inputDim;
@@ -7896,7 +7907,7 @@ namespace fastllm {
         {
             uint8_t* realInputPtr = quantizeGathered ? input.cpuData : realInput.data();
             uint8_t* expandInputPtr = expandInput.data();
-            int bytesPerLine = GetDataBytes(startDataType, 1, inputDim);
+            const size_t bytesPerLine = GetDataBytes(startDataType, 1, inputDim);
 
             // 预计算每个 expert 在 expandInput 中的起始偏移（跳过不在 cpuExperts 中的专家）
             std::vector<int> localCurPos;
@@ -8022,8 +8033,8 @@ namespace fastllm {
                 uint16_t* expertInputPtr = (uint16_t*)(expandInput.data() + offset * GetDataBytes(startDataType, 1, inputDim));
                     
                 // Prepare output pointer for this expert's batch
-                float* expertGateUpOutputPtr = gateUpOutput.data() + offset * interDim * 2;
-                float* expertSwigluOutputPtr = swigluOutput.data() + offset * interDim;
+                float* expertGateUpOutputPtr = gateUpOutput.data() + size_t(offset) * interDim * 2;
+                float* expertSwigluOutputPtr = swigluOutput.data() + size_t(offset) * interDim;
                 uint8_t* expertDstOutputPtr = canFuseDstConvert && !deepSeekV4Mode ?
                     (uint8_t*)downInput.data() + offset * GetDataBytes(downInputDataType, 1, interDim) : nullptr;
 
@@ -8244,7 +8255,7 @@ namespace fastllm {
             for (int e = 0; e < (int)expertTasks.size(); e++) {
                 if (weights[e * 2] != nullptr && expertTasks[e].size() > 0 && cpuExperts.count(e)) {
                     int lines = expertTasks[e].size();
-                    float* expertSwigluOutputPtr = swigluOutput.data() + offset * interDim;
+                    float* expertSwigluOutputPtr = swigluOutput.data() + size_t(offset) * interDim;
                     uint8_t* expertDstOutputPtr = (uint8_t*)downInput.data() + offset * GetDataBytes(downInputDataType, 1, interDim);
                     RunMultiThreadConvertFromFloat32(expertDstOutputPtr, downInputDataType,
                                                     expertSwigluOutputPtr, lines, interDim, GetHostMoePool());
@@ -8302,7 +8313,7 @@ namespace fastllm {
                 uint16_t* expertDownInputPtr = (uint16_t*)(downInput.data() + offset * GetDataBytes(downInputDataType, 1, interDim));
                     
                 // Prepare output pointer for this expert's batch
-                float* expertDownOutputPtr = downOutput.data() + offset * dim;
+                float* expertDownOutputPtr = downOutput.data() + size_t(offset) * dim;
 
                 int k = dim;
                 int kPer = k / numaConfig->numaCnt;
