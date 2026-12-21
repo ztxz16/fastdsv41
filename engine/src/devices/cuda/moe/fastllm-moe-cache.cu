@@ -325,7 +325,6 @@ struct DecodeOverlapWorkspace {
 
 struct PureBatchWorkspace {
     fastllm::Data quantized, gate, partial, slots, routeMap, scratch;
-    uint64_t calls = 0, routes = 0;
     cudaEvent_t done = nullptr;
     ~PureBatchWorkspace() {
         if (done) { cudaEventSynchronize(done); cudaEventDestroy(done); }
@@ -346,7 +345,6 @@ struct HybridWorkspace {
     int previousGpu = 0, previousMisses = 0;
     uint64_t cpuRoutes = 0, gpuRoutes = 0, residentRoutes = 0, allResidentRoutes = 0;
     uint64_t prefetchedExperts = 0;
-    uint64_t pureCalls = 0, pureRoutes = 0, pureBaseHits = 0, pureBaseMisses = 0;
     bool pureActive = false;
     bool previousPrefetch = false;
     bool previousFrequency = false;
@@ -3227,11 +3225,15 @@ static bool SharedMoePrefillSupported(const OffloadGroup &group) {
            group.layout.weightType == fastllm::FP8_E4M3_BLOCK_128;
 }
 
+static bool MoePrefillCacheEnabled() {
+    const char *enabled = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
+    return !enabled || std::strcmp(enabled, "0") != 0;
+}
+
 bool FastllmCudaGetMoePrefillResidents(fastllm::Data **weights, int experts,
                                   FastllmCudaMoePrefillResidents &view, bool create) {
     view = {};
-    const char *enabled = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
-    if (enabled && std::strcmp(enabled, "0") == 0) return false;
+    if (!MoePrefillCacheEnabled()) return false;
     if (!weights || experts <= 0 || !weights[2]) return false;
     OffloadGroup *group = nullptr;
     int table = -1;
@@ -4021,8 +4023,7 @@ void FastllmCudaPlanMoePrefill(fastllm::Data **weights, int experts,
         const int32_t *indices, const float *scores, int rows, int topk,
         const std::unordered_set<int> &selected, FastllmCudaMoePrefillPlan &plan) {
     plan = {};
-    const char *enabled = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
-    if (enabled && std::strcmp(enabled, "0") == 0) return;
+    if (!MoePrefillCacheEnabled()) return;
     if (!weights || experts <= 0 || !weights[2] || !indices || !scores || rows <= 0 || topk <= 0) return;
     OffloadGroup *group = nullptr;
     int table = -1;
@@ -6181,7 +6182,7 @@ static bool RunPureV41Batch(OffloadGroup &group, DeviceCache &cache, int table,
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
         capture != cudaStreamCaptureStatusNone) return false;
-    const int rows = input.dims[0], topk = index.dims[1];
+    const int topk = index.dims[1];
     const int capacity = PureV41BatchCapacity(group, cache, table, topk);
     if (capacity < 1) return false;
     FinishNativeMoeMailbox(cache, true);
@@ -6196,13 +6197,6 @@ static bool RunPureV41Batch(OffloadGroup &group, DeviceCache &cache, int table,
     if (parallel) { parallel(); FastllmCudaSetDevice(cache.device); }
     LaunchPureV41Batch(group, cache, table, input, index, score, output, work, capacity);
     checkCudaErrors("Pure V4.1 batch completion", cudaEventRecord(work.done, cudaStreamPerThread));
-    ++work.calls; work.routes += uint64_t(rows) * topk;
-    if (V41CacheOption("FASTLLM_DSV41_MOE_CACHE_TRACE", 0) &&
-        (work.calls == 1 || work.calls % 1024 == 0))
-        std::fprintf(stderr, "[Fastllm] V4.1 pure batch cache: %llu layers, %llu GPU routes, "
-            "0 CPU routes; rows %d, chunk %d, slots %d, device %d.\n",
-            (unsigned long long)work.calls, (unsigned long long)work.routes,
-            rows, capacity, cache.layerSlots.empty() ? cache.slots : cache.layerSlots[table].count, cache.device);
     return true;
 }
 
@@ -6441,21 +6435,9 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         // Keep routing, demand refill and expert execution on the same CUDA
         // stream. In particular, do not copy activations/routes to NUMA or
         // synchronize each layer merely to decide a CPU/GPU split.
-        auto snapshot = [&]() {
-            auto *counts = reinterpret_cast<unsigned long long *>(work.host);
-            checkCudaErrors("Pure MoE hits", cudaMemcpyAsync(counts, cache->hitCount,
-                sizeof(*counts), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            checkCudaErrors("Pure MoE misses", cudaMemcpyAsync(counts + 1, cache->totalMissCount,
-                sizeof(*counts), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            checkCudaErrors("Pure MoE statistics", cudaStreamSynchronize(cudaStreamPerThread));
-            return std::array<uint64_t, 2>{counts[0], counts[1]};
-        };
         if (!work.pureActive) {
-            // This also finishes any hybrid work using the pinned buffer.
-            const auto counts = snapshot();
-            work.pureBaseHits = counts[0];
-            work.pureBaseMisses = counts[1];
-            work.pureCalls = work.pureRoutes = 0;
+            // Finish the previous hybrid step before reusing its buffers.
+            if (work.pending) checkCudaErrors("Pure MoE dependency", cudaEventSynchronize(work.done));
             work.previousGpu = work.previousMisses = 0;
             work.previousPrefetch = false;
             work.pureActive = true;
@@ -6490,17 +6472,6 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         checkCudaErrors("Pure MoE reduction", cudaGetLastError());
         checkCudaErrors("Pure MoE completion", cudaEventRecord(work.done, cudaStreamPerThread));
         work.pending = true;
-        ++work.pureCalls;
-        work.pureRoutes += topk;
-        if (V41CacheOption("FASTLLM_DSV41_MOE_CACHE_TRACE", 0) &&
-            (work.pureCalls == 1 || work.pureCalls % 1024 == 0)) {
-            const auto counts = snapshot();
-            std::fprintf(stderr, "[Fastllm] V4.1 pure expert cache: %llu layers, %llu GPU routes, "
-                "%llu hits, %llu misses; %d slots; device %d.\n",
-                (unsigned long long)work.pureCalls, (unsigned long long)work.pureRoutes,
-                (unsigned long long)(counts[0] - work.pureBaseHits),
-                (unsigned long long)(counts[1] - work.pureBaseMisses), cache->slots, cache->device);
-        }
         if (launchParallel) {
             launchParallel();
             checkCudaErrors("Pure MoE restore device", cudaSetDevice(cache->device));
@@ -6833,18 +6804,6 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         const uint64_t delta[8] = {1, uint64_t(topk), uint64_t(hits), uint64_t(topk-hits),
             uint64_t(gpu), uint64_t(topk-gpu), uint64_t(std::min(gpu, hits)), uint64_t(work.previousPrefetch)};
         for (int i = 0; i < 8; ++i) stats[i] += delta[i];
-    }
-    if (scoredBfloat && V41CacheOption(layout.glm5 ? "FASTLLM_GLM5_MOE_CACHE_TRACE" :
-                                                 "FASTLLM_DSV41_MOE_CACHE_TRACE", 0) &&
-        (work.scheduler.calls == 1 || work.scheduler.calls % 1024 == 0 ||
-         (work.previousPrefetch && work.prefetchedExperts == 1))) {
-        std::fprintf(stderr, "[Fastllm] %s expert cache: %llu layers, %llu CPU routes, %llu GPU routes, "
-            "%llu resident GPU routes, %d slots; current GPU split %d/%d; device %d; "
-            "%llu all resident routes; %llu prefetched experts, %.3f us/prefetch.\n",
-            layout.glm5 ? "GLM" : "V4.1",
-            (unsigned long long)work.scheduler.calls, (unsigned long long)work.cpuRoutes,
-            (unsigned long long)work.gpuRoutes, (unsigned long long)work.residentRoutes, cache->slots, gpu, topk, cache->device,
-            (unsigned long long)work.allResidentRoutes, (unsigned long long)work.prefetchedExperts, work.prefetchCost.us);
     }
     return true;
 #else
