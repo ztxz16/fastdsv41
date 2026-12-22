@@ -2178,7 +2178,12 @@ namespace fastllm {
                 } else if (scoredExact) {
                     uint8_t *record = canonical ? weight.cpuData : weight.numasData[node];
                     const auto type = static_cast<ggml_type>(weight.ggmlType);
-                    if (group.rows > 1 && (type == GGML_TYPE_IQ2_XXS_R4 || type == GGML_TYPE_IQ2_XS_R4)) {
+                    // Reuse the same quantized weight tile across routed rows.
+                    // Only use batch kernels with decode's reduction order.
+                    if (group.rows > 1 && (type == GGML_TYPE_IQ2_XXS_R4 || type == GGML_TYPE_IQ2_XS_R4 ||
+                            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS_R4 ||
+                            type == GGML_TYPE_Q3_K_R4 || type == GGML_TYPE_IQ3_S) &&
+                            GetMulMatFunction(type, std::min(8, group.rows))) {
                         const int inner = phase == 0 ? hidden : inter;
                         const size_t weightBytes = ggml_row_size(type, inner);
                         for (int first = 0; first < group.rows; first += 8) {
@@ -9017,7 +9022,11 @@ namespace fastllm {
         routes.clear(); groups.clear(); experts.clear();
         for (int r = 0; r < rows * topk; ++r) if (!gpuIndices || gpuIndices[r] < 0) routes.push_back(r);
         if (routes.empty()) { if (submitted) submitted(); return; }
-        std::stable_sort(routes.begin(), routes.end(), [&](int a, int b) { return indices[a] < indices[b]; });
+        // Routes were collected in ascending order. Break ties by route
+        // to preserve the stable order without stable_sort's temporary buffer.
+        std::sort(routes.begin(), routes.end(), [&](int a, int b) {
+            return indices[a] == indices[b] ? a < b : indices[a] < indices[b];
+        });
         for (int i = 0; i < (int)routes.size(); ++i) {
             const int expert = indices[routes[i]] + 1;
             if (groups.empty() || groups.back().expert != expert) groups.push_back({expert, i, 0});
