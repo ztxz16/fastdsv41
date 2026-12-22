@@ -2584,6 +2584,9 @@ namespace fastllm {
 
             uint8_t *EnsurePinnedInput(size_t bytes) {
                 if (pinnedInputBytes < bytes || pinnedInput.get() == nullptr) {
+                    // A pending input copy must drain before the slot is recycled.
+                    SynchronizeDecodeInputPrefetch();
+                    pinnedInput.reset();
                     pinnedInput.reset(dsv41::moeStaging(bytes));
                     pinnedInputBytes = bytes;
                 }
@@ -2596,6 +2599,10 @@ namespace fastllm {
                 // its pinned output or the associated GPU staging buffer.
                 SynchronizeDecodeOutputCopy();
                 if (pinnedOutputBytes < bytes || pinnedOutput.get() == nullptr) {
+                    // The alternating layers may already own all four pinned
+                    // transfer slots. Release the drained slot before growing
+                    // a BF16 GGUF partial to an FP32 native partial.
+                    pinnedOutput.reset();
                     pinnedOutput.reset(dsv41::moeStaging(bytes));
                     pinnedOutputBytes = bytes;
                 }

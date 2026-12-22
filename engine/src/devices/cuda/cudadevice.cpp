@@ -5314,6 +5314,11 @@ namespace fastllm {
             }
         }
 #endif
+        // GGUF projection scratch may be recycled as an upload destination
+        // while its final kernel is still queued on the compute stream.
+        const bool ggufUpload = deepSeekV41Mode && firstExpert > 0 &&
+            (weights[firstExpert * 2]->dataType == DATA_GGUF_FORMAT ||
+             weights[firstExpert * 2 + 1]->dataType == DATA_GGUF_FORMAT);
         int head = 0, tail = 0, next = order.empty() ? firstExpert : order.front();
         auto submit = [&]() {
             void *stream = depth > 1 || tail ? copyStream : nullptr;
@@ -5458,7 +5463,10 @@ namespace fastllm {
 #endif
             FastllmCudaEventRecordCurrentThread(slot.done);
             if (cur - head >= depth) retire();
-            if (next >= 0) submit();
+            if (next >= 0) {
+                if (ggufUpload) FastllmCudaStreamWaitEvent(copyStream, slot.done);
+                submit();
+            }
         }
         while (head < tail) retire();
 #ifndef USE_ROCM
