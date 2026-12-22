@@ -270,6 +270,8 @@ namespace fastllm {
 
         void InitParams() override;
         void ConfigureAttentionParallel(int attentionDP) override;
+        enum class DraftPlacement { Auto, Shared, Resident };
+        void SetDraftPlacement(DraftPlacement placement) { draftPlacement = placement; }
         std::string SelectSpecialWeightDevice(const std::string &weightName, int layerId) const override;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType> > >
@@ -654,6 +656,7 @@ namespace fastllm {
         int v41DsparkExperts = 0;             // dspark_n_routed_experts
         int v41DsparkTopk = 0;                // dspark_num_experts_per_tok
         float v41DsparkConfidenceThreshold = 0.0f;
+        DraftPlacement draftPlacement = DraftPlacement::Auto;
         bool v41DsparkAdaptive = false;
         bool UseAdaptiveDspark() const {
             return v41DsparkAdaptive && maxBatch == 1 && executionMode == ExecutionMode::Hybrid &&

@@ -2886,7 +2886,7 @@ namespace fastllm {
         // A forced resident TP draft keeps every routed expert on its root.
         // Capture those local kernels with the existing TP attention/head;
         // they need neither CPU mailboxes nor the packet-output restriction.
-        residentDraft = v41DsparkTpDevices.empty() || V41DraftEnvFlag("FASTLLM_DSPARK_GPU_RESIDENT");
+        residentDraft = v41DsparkTpDevices.empty() || draftPlacement == DraftPlacement::Resident;
         if (residentDraft) for (auto &table : v41DsparkMoeWeights)
             residentDraft &= FastllmCudaMoeCacheFullyResident(table.data(), int(table.size()));
         // The draft backbone keeps its host experts on the root even with TP

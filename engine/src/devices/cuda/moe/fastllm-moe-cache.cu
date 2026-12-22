@@ -1638,7 +1638,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
 
     size_t freeBytes = 0, totalBytes = 0;
     if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) {
-        fastllm::AssertInFastLLM(!group.fullyResident, "--draft-gpu-resident 1: CUDA memory query failed");
+        fastllm::AssertInFastLLM(!group.fullyResident, "resident draft: CUDA memory query failed");
         return nullptr;
     }
     // Compact Qwen4 uses a bounded refill workspace and a single shared
@@ -1692,7 +1692,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
             cache.hostSlotOffsets[slot] = slot * group.layout.recordStride;
     }
     fastllm::AssertInFastLLM(!group.fullyResident || slots == group.totalRecords,
-        "--draft-gpu-resident 1: insufficient free GPU memory for the complete draft expert cache");
+        "resident draft: insufficient free GPU memory for the complete draft expert cache");
     if (!streamOnly && smallHybridCache && slots < minimumSlots) {
         streamOnly = true;
         slots = cache.recordBytes = 0;
@@ -1712,7 +1712,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
 
     cudaDeviceProp properties;
     if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-        fastllm::AssertInFastLLM(!group.fullyResident, "--draft-gpu-resident 1: CUDA device query failed");
+        fastllm::AssertInFastLLM(!group.fullyResident, "resident draft: CUDA device query failed");
         return nullptr;
     }
     cache.ensureThreads = fastllm::cuda::ExpertCacheThreads(
@@ -1812,7 +1812,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         ReleaseDeviceCache(cache);
         cache.attempted = true;
         cache.device = device;
-        fastllm::AssertInFastLLM(!group.fullyResident, "--draft-gpu-resident 1: complete draft cache allocation failed");
+        fastllm::AssertInFastLLM(!group.fullyResident, "resident draft: complete draft cache allocation failed");
         return nullptr;
     }
 
@@ -1834,7 +1834,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     if (properties.major == 7 && properties.minor == 5) cache.admissionCopyBlocks = 16;
     if (!ppPlacement || group.fullyResident) PreloadCompleteNativeCache(group, cache);
     fastllm::AssertInFastLLM(!group.fullyResident || cache.completeNative,
-        "--draft-gpu-resident 1: failed to populate the complete draft expert cache");
+        "resident draft: failed to populate the complete draft expert cache");
     cache.ready = true;
 
     std::fprintf(stderr,

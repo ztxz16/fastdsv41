@@ -20,7 +20,6 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     env("FASTLLM_EP", std::to_string(o.ep));
     env("FASTLLM_DSPARK_TOKENS", std::to_string(o.dspark));
     env("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD", o.policy);
-    env("FASTLLM_DSPARK_GPU_RESIDENT", o.dspark && !o.gpu ? "1" : "0");
     env("FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY", o.fast ? "1" : "0");
     env("FASTLLM_MOE_EXCHANGE", o.exchange);
     SetCudaGraph(o.graph);
@@ -67,6 +66,8 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         model=CreateLLMModelFromHF(o.path,DATA_AUTO_SOURCE,-1,false,"","",false,false,FLOAT32,-1,"",context);
     auto* ds = dynamic_cast<DeepSeekV41Model*>(model.get());
     if (!ds) throw std::runtime_error("not a DeepSeek V4.1 checkpoint");
+    using Placement = DeepSeekV41Model::DraftPlacement;
+    ds->SetDraftPlacement(o.dspark && !o.gpu ? Placement::Resident : Placement::Shared);
     if (o.dp>1) ds->ConfigureAttentionParallel(o.dp);
     model->maxBatch=o.batch;
     model->SetSaveHistoryChat(o.history);

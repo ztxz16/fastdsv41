@@ -123,23 +123,22 @@ namespace fastllm {
             };
             const uint64_t mainBytes = payload(routedWeights), draftBytes = payload(draftWeights);
             double draftFraction = draftBytes ? double(draftBytes) / (mainBytes + draftBytes) : 0;
-            const char *draftResidency = std::getenv("FASTLLM_DSPARK_GPU_RESIDENT");
-            if (draftResidency && std::string(draftResidency) == "1" && draftWeights.empty()) {
+            if (draftPlacement == DraftPlacement::Resident && draftWeights.empty()) {
                 for (int stage = 0; stage < int(v41DsparkMoeWeights.size()); ++stage)
                     AssertInFastLLM(!UsesHostMoe(SelectSpecialWeightDevice("mtp." + std::to_string(stage) +
                         ".ffn.experts.0.gateup.weight", std::max(0, block_cnt - v41DsparkLayers + stage))),
-                        "--draft-gpu-resident 1 requires all host draft stages to support the native expert cache");
+                        "resident draft requires all host draft stages to support the native expert cache");
             }
-            const bool fullDraft = draftResidency && std::string(draftResidency) == "1" && draftBytes;
-            const bool automaticDraft = !draftResidency || !*draftResidency;
+            const bool fullDraft = draftPlacement == DraftPlacement::Resident && draftBytes;
+            const bool automaticDraft = draftPlacement == DraftPlacement::Auto;
             std::map<int, uint64_t> mainBudgets, draftBudgets;
             int draftDevice = -1;
             if (fullDraft) {
                 AssertInFastLLM(!tp || std::is_sorted(v41DsparkTpDevices.begin(), v41DsparkTpDevices.end()),
-                    "--draft-gpu-resident 1 requires ascending TP CUDA ordinals; select physical GPU order with CUDA_VISIBLE_DEVICES");
+                    "resident draft requires ascending TP CUDA ordinals; select physical GPU order with CUDA_VISIBLE_DEVICES");
                 AssertInFastLLM(supported && (!tp || !v41DsparkTpDevices.empty()) &&
                     draftWeights[0][2]->dataType == NVFP4_BLOCK_32_E8M0,
-                    "--draft-gpu-resident 1 requires DeepSeek-V4.1 MXFP4 DSpark experts on CUDA");
+                    "resident draft requires DeepSeek-V4.1 MXFP4 DSpark experts on CUDA");
                 // DSpark runs its host-backed experts on the TP root, while
                 // PP places the draft after the final target stage.
                 draftDevice = tp ? v41DsparkTpDevices.front() :
@@ -147,7 +146,7 @@ namespace fastllm {
                 const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
                 const uint64_t reserve = draftBytes + record;
                 AssertInFastLLM(GetMoeCudaCacheDeviceBytes(draftDevice) >= reserve,
-                    "--draft-gpu-resident 1: draft GPU cache budget is too small; use --auto or increase --moe_cuda_cache");
+                    "resident draft: draft GPU cache budget is too small; increase --cache");
                 for (int device = 0; device < FastllmCudaGetDeviceCount(); ++device) {
                     draftBudgets[device] = device == draftDevice ? reserve : 0;
                     mainBudgets[device] = GetMoeCudaCacheDeviceBytes(device) - draftBudgets[device];
@@ -218,7 +217,7 @@ namespace fastllm {
                         fullDraft ? draftDevice : tpOwners.empty() ? -1 : tpOwners.front());
                 }
                 if (!draftCache.Prepare([this] { WarmupNumaMoeWeights(true); }, false, draftBudgets, fullDraft)) {
-                    AssertInFastLLM(!fullDraft, "--draft-gpu-resident 1: complete draft expert cache preparation failed");
+                    AssertInFastLLM(!fullDraft, "resident draft: complete draft expert cache preparation failed");
                     fprintf(stderr, "[Fastllm] DSpark expert cache unavailable; retaining host fallback.\n");
                 }
             }
