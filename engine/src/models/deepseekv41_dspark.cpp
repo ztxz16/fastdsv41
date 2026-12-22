@@ -217,6 +217,11 @@ namespace fastllm {
         void *top1Ready = nullptr, *kvReady = nullptr;
         void *verifyReady = nullptr, *packetStream = nullptr;
         bool rootWinnerRecorded = false;
+        void ResetHandoff() {
+            rootWinnerRecorded = false;
+            fullStreak = 0;
+            reusableDraftAt = nextMetadataAt = packetPosition = -1;
+        }
         std::shared_ptr<DeepSeekV41BatchProposal> batchResult;
 
         void FinishProposal(std::vector<int> *output = nullptr) {
@@ -306,6 +311,7 @@ namespace fastllm {
         // Graph executables retain pointers into layers and proposalProbs.
         // Retire them before member destruction returns those buffers to pools.
         workspace.reset();
+        draftGraphs.clear();
         contextWorkspaces.clear();
     }
 
@@ -325,10 +331,7 @@ namespace fastllm {
 
     void DeepSeekV41DsparkState::Reset(int startPos) {
 #ifdef USE_CUDA
-        if (workspace) {
-            workspace->fullStreak = 0;
-            workspace->reusableDraftAt = workspace->nextMetadataAt = workspace->packetPosition = -1;
-        }
+        if (workspace) workspace->ResetHandoff();
 #endif
         committed = startPos;
         filled = 0;
@@ -2975,6 +2978,20 @@ namespace fastllm {
         if (deviceInputs) cachePointers.push_back(embedding.cudaData);
         if (sampledMarkov) cachePointers.push_back(dspark.proposalProbs.cudaData);
         if (graphEligible && (deviceInputs || embedded.dataDevice == DataDevice::CUDA) && graphLock.try_lock()) {
+            // Keep the active graph visible to the verifier. Reuse only the
+            // few tiled shapes, never arbitrary widths or pending proposals.
+            const bool tiled = residentDraft && v41DsparkTpDevices.empty() && confidenceWeight &&
+                !randomDraft && batch == 1 && UseAdaptiveDspark() && !v41CudaGraphWarmingUp &&
+                (fixedPartialHistory || valid == window_size) && FastllmCudaRuntimeArch() == 120 &&
+                !V41DraftEnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
+            const bool keep = tiled && (dspark.draftGraphs.size() < 3 || dspark.draftGraphs.count(width));
+            if (keep) {
+                auto &slot = dspark.draftGraphs[width];
+                if (dspark.workspace != slot) {
+                    dspark.workspace = slot;
+                    if (slot) slot->ResetHandoff();
+                }
+            }
             if (dspark.workspace && (dspark.workspace->devices != graphDevices ||
                 dspark.workspace->block != block || dspark.workspace->width != width ||
                 dspark.workspace->deviceInputs != deviceInputs ||
@@ -2993,6 +3010,7 @@ namespace fastllm {
                 w.sampledMarkov = sampledMarkov; w.temperature = config.temperature;
                 w.topK = config.top_k; w.topP = config.top_p;
                 w.cachePointers = cachePointers;
+                if (keep) dspark.draftGraphs[width] = dspark.workspace;
             }
             if (!dspark.workspace->disabled) {
                 graphState = dspark.workspace.get();

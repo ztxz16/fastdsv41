@@ -99,6 +99,8 @@ namespace fastllm {
         void Reset(int startPos);
         void ClearProposal();
         std::shared_ptr<DeepSeekV41DsparkWorkspace> workspace;
+        // Only resident, non-deferred proposals can reuse a tiled short-history graph.
+        std::map<int, std::shared_ptr<DeepSeekV41DsparkWorkspace>> draftGraphs;
         std::shared_ptr<void> nextVerifyPages; // request-private CUDA descriptor packet
         int nextVerifyPosition = -1;
         std::map<int, std::shared_ptr<DeepSeekV41DsparkWorkspace>> contextWorkspaces;
