@@ -73,6 +73,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$BIN" "$M" --gpu --tp 8 --dp 8 --ep 8 \
 
 推测解码统计直接取每次请求的计数差：`verify` 是有候选的校验轮数，`draft` 是送入校验的候选数，`accepted` 是接受数。汇总接受率用 Σaccepted / Σdraft；没有候选时不计算。运行不再需要额外的统计环境变量。
 
+串行 CLI 解码以真实目标前向次数计 `rounds`，包含无候选轮和结束符轮，不含预填充和已接受 token 出队。`round_ms` 为逐轮主机计时均值，`target_ms` 含组装候选到目标前向返回，`draft_ms` 含接受处理、KV 提交、推进及下轮草稿准备；不额外同步 CUDA，不能理解成纯 GPU 时间。`wall_round_ms` 为首末可见 token 间隔除以轮数，短请求遇到 EOS 时可能显著偏低。JSONL 请求可加 `"timings":true` 返回最后 4096 轮的 `steps_ms`（每项为 [目标 ms, 草稿侧 ms]）及首项从零开始的轮号 `steps_offset`。不用于 HTTP 并发归因。
+
 ## 3. 本地 API
 
 ```bash

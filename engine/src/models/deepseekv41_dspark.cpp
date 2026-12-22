@@ -1796,10 +1796,19 @@ namespace fastllm {
             return ForwardSegmentsWithDspark(remaining, tail, nullptr, nullptr, generationConfigs,
                                              lastTokens, retLogits, samplingPastKeyValues, false);
         }
+        // Pending tokens return before this function. Count only real
+        // single-request target passes, not prompt chunks or graph warmup.
+        const bool measure = numSegments == 1 && allowSpeculate && !v41CudaGraphWarmingUp &&
+            segments[0].seqlen == 1 && segments[0].startPos > 0 &&
+            segments[0].startPos != segments[0].state->restoredLen &&
+            segments[0].startPos >= generationConfigs[0].input_token_length;
+        const double start = measure ? DsNowMs() : 0;
         if (!v41DsparkEnabled) {
-            return ForwardSegments(segments, inputIds, inputEmbeds, imageMask,
-                                   generationConfigs, lastTokens, retLogits,
-                                   samplingPastKeyValues);
+            auto ret = ForwardSegments(segments, inputIds, inputEmbeds, imageMask,
+                                       generationConfigs, lastTokens, retLogits,
+                                       samplingPastKeyValues);
+            if (measure) dsv41::recordStep((DsNowMs() - start) * 1e6, 0);
+            return ret;
         }
         std::vector<DeepSeekV41SpecScratch> scratches(numSegments);
         std::vector<char> active(numSegments, 0);
@@ -1937,6 +1946,10 @@ namespace fastllm {
         const double roundStart = window ? DsNowMs() : 0.0;
         std::vector<int> ret = ForwardSegments(segments, *idsPtr, inputEmbeds, imageMask, generationConfigs,
                                                lastTokens, retLogits, samplingPastKeyValues);
+        const double targetEnd = measure ? DsNowMs() : 0;
+        auto finishStep = [&] {
+            if (measure) dsv41::recordStep((targetEnd - start) * 1e6, (DsNowMs() - targetEnd) * 1e6);
+        };
         if (verifyStep) {
             ret.resize(numSegments);
             for (int i = 0; i < numSegments; ++i) {
@@ -1978,6 +1991,7 @@ namespace fastllm {
             }
             DsparkGenerateDrafts(draftStates, draftAnchors, draftConfigs);
             if (numSegments == 1 && draftStates.size() == 1) StageDsparkVerify(*segments.front().state, scratches.front());
+            finishStep();
             if (window && !draftStates.empty()) window->ObserveTime(draftCounts[0], DsNowMs() - roundStart);
             return ret;
         }
@@ -2006,6 +2020,7 @@ namespace fastllm {
         }
         DsparkGenerateDrafts(draftStates, draftAnchors, draftConfigs);
         if (numSegments == 1 && draftStates.size() == 1) StageDsparkVerify(*segments.front().state, scratches.front());
+        finishStep();
         return ret;
     }
 

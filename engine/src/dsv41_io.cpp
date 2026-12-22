@@ -19,6 +19,9 @@ namespace dsv41 {
 int loadThreads = 24;
 namespace {
 std::atomic<uint64_t> rounds{0}, draft{0}, hits{0};
+std::atomic<uint64_t> steps{0}, targetNs{0}, draftNs{0};
+struct StepSlot { std::atomic<uint64_t> target{0}, proposal{0}; };
+StepSlot samples[stepCapacity];
 struct File {
     int fd;
     ~File() { if (fd >= 0) close(fd); }
@@ -67,7 +70,20 @@ int openCold(const std::string &path, int fd, const struct stat &st,
 }
 #endif
 }
-Stats snapshot() { return {rounds.load(), draft.load(), hits.load()}; }
+Stats snapshot() {
+    return {rounds.load(), draft.load(), hits.load(), steps.load(), targetNs.load(), draftNs.load()};
+}
+void recordStep(uint64_t target, uint64_t proposal) {
+    targetNs += target;
+    draftNs += proposal;
+    auto &slot = samples[steps.fetch_add(1) % stepCapacity];
+    slot.target.store(target, std::memory_order_relaxed);
+    slot.proposal.store(proposal, std::memory_order_relaxed);
+}
+StepTime stepTime(uint64_t index) {
+    const auto &slot = samples[index % stepCapacity];
+    return {slot.target.load(std::memory_order_relaxed), slot.proposal.load(std::memory_order_relaxed)};
+}
 void record(int d, int h) {
     ++rounds;
     draft += d;

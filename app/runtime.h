@@ -31,7 +31,7 @@ struct Request {
     fastllm::GenerationConfig gen;
     std::vector<Image> images;
     Ids grid;
-    bool thinking=false;
+    bool thinking=false, timings=false;
     std::vector<std::string> stops;
 };
 void expandImages(Request&,const Json&);
@@ -43,6 +43,7 @@ struct Result {
     int cached=0;
     bool stopped=false;
     dsv41::Stats stats{};
+    std::vector<dsv41::StepTime> timings;
     Json report(const Request &q) const;
 };
 struct Runtime {

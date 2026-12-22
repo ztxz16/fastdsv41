@@ -58,12 +58,22 @@ int main() {
     dsv41::seal();
     // CLI and API use the same counters; no diagnostics or heap required.
     const auto before=dsv41::snapshot();
+    dsv41::recordStep(9,2); // anchor-only
+    dsv41::recordStep(8,3); dsv41::recordStep(7,1); dsv41::recordStep(6,0);
     dsv41::record(5,0);
     dsv41::record(3,2);
     dsv41::record(5,5);
     const auto after=dsv41::snapshot();
+    assert(after.steps-before.steps==4 && after.targetNs-before.targetNs==30 &&
+           after.draftNs-before.draftNs==6);
     assert(after.rounds-before.rounds==3 && after.draft-before.draft==13 &&
            after.accepted-before.accepted==7);
+
+    for (uint64_t i=0; i<dsv41::stepCapacity+2; ++i) dsv41::recordStep(i,3*i);
+    for (uint64_t i=2; i<dsv41::stepCapacity+2; ++i) {
+        auto t=dsv41::stepTime(after.steps+i);
+        assert(t.targetNs==i && t.draftNs==3*i);
+    }
 
     auto *a=::operator new((2u<<20)-16);
     auto *b=::operator new((3u<<20)-16);

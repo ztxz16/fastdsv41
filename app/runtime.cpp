@@ -134,6 +134,7 @@ static double param(const Json& obj,const std::string& key,double fallback,doubl
 Request Runtime::request(const Json& obj) {
     Request q;
     q.name=obj["name"].string_value();
+    q.timings=!o.port && obj["timings"].bool_value();
     auto& c=q.gen;
     c.output_token_limit=param(obj,obj["max_tokens"].is_null()?"max_completion_tokens":"max_tokens",
                                o.limit,1,o.context,true);
@@ -225,7 +226,14 @@ Result Runtime::generate(const Request& q, Stream stream) {
     }
     r.cached=std::max(0,stats[0]);
     auto after=dsv41::snapshot();
-    r.stats={after.rounds-before.rounds,after.draft-before.draft,after.accepted-before.accepted};
+    r.stats={after.rounds-before.rounds,after.draft-before.draft,after.accepted-before.accepted,
+             after.steps-before.steps,after.targetNs-before.targetNs,after.draftNs-before.draftNs};
+    if(q.timings) {
+        const auto count=std::min(r.stats.steps,dsv41::stepCapacity);
+        r.timings.reserve(count);
+        for(auto i=after.steps-count; i<after.steps; ++i)
+            r.timings.push_back(dsv41::stepTime(i));
+    }
     if(match) {
         auto tail=filter.push({},true);
         r.text+=tail;
@@ -236,12 +244,25 @@ Result Runtime::generate(const Request& q, Stream stream) {
     return r;
 }
 Json Result::report(const Request& q) const {
-    const double seconds=elapsed-first, n=ids.size(), rounds=n-1-stats.accepted;
-    return Json::object{{"name",q.name},{"in",int(q.ids.size())},{"cached",cached},{"out",int(n)},
+    const double seconds=elapsed-first, n=ids.size();
+    // A final verifier can accept more tokens than the client requests.
+    // Count target calls, not emitted tokens minus accepted proposals.
+    const double scale=stats.steps ? 1e-6/stats.steps : 0;
+    Json::object result{{"name",q.name},{"in",int(q.ids.size())},{"cached",cached},{"out",int(n)},
         {"ttft",first},{"prefill",first>0?(q.ids.size()-double(cached))/first:0},
         {"decode_s",seconds},{"tps",seconds>0?(n-1)/seconds:0},
         {"stopped",stopped},{"verify",double(stats.rounds)},{"accepted",double(stats.accepted)},{"draft",double(stats.draft)},
-        {"round_ms",rounds>0?1000*seconds/rounds:0},{"text",text},{"ids",Json::array(ids.begin(),ids.end())}};
+        {"rounds",double(stats.steps)},{"round_ms",scale*(stats.targetNs+stats.draftNs)},
+        {"wall_round_ms",stats.steps?1000*seconds/stats.steps:0},
+        {"target_ms",scale*stats.targetNs},{"draft_ms",scale*stats.draftNs},{"text",text},{"ids",Json::array(ids.begin(),ids.end())}};
+    if(q.timings) {
+        Json::array trace;
+        trace.reserve(timings.size());
+        for(auto t:timings) trace.emplace_back(Json::array{1e-6*t.targetNs,1e-6*t.draftNs});
+        result["steps_ms"]=std::move(trace);
+        result["steps_offset"]=double(stats.steps-timings.size());
+    }
+    return result;
 }
 std::vector<Request> suite(Runtime& rt, const std::string& path) {
     std::ifstream f(path);
