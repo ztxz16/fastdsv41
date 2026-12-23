@@ -342,7 +342,15 @@ template <int Bits, int Half> inline void Exl3QuantAccTile(const uint32_t *words
     Exl3AffineTile<Bits, Half> tile(words);
 #if defined(__AVX512F__)
     auto acc = _mm512_loadu_si512(result);
-#if defined(__AVX512BW__)
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    // Interleave independent dot products to hide dpwssd latency.
+    // Each partial sum obeys the same 12-bit bound, so the final add is exact.
+    __m512i odd = _mm512_setzero_si512();
+#define EXL3_QUANT_ROW(R) \
+    { auto &dst = (R & 1) ? odd : acc; \
+      dst = _mm512_dpwssd_epi32(dst, _mm512_maddubs_epi16(tile.template values<R, true>(), _mm512_set1_epi8(1)), \
+                               _mm512_set1_epi16(x[R])); }
+#elif defined(__AVX512BW__)
 #define EXL3_QUANT_ROW(R)                                                                                              \
     acc = _mm512_add_epi32(                                                                                            \
         acc, _mm512_madd_epi16(_mm512_maddubs_epi16(tile.template values<R, true>(), _mm512_set1_epi8(1)),             \
@@ -377,6 +385,9 @@ template <int Bits, int Half> inline void Exl3QuantAccTile(const uint32_t *words
     EXL3_QUANT_ROW(15);
 #undef EXL3_QUANT_ROW
 #if defined(__AVX512F__)
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    acc = _mm512_add_epi32(acc, odd);
+#endif
     _mm512_storeu_si512(result, acc);
 #else
     _mm256_storeu_si256(reinterpret_cast<__m256i *>(result), acc);
@@ -465,7 +476,18 @@ bool Exl3QuantDot(const uint8_t *packed, int outputs, int inputs, int first, con
         if (scale == 0)
             continue;
         std::fill(acc, acc + count, 0);
-        for (int i = 0; i < block; i += 16)
+        for (int i = 0; i < block; i += 16) {
+#if defined(__AVX512F__)
+            // Each output stripe is short, with a stride of several pages.
+            // Issue the next stripe while the current codebook is decoded.
+            constexpr int ahead = 4;
+            const int stripe = (k0 + i) / 16 + ahead;
+            if (stripe < inputs / 16) {
+                const auto *next = words + (size_t(stripe) * (outputs / 16) + first / 16) * (4 * Bits);
+                for (int w = 0; w < count * Bits / 4; w += 16)
+                    _mm_prefetch(reinterpret_cast<const char *>(next + w), _MM_HINT_T0);
+            }
+#endif
             for (int c = 0; c < count; c += 16) {
                 const auto *p = words + (size_t((k0 + i) / 16) * (outputs / 16) + (first + c) / 16) * (4 * Bits);
 #if defined(__AVX2__) && !defined(__AVX512F__)
@@ -474,6 +496,7 @@ bool Exl3QuantDot(const uint8_t *packed, int outputs, int inputs, int first, con
                 Exl3QuantAccTile<Bits, 0>(p, q + i, acc + c);
 #endif
             }
+        }
         const float correction = float(sum) * scale * zero;
         for (int c = 0; c < count; ++c)
             result[c] += std::fma(float(acc[c]), scale * gain, correction);

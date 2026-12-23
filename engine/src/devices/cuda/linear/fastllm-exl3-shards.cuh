@@ -1,4 +1,5 @@
 #pragma once
+#include "../../../exl3-shard-layout.h"
 // Lossless row-shard restore. The CPU arena stores each trellis and scale byte
 // once; cached GPU kernels continue to consume the original EXL3 layout.
 namespace fastllm_exl3_shards {
@@ -8,6 +9,7 @@ __device__ inline void Restore(int rows, int columns, int bits, int parts,
     const size_t trellis = size_t(n) * columns * bits / 16;
     const size_t partBytes = trellis + size_t(n + columns) * 2;
     const size_t line = size_t(n) * bits, shardLine = line / shards;
+    const size_t panel = size_t(exl3_layout::Panel(n / shards, columns)) * bits;
     const size_t shardPart = partBytes / shards, shardBytes = shardPart * parts;
     const size_t inputScales = size_t(columns) * 2, outputScales = size_t(n) * 2;
     for (size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 16;
@@ -17,7 +19,9 @@ __device__ inline void Restore(int rows, int columns, int bits, int parts,
         int node; size_t local;
         if (byte < trellis) {
             node = (byte % line) / shardLine;
-            local = (byte / line) * shardLine + byte % shardLine;
+            const size_t col = byte % shardLine;
+            const size_t within = col % panel;
+            local = (col - within) * (columns / 16) + (byte / line) * panel + within;
         } else if (byte < trellis + inputScales) {
             const size_t at = byte - trellis, perNode = inputScales / shards;
             node = at / perNode; local = trellis / shards + at % perNode;

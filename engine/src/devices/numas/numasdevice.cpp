@@ -18,6 +18,7 @@
 #include "utils/hybrid_moe.h"
 #include "devices/moe_prefill_policy.h"
 #include "verify_queue.h"
+#include "exl3_verify.h"
 #include "utils/autotune.h"
 
 #include <cstdlib>
@@ -4416,6 +4417,17 @@ namespace fastllm {
         }
     }
 
+    // These are scratch buffers: every element read is produced by this
+    // call. Keep the high-water mark when CPU route counts fluctuate, so
+    // growing back within it never zero-fills the projections again.
+    static void PrepareExl3Scratch(FastllmMoeDataManagerNumas &work, size_t count, int hidden, int inter) {
+        auto grow = [](auto &v, size_t n) { if (v.size() < n) v.resize(n); };
+        grow(work.expandInput, count * 2 * hidden * sizeof(float));
+        grow(work.gateUpOutput, count * 2 * inter);
+        grow(work.swigluOutput, count * inter);
+        grow(work.downInput, count * inter * sizeof(float));
+    }
+
     static void NumasMoeDecodeExpertsImpl(const float *input, float *output,
             Data **weights, const int32_t *indices, const int32_t *gpuIndices,
             int topk, int layer, const float *routeScores, float swigluLimit,
@@ -4472,6 +4484,18 @@ namespace fastllm {
         const bool quantizeDownRows = downAct >= DataType::DATA_GGUF_FORMAT &&
             downAct < DataType::DATA_GGUF_FORMAT_END && !q8Down;
         const size_t downBytes = GetDataBytes(downAct, 1, inter);
+        if (rotatedFormat && scoredBfloat && !submitGpu && !canonical && gateAct == FLOAT32 && downAct == FLOAT32) {
+            auto &groups = work.groupedGemmExperts;
+            groups.clear();
+            for (int i = 0; i < count; ++i) groups.push_back({indices[routes[i]] + 1, i, 1});
+            PrepareExl3Scratch(work, count, hidden, inter);
+            if (TryExl3Verify(*pool, *config, weights, groups, routes, routeScores, topk, swigluLimit,
+                    input, reinterpret_cast<float *>(work.expandInput.data()), work.gateUpOutput.data(),
+                    work.swigluOutput.data(), reinterpret_cast<float *>(work.downInput.data()), output)) {
+                finishCpu();
+                return;
+            }
+        }
         work.realInput.resize(GetDataBytes(gateAct, 1, hidden));
         work.gateUpOutput.resize(count * inter * 2);
         work.swigluOutput.resize(count * inter);
@@ -9004,6 +9028,18 @@ namespace fastllm {
             for (int node = 0; node < config->numaCnt; ++node)
                 serialConfig.numaToCpuDict[node].push_back({node, -1});
             config = &serialConfig;
+        }
+        if (rotated && !canonical && !submitted && !cpuElapsedUs && gateAct == FLOAT32 && downAct == FLOAT32) {
+            PrepareExl3Scratch(work, count, hidden, inter);
+            // The verifier consumes FP32 directly. Widen once, without
+            // copying each converted row through the generic activation packer.
+            const size_t elements = size_t(rows) * hidden;
+            if (work.inputFloat32.size() < elements) work.inputFloat32.resize(elements);
+            for (size_t i = 0; i < elements; ++i) work.inputFloat32[i] = BFloat16BitsToFloat32(input[i]);
+            if (TryExl3Verify(*pool, *config, weights, groups, routes, scores, topk, swigluLimit,
+                    work.inputFloat32.data(), reinterpret_cast<float *>(work.expandInput.data()),
+                    work.gateUpOutput.data(), work.swigluOutput.data(),
+                    reinterpret_cast<float *>(work.downInput.data()), output)) return;
         }
         auto &context = work.decodeContext;
         context.canonical = canonical; context.rotated = rotated;

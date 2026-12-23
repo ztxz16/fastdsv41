@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -57,6 +58,13 @@ __device__ float Rotate(float value, float *shared) {
     }
     return value * kNormalization;
 }
+__device__ __forceinline__ float TrellisCode(unsigned state) {
+    const unsigned mixed = state * 0x83dcd12du;
+    const unsigned bytes = __dp4a(mixed, 0x01010101u, 0u);
+    const float code = fmaf(1024.0f + bytes, __half2float(__ushort_as_half(0x1eee)),
+                           __half2float(__ushort_as_half(0xc931)));
+    return __half2float(__float2half_rn(code));
+}
 template<int twiceBits>
 __device__ float DecodeWeight(const unsigned *trellis, int inputs, int outputs, int r, int c) {
     const int lr = r & 15, lc = c & 15;
@@ -69,22 +77,42 @@ __device__ float DecodeWeight(const unsigned *trellis, int inputs, int outputs, 
     const unsigned long long pair = (static_cast<unsigned long long>(tile[index]) << 32) |
                                      tile[(index + 1) % (4 * twiceBits)];
     const unsigned state = (pair >> (48 - (begin & 31))) & 65535;
-    const unsigned mixed = state * 0x83dcd12du;
-    const unsigned bytes = (mixed & 255) + ((mixed >> 8) & 255) + ((mixed >> 16) & 255) + (mixed >> 24);
-    const float code = fmaf(1024.0f + bytes, __half2float(__ushort_as_half(0x1eee)),
-                           __half2float(__ushort_as_half(0xc931)));
-    return __half2float(__float2half_rn(code));
+    return TrellisCode(state);
+}
+// One warp per contiguous 128-channel block. The last two butterfly
+// stages stay in registers; keep the original FP32 reduction order.
+__device__ __forceinline__ void RotateWarp(float (&x)[4]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int bit = 1; bit <= 16; bit <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float peer = __shfl_xor_sync(0xffffffffu, x[j], bit);
+            x[j] = (lane & bit) ? peer - x[j] : x[j] + peer;
+        }
+    }
+    const float a = x[0] + x[1], b = x[0] - x[1], c = x[2] + x[3], d = x[2] - x[3];
+    x[0] = (a + c) * kNormalization; x[1] = (b + d) * kNormalization;
+    x[2] = (a - c) * kNormalization; x[3] = (b - d) * kNormalization;
 }
 template<class T>
 __global__ void PrepareInput(const void *input, int type, const unsigned short *scale, T *rotated, int inputs, int rowStride) {
-    __shared__ float shared[128];
-    const int column = blockIdx.x * 128 + threadIdx.x;
-    const size_t at = size_t(blockIdx.y) * inputs + column;
-    float value = ReadActivation(input, type, size_t(blockIdx.y) * rowStride + column) * __half2float(__ushort_as_half(scale[column]));
-    value = Rotate(value, shared);
-    const half rounded = __float2half_rn(value);
-    if constexpr (std::is_same<T, half>::value) rotated[at] = rounded;
-    else rotated[at] = __half2float(rounded);
+    const int col = (blockIdx.x % (inputs / 128)) * 128 + (threadIdx.x & 31);
+    const size_t row = blockIdx.x / (inputs / 128);
+    float x[4];
+#pragma unroll
+    for (int j=0; j<4; ++j) {
+        const int c = col + j * 32;
+        x[j] = ReadActivation(input, type, row * rowStride + c) * __half2float(__ushort_as_half(scale[c]));
+    }
+    RotateWarp(x);
+#pragma unroll
+    for (int j=0; j<4; ++j) {
+        const half rounded = __float2half_rn(x[j]);
+        const size_t at = row * inputs + col + j * 32;
+        if constexpr (std::is_same<T, half>::value) rotated[at] = rounded;
+        else rotated[at] = __half2float(rounded);
+    }
 }
 // The small-batch path never expands weights. Splitting the input supplies
 // enough independent blocks even for narrow expert projections. Each output
@@ -100,6 +128,29 @@ __global__ void DirectProduct(const unsigned *trellis, const float *input, float
         sum = fmaf(input[size_t(row) * inputs + r], DecodeWeight<twiceBits>(trellis, inputs, outputs, r, c), sum);
     partial[(size_t(row) * splits + split) * outputs + c] = sum;
 }
+// Up through four bits the entire 16x16 ring fits in one register per
+// lane. Load each packed word once and extract the same wrapping states
+// as DecodeWeight. Half-warps write contiguous rows of the GEMM operand.
+template<int twiceBits>
+__global__ void ExpandTile(const unsigned *trellis, unsigned short *matrix, int k, int n) {
+    constexpr int words = 4 * twiceBits, ring = words * 32;
+    const int lane = threadIdx.x & 31, r = lane & 15;
+    const size_t tile = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    const int tileCol = tile % (n / 16), tileRow = tile / (n / 16);
+    const unsigned word = lane < words ? trellis[tile * words + lane] : 0;
+    const int step = (r & 1) | ((r >> 3) << 1) | (((r >> 1) & 3) << 3) | ((lane >> 4) << 5);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int pos = step + (j & 3) * 64 + (j >> 2) * 4;
+        const int begin = ((pos + 1) * twiceBits / 2 + ring - 16) % ring;
+        const int i = begin >> 5;
+        const unsigned hi = __shfl_sync(0xffffffffu, word, i);
+        const unsigned lo = __shfl_sync(0xffffffffu, word, i + 1 == words ? 0 : i + 1);
+        const unsigned state = __funnelshift_l(lo, hi, begin & 31) >> 16;
+        const int c = tileCol * 16 + (lane >> 4) + 2 * j;
+        matrix[size_t(c)*k + tileRow*16 + r] = __half_as_ushort(__float2half_rn(TrellisCode(state)));
+    }
+}
 template<int twiceBits>
 __global__ void ExpandInner(const unsigned *trellis, unsigned short *matrix,
                             int inputs, int outputs) {
@@ -110,20 +161,30 @@ __global__ void ExpandInner(const unsigned *trellis, unsigned short *matrix,
 }
 __global__ void FinishOutput(const float *partial, const unsigned short *scale, const float *bias,
                              void *output, int type, int outputs, int totalOutputs, int offset, int splits) {
-    __shared__ float shared[128];
-    const int c = blockIdx.x * 128 + threadIdx.x, row = blockIdx.y;
-    float value = 0;
-    for (int split = 0; split < splits; ++split)
-        value += partial[(size_t(row) * splits + split) * outputs + c];
-    value = Rotate(value, shared) * __half2float(__ushort_as_half(scale[c]));
-    if (bias) value += bias[offset + c];
-    WriteActivation(output, type, size_t(row) * totalOutputs + offset + c, value);
+    const int col = (blockIdx.x % (outputs / 128)) * 128 + (threadIdx.x & 31), row = blockIdx.x / (outputs / 128);
+    float x[4] = {};
+    for (int split = 0; split < splits; ++split) {
+        const auto *src = partial + (size_t(row) * splits + split) * outputs + col;
+#pragma unroll
+        for (int j=0; j<4; ++j) x[j] += src[j*32];
+    }
+    RotateWarp(x);
+#pragma unroll
+    for (int j=0; j<4; ++j) {
+        const int c = col + j * 32;
+        float value = x[j] * __half2float(__ushort_as_half(scale[c]));
+        if (bias) value += bias[offset + c];
+        WriteActivation(output, type, size_t(row) * totalOutputs + offset + c, value);
+    }
 }
 template<int twiceBits>
 void Product(const unsigned *trellis, const float *input, float *partial, unsigned short *decoded,
              int k, int n, int rows, int splits, cudaStream_t stream) {
-    if (rows <= 8) DirectProduct<twiceBits><<<dim3(n / 128, splits, rows), 128, 0, stream>>>(
+    // Dispatch on the destination, not the last row tile: even a one-row
+    // tail in the batched prefill path requires a complete matrix.
+    if (!decoded) DirectProduct<twiceBits><<<dim3(n / 128, splits, rows), 128, 0, stream>>>(
         trellis, input, partial, k, n, splits);
+    else if constexpr (twiceBits <= 8) ExpandTile<twiceBits><<<uint64_t(k) * n / 2048, 256, 0, stream>>>(trellis, decoded, k, n);
     else ExpandInner<twiceBits><<<(uint64_t(k) * n + 255) / 256, 256, 0, stream>>>(trellis, decoded, k, n);
 }
 void LaunchProduct(int bits, const unsigned *trellis, const float *input, float *partial,
@@ -170,7 +231,11 @@ static bool Exl3LinearStrided(const fastllm::Data &input, const fastllm::Data &w
     if (rows <= 8) { work.input.Resize({rows, k}); work.input.Allocate(false); }
     else { work.halfInput.Resize({rows, k}); work.halfInput.Allocate(false); }
     const int splits = rows <= 8 ? (k + 255) / 256 : 1;
-    work.partial.Resize({rows * splits, n}); work.partial.Allocate(false);
+    // Keep the FP32 intermediate bounded: a single 64K x 32K projection
+    // otherwise holds 8 GiB. Reuse the expanded matrix across all row tiles.
+    constexpr int tileElements = (128 << 20) / sizeof(float);
+    const int tileRows = rows <= 8 ? rows : std::min(rows, std::max(1, tileElements / n));
+    work.partial.Resize({tileRows * splits, n}); work.partial.Allocate(false);
     const size_t trellisBytes = uint64_t(n) * k * weight.blockK / 16;
     const size_t partBytes = Exl3PartBytes(n, k, weight.blockK);
     const float *biasData = bias.dims.empty() ? nullptr : static_cast<const float *>(bias.cudaData);
@@ -182,27 +247,32 @@ static bool Exl3LinearStrided(const fastllm::Data &input, const fastllm::Data &w
         const auto *outScale = inScale + k;
         // GEMM consumes FP16 directly. Writing its rounded rotation here
         // avoids a temporary FP32 activation and a second conversion pass.
-        if (rows <= 8) PrepareInput<float><<<dim3(k / 128, rows), 128, 0, stream>>>(input.cudaData, input.dataType, inScale,
+        // A prefill can exceed the 65535-block grid.y limit. Put rows on grid.x.
+        if (rows <= 8) PrepareInput<float><<<rows * (k / 128), 32, 0, stream>>>(input.cudaData, input.dataType, inScale,
             static_cast<float *>(work.input.cudaData), k, inputStride);
-        else PrepareInput<half><<<dim3(k / 128, rows), 128, 0, stream>>>(input.cudaData, input.dataType, inScale,
+        else PrepareInput<half><<<rows * (k / 128), 32, 0, stream>>>(input.cudaData, input.dataType, inScale,
             static_cast<half *>(work.halfInput.cudaData), k, inputStride);
         if (rows > 8) { work.decoded.Resize({n, k}); work.decoded.Allocate(false); }
         LaunchProduct(weight.blockK, trellis, static_cast<const float *>(work.input.cudaData),
-            static_cast<float *>(work.partial.cudaData), static_cast<unsigned short *>(work.decoded.cudaData),
+            static_cast<float *>(work.partial.cudaData), rows <= 8 ? nullptr : static_cast<unsigned short *>(work.decoded.cudaData),
             k, n, rows, splits, stream);
-        if (rows > 8) {
-            const float alpha = 1.0f, beta = 0.0f;
-            // Keep FP32 accumulation through the output rotation. A FP16
-            // intermediate here would add rounding not present in the format.
-            auto handle = getFastllmCublasHandle();
-            auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
-                &alpha, work.decoded.cudaData, CUDA_R_16F, k,
-                work.halfInput.cudaData, CUDA_R_16F, k, &beta,
-                work.partial.cudaData, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "EXL3: half GEMM failed.");
+        for (int first = 0; first < rows; first += tileRows) {
+            const int count = std::min(tileRows, rows - first);
+            auto *dst = static_cast<uint8_t *>(output.cudaData) + size_t(first) * outputStride * output.unitSize;
+            if (rows > 8) {
+                const float alpha = 1.0f, beta = 0.0f;
+                // Keep FP32 accumulation through the output rotation. A FP16
+                // intermediate here would add rounding not present in the format.
+                auto handle = getFastllmCublasHandle();
+                auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, count, k,
+                    &alpha, work.decoded.cudaData, CUDA_R_16F, k,
+                    static_cast<const half *>(work.halfInput.cudaData) + size_t(first) * k, CUDA_R_16F, k, &beta,
+                    work.partial.cudaData, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "EXL3: half GEMM failed.");
+            }
+            FinishOutput<<<count * (n / 128), 32, 0, stream>>>(static_cast<const float *>(work.partial.cudaData),
+                outScale, biasData, dst, output.dataType, n, outputStride, part * n, splits);
         }
-        FinishOutput<<<dim3(n / 128, rows), 128, 0, stream>>>(static_cast<const float *>(work.partial.cudaData),
-            outScale, biasData, output.cudaData, output.dataType, n, outputStride, part * n, splits);
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "EXL3: CUDA kernel launch failed.");
     return true;
@@ -679,4 +749,134 @@ void FastllmCudaRestoreExl3Weight(const fastllm::Data &weight, void *destination
         FastllmCudaCopyFromHostToDeviceAsync(destination, canonical.data(), canonical.size(), stream);
         FastllmCudaStreamSynchronize(stream);
     }
+}
+
+namespace {
+// A warp owns a complete 128-value Hadamard group. Keep all the original
+// rounding boundaries, including BF16 on both sides of SwiGLU.
+__global__ void PrefillGateInputs(const uint16_t *input, const int *rows,
+        const half *gate, const half *up, half *rotated, int count, int k) {
+    const int group = blockIdx.x * 4 + threadIdx.x / 32;
+    const int row = group / (k / 128), start = group % (k / 128) * 128 + threadIdx.x % 32;
+    if (row >= count) return;
+    float g[4], u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = start + 32 * j;
+        const float x = __uint_as_float(unsigned(input[size_t(rows[row]) * k + c]) << 16);
+        g[j] = x * __half2float(gate[c]);
+        u[j] = x * __half2float(up[c]);
+    }
+    RotateWarp(g); RotateWarp(u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = start + 32 * j;
+        rotated[size_t(row) * k + c] = __float2half_rn(g[j]);
+        rotated[size_t(row + count) * k + c] = __float2half_rn(u[j]);
+    }
+}
+__global__ void PrefillSwiglu(const float *partial, const half *gate, const half *up,
+        const half *down, half *rotated, int count, int mid, float limit) {
+    const int group = blockIdx.x * 4 + threadIdx.x / 32;
+    const int row = group / (mid / 128), start = group % (mid / 128) * 128 + threadIdx.x % 32;
+    if (row >= count) return;
+    float g[4], u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = start + 32 * j;
+        g[j] = partial[size_t(row) * mid + c];
+        u[j] = partial[size_t(row + count) * mid + c];
+    }
+    RotateWarp(g); RotateWarp(u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = start + 32 * j;
+        float a = RoundBfloat(g[j] * __half2float(gate[c]));
+        float b = RoundBfloat(u[j] * __half2float(up[c]));
+        if (limit > 0) { a = fminf(a, limit); b = fmaxf(-limit, fminf(b, limit)); }
+        g[j] = RoundBfloat(a / (1.0f + expf(-a)) * b) * __half2float(down[c]);
+    }
+    RotateWarp(g);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) rotated[size_t(row) * mid + start + 32 * j] = __float2half_rn(g[j]);
+}
+__global__ void PrefillScatter(const float *partial, const half *down, const int *rows,
+        const float *scores, float *output, int count, int k) {
+    const int group = blockIdx.x * 4 + threadIdx.x / 32;
+    const int row = group / (k / 128), start = group % (k / 128) * 128 + threadIdx.x % 32;
+    if (row >= count) return;
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) x[j] = partial[size_t(row) * k + start + 32 * j];
+    RotateWarp(x);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = start + 32 * j;
+        output[size_t(rows[row]) * k + c] += scores[row] * RoundBfloat(x[j] * __half2float(down[c]));
+    }
+}
+}
+
+// Two projections share the gathers and intermediate storage, but not
+// their input scales. A single scratch slab is reused across all experts.
+bool FastllmCudaExl3PrefillExpert(const fastllm::Data &input, const fastllm::Data &gu,
+        const fastllm::Data &down, const int *rows, const float *scores, int count, float limit,
+        fastllm::Data &scratch, fastllm::Data &output) {
+    using namespace fastllm;
+    const int k = input.dims[1], mid = gu.dims[0] / 2;
+    if (count <= 64 || gu.blockM != 2 || down.blockM != 1 ||
+        gu.dims[1] != k || down.dims[0] != k || down.dims[1] != mid ||
+        k % 128 || mid % 128 || !gu.cudaData || !down.cudaData) return false;
+    const size_t elements = size_t(k) * mid;
+    const size_t width = std::max(2 * k, mid);
+    // Bound the reusable activation slab even for a single extremely hot
+    // expert. The same two weight buffers are reused for the down pass.
+    constexpr size_t maxBytes = 256u << 20;
+    const size_t workPerRow = width * 2 + std::max(k, 2 * mid) * 4;
+    if (elements >= maxBytes / 4) return false;
+    const int capacity = int((maxBytes - 4 * elements) / workPerRow) / 128 * 128;
+    if (!capacity) return false;
+    const int tile = std::min(count, capacity);
+    const size_t bytes = 4 * elements + tile * workPerRow;
+    scratch.Resize({int(bytes)}); scratch.Allocate(false);
+    auto *matrix = static_cast<half *>(scratch.cudaData);
+    auto *x = matrix + 2 * elements;
+    auto *y = reinterpret_cast<float *>(x + tile * width);
+    const auto *gate = static_cast<const uint8_t *>(gu.cudaData);
+    const auto *up = gate + Exl3PartBytes(mid, k, gu.blockK);
+    const auto *gs = reinterpret_cast<const half *>(gate + elements * gu.blockK / 16);
+    const auto *us = reinterpret_cast<const half *>(up + elements * gu.blockK / 16);
+    const auto *ds = reinterpret_cast<const half *>(static_cast<const uint8_t *>(down.cudaData) + elements * down.blockK / 16);
+    auto stream = cudaStreamPerThread;
+    auto handle = getFastllmCublasHandle();
+    auto expand = [&](const void *src, int bits, int columns, int n, half *dst) {
+        LaunchProduct(bits, static_cast<const unsigned *>(src), nullptr, nullptr,
+                      reinterpret_cast<unsigned short *>(dst), columns, n, count, 1, stream);
+    };
+    const float alpha = 1, beta = 0;
+    const int total = count;
+    for (int first = 0; first < total; first += tile) {
+        count = std::min(tile, total - first);
+        PrefillGateInputs<<<(count * (k / 128) + 3) / 4, 128, 0, stream>>>(
+            static_cast<const uint16_t *>(input.cudaData), rows + first, gs, us, x, count, k);
+        expand(gate, gu.blockK, k, mid, matrix);
+        expand(up, gu.blockK, k, mid, matrix + elements);
+        for (int part = 0; part < 2; ++part) {
+            AssertInFastLLM(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, mid, count, k,
+                &alpha, matrix + part * elements, CUDA_R_16F, k, x + part * count * k, CUDA_R_16F, k,
+                &beta, y + part * count * mid, CUDA_R_32F, mid, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+                == CUBLAS_STATUS_SUCCESS, "EXL3: gate/up GEMM failed");
+        }
+        PrefillSwiglu<<<(count * (mid / 128) + 3) / 4, 128, 0, stream>>>(
+            y, gs + k, us + k, ds, x, count, mid, limit);
+        expand(down.cudaData, down.blockK, mid, k, matrix);
+        AssertInFastLLM(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, k, count, mid,
+            &alpha, matrix, CUDA_R_16F, mid, x, CUDA_R_16F, mid,
+            &beta, y, CUDA_R_32F, k, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+            == CUBLAS_STATUS_SUCCESS, "EXL3: down GEMM failed");
+        PrefillScatter<<<(count * (k / 128) + 3) / 4, 128, 0, stream>>>(
+            y, ds + mid, rows + first, scores + first, static_cast<float *>(output.cudaData), count, k);
+    }
+    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "EXL3: fused prefill kernel failed");
+    return true;
 }

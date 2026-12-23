@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "strata/kernels/exl3.hpp"
+#include "fastllm-exl3-direct.cuh"
 #include "utils/kernel_registry.h"
 #include "../moe/fastllm-moe-route-groups.cuh"
 #include <climits>
@@ -125,6 +126,61 @@ __global__ void WindowRoutes(const int *selection, const float *scores, int rows
     entries[i] = encoded;
 }
 
+// At most eight rows of eight routes: keep plan construction in one CTA.
+// Rank by first occurrence instead of sorting 64-bit record addresses.
+// Entries of each expert retain their original order and output indices.
+__global__ void DirectRoutes(const int *selection, const float *scores, int rows, int topk,
+        const uint8_t *records, const uint64_t *offsets, size_t stride,
+        const int *routeMap, int count, unsigned long long *plan, float *weights,
+        uint64_t *groups, int *starts, int *entries, int *numGroups) {
+    const int i = threadIdx.x;
+    __shared__ unsigned long long keys[64];
+    __shared__ int leaders[64];
+    if (i < rows * 8) plan[i] = 0;
+    __syncthreads();
+    const int route = i < count ? (routeMap ? routeMap[i] : i) : -1;
+    unsigned long long ptr = 0;
+    int encoded = 0;
+    if (route >= 0 && route < rows * topk) {
+        const int slot = selection[i];
+        encoded = route / topk * 8 + route % topk;
+        if (slot >= 0) {
+            ptr = reinterpret_cast<unsigned long long>(records +
+                (offsets ? offsets[slot] : size_t(slot) * stride));
+            plan[encoded] = ptr;
+            weights[encoded] = scores[route];
+        }
+    }
+    keys[i] = ptr;
+    __syncthreads();
+    int first = i, rank = 0;
+    for (int j = 0; j < i; ++j) if (ptr == keys[j]) {
+        first = min(first, j);
+        ++rank;
+    }
+    leaders[i] = ptr ? first : -1;
+    __syncthreads();
+    if (!ptr && i) return;
+    int group = 0, offset = 0, total = 0, valid = 0;
+    for (int j = 0; j < count; ++j) {
+        const int leader = leaders[j];
+        group += leader == j && j < first;
+        offset += leader >= 0 && leader < first;
+        total += leader == j;
+        valid += leader >= 0;
+    }
+    if (!i) {
+        *numGroups = total;
+        starts[total] = valid;
+    }
+    if (!ptr) return;
+    entries[offset + rank] = encoded;
+    if (!rank) {
+        groups[group] = ptr;
+        starts[group] = offset;
+    }
+}
+
 bool Window(const Data &input, const int *selection, const float *scores, int topk,
         int mid, float limit, const maya::ExpertLayout &layout, const maya::MixedLayouts &mix,
         bool indirect, const unsigned long long *lookup, int experts, const uint8_t *records,
@@ -133,6 +189,9 @@ bool Window(const Data &input, const int *selection, const float *scores, int to
     using fastllm::moe_routes::Plan;
     const int rows = input.dims[0], k = input.dims[1];
     if (rows < 1 || rows > INT_MAX / 8 || topk < 1 || topk > 8) return false;
+    const bool direct = rows <= 8 && !indirect && !mix.n && routeOutput && layout.cb == 2 && !layout.fmt &&
+        std::all_of(layout.k2, layout.k2 + 3, [](int b) { return b == 4 || b == 6 || b == 8; }) &&
+        FastllmCudaRuntimeArch() >= 75;
     const int count = routeMap ? routeCount : rows * topk, capacity = rows * 8;
     if (count < 1 || count > rows * topk) return false;
     // Graphs share capacity classes, not one persistent allocation per exact
@@ -150,18 +209,26 @@ bool Window(const Data &input, const int *selection, const float *scores, int to
     work.plan.Resize({workspaceEntries, int(sizeof(unsigned long long))});
     work.scores.Resize({workspaceEntries});
     work.h.Resize({workspaceEntries, mid}); work.up.Resize({workspaceEntries, mid});
-    work.part.Resize({workspaceEntries, k}); work.groups.Resize({int(bytes)});
+    work.part.Resize({workspaceEntries, std::max(k, mid / 2)});
+    work.groups.Resize({int(bytes)});
     work.counters.Resize({workspaceRoutes, mid / 128});
     for (auto *d : {&work.plan, &work.scores, &work.h, &work.up, &work.part, &work.groups, &work.counters}) d->Allocate(false);
     auto *plan = static_cast<unsigned long long *>(work.plan.cudaData);
     auto *weights = static_cast<float *>(work.scores.cudaData);
     Plan grouped(work.groups.cudaData, count, scratch);
-    if (cudaMemsetAsync(plan, 0, size_t(capacity) * sizeof(*plan), cudaStreamPerThread) != cudaSuccess ||
-        cudaMemsetAsync(weights, 0, size_t(capacity) * sizeof(*weights), cudaStreamPerThread) != cudaSuccess ||
-        cudaMemsetAsync(work.counters.cudaData, 0, work.counters.GetBytes(), cudaStreamPerThread) != cudaSuccess) return false;
-    WindowRoutes<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(selection,scores,rows,topk,lookup,experts,records,
-        offsets,stride,routeMap,count,plan,weights,grouped.keys,grouped.routes);
-    if (!grouped.Build(cudaStreamPerThread)) return false;
+    if (direct && !lookup) {
+        DirectRoutes<<<1,64,0,cudaStreamPerThread>>>(selection, scores, rows, topk, records, offsets,
+            stride, routeMap, count, plan, weights, grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+        if ((!direct || topk < 8 || routeMap) &&
+            cudaMemsetAsync(plan, 0, size_t(capacity) * sizeof(*plan), cudaStreamPerThread) != cudaSuccess) return false;
+        if (!direct && (cudaMemsetAsync(weights, 0, size_t(capacity) * sizeof(*weights), cudaStreamPerThread) != cudaSuccess ||
+            cudaMemsetAsync(work.counters.cudaData, 0, work.counters.GetBytes(), cudaStreamPerThread) != cudaSuccess)) return false;
+        WindowRoutes<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(selection,scores,rows,topk,lookup,experts,records,
+            offsets,stride,routeMap,count,plan,weights,grouped.keys,grouped.routes);
+        if (!grouped.Build(cudaStreamPerThread)) return false;
+    }
     maya::WinArgs a;
     a.T=rows; a.k=topk; a.n_embd=k; a.n_ff=mid; a.limit=limit;
     a.grp_ptr=reinterpret_cast<const unsigned long long *>(grouped.records);
@@ -174,6 +241,9 @@ bool Window(const Data &input, const int *selection, const float *scores, int to
     a.group_counters=static_cast<unsigned *>(work.counters.cudaData); a.group_capacity=count;
     a.out=output; a.out_stride=k; a.round_bf16=true; a.route_output=routeOutput;
     a.preserve_missing=preserveMissing; a.scratch_lane=scratchLane;
+    // No intermediate down output on the direct path. The same buffer
+    // holds two FP16 rotations per route and later one mid-size rotation.
+    if (direct) return FastllmExl3DirectWindow(a, count, work.part.cudaData);
     return maya::win_experts(a,cudaStreamPerThread) && cudaGetLastError()==cudaSuccess;
 }
 
@@ -241,6 +311,27 @@ static bool Exl3PreferExpansion(const maya::MvJob *jobs,int count,int rows) {
 }
 
 static bool Exl3LinearTiles(const maya::MvJob *source, int count, int rows, cudaStream_t stream) {
+    // Short projections cannot amortize the extra rotation and final
+    // reduction launches. Preserve the native path for heterogeneous jobs.
+    const auto &m = *source[0].m;
+    if (rows > 0 && rows <= 8 && count <= maya::kMaxMvJobs && m.k % 128 == 0 && m.n % 128 == 0 &&
+        stream == cudaStreamPerThread && (m.k2 == 10 || m.k2 == 12) && m.cb == 2 &&
+        size_t(m.k) * m.n * count >= (16u << 20) && FastllmCudaRuntimeArch() == 120 &&
+        std::all_of(source, source + count, [&](const maya::MvJob &j) {
+            return j.m->k == m.k && j.m->n == m.n && j.m->k2 == m.k2 && j.m->cb == m.cb &&
+                !j.m->fmt && !j.m->ld && !j.bias && !j.xq && j.alpha == 1 && j.ncol == rows &&
+                j.xf_cs <= INT_MAX / rows && j.y_cs <= INT_MAX / rows;
+        })) {
+        int width = 0;
+        const int splits = maya::mv_batch_splits(m, count, width);
+        const size_t floats = size_t(count) * rows * (size_t(splits) * m.n + m.k / 2);
+        if (splits > 0 && floats <= (8u << 20)) {
+            auto &scratch = Work(m.k, m.n, rows, -1024 - count).h;
+            scratch.Resize({int(floats)});
+            scratch.Allocate(false);
+            return FastllmExl3DirectLinear(source, count, splits, width, scratch.cudaData);
+        }
+    }
     for (int first = 0; first < rows; first += maya::kMaxMvCols) {
         std::array<maya::MvJob, maya::kMaxMvJobs> jobs;
         for (int i = 0; i < count; ++i) {

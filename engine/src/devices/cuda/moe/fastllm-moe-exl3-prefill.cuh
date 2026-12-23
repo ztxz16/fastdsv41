@@ -1,19 +1,23 @@
 #pragma once
 
+bool FastllmCudaExl3PrefillExpert(const fastllm::Data &input, const fastllm::Data &gu,
+        const fastllm::Data &down, const int *rows, const float *scores, int count, float limit,
+        fastllm::Data &scratch, fastllm::Data &output);
+
 namespace {
 __global__ void Exl3PrefillGather(const uint16_t *input, uint16_t *output,
         const int32_t *rows, int hidden) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < hidden) output[size_t(blockIdx.y)*hidden+c] = input[size_t(rows[blockIdx.y])*hidden+c];
+    const int row = blockIdx.x / ((hidden+255)/256), c = (blockIdx.x % ((hidden+255)/256))*256 + threadIdx.x;
+    if (c < hidden) output[size_t(row)*hidden+c] = input[size_t(rows[row])*hidden+c];
 }
 __global__ void Exl3PrefillScatter(const uint16_t *input, float *output,
         const int32_t *rows, const float *scores, int hidden) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < hidden) output[size_t(rows[blockIdx.y])*hidden+c] += scores[blockIdx.y] *
-        __uint_as_float(uint32_t(input[size_t(blockIdx.y)*hidden+c]) << 16);
+    const int row = blockIdx.x / ((hidden+255)/256), c = (blockIdx.x % ((hidden+255)/256))*256 + threadIdx.x;
+    if (c < hidden) output[size_t(rows[row])*hidden+c] += scores[row] *
+        __uint_as_float(uint32_t(input[size_t(row)*hidden+c]) << 16);
 }
 
-// One layer owns at most two temporary expert pairs. Cache hits and admissions
+// A bounded sliding window owns the temporary expert pairs. Cache hits and admissions
 // borrow the canonical compact record directly; misses use the existing
 // bounded pageable-weight uploader. Copy the next expert while this one runs.
 bool RunExl3CachedPrefill(const fastllm::Data &input, const fastllm::Data &index,
@@ -49,18 +53,20 @@ bool RunExl3CachedPrefill(const fastllm::Data &input, const fastllm::Data &index
     }
     FastllmCudaMoePrefillCache cache;
     if (!cache.Begin(weights, experts, ids.data(), scales.data(), rows, topk, selected, true)) return false;
+    constexpr int depth = 6;
     struct Transfers {
         cudaStream_t stream=nullptr;
-        cudaEvent_t ready[2]{}, done=nullptr;
+        cudaEvent_t ready[depth]{}, done[depth]{};
         Transfers() {
             checkCudaErrors("EXL3 prefill copy stream", cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
             for(auto &event:ready) checkCudaErrors("EXL3 prefill ready event",cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
-            checkCudaErrors("EXL3 prefill compute event",cudaEventCreateWithFlags(&done,cudaEventDisableTiming));
+            for(auto &event:done) checkCudaErrors("EXL3 prefill compute event",cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
         }
         ~Transfers() {
             cudaStreamSynchronize(stream); cudaStreamSynchronize(cudaStreamPerThread);
             for(auto event:ready) cudaEventDestroy(event);
-            cudaEventDestroy(done); cudaStreamDestroy(stream);
+            for(auto event:done) cudaEventDestroy(event);
+            cudaStreamDestroy(stream);
         }
     } transfer;
     const int device=FastllmCudaGetDevice(), mid=weights[2]->dims[0]/2;
@@ -90,31 +96,46 @@ bool RunExl3CachedPrefill(const fastllm::Data &input, const fastllm::Data &index
     }
     auto upload=[&](int i) {
         cache.Upload(2+2*active[i],transfer.stream); cache.Upload(3+2*active[i],transfer.stream);
-        checkCudaErrors("EXL3 prefill weight ready",cudaEventRecord(transfer.ready[i%2],transfer.stream));
+        checkCudaErrors("EXL3 prefill weight ready",cudaEventRecord(transfer.ready[i%depth],transfer.stream));
     };
     if(launchParallel) launchParallel();
-    if(!active.empty()) upload(0);
+    const int total = int(active.size());
+    auto retire = [&](int i) {
+        const int e = active[i];
+        checkCudaErrors("EXL3 prefill temporary lifetime",cudaEventSynchronize(transfer.done[i%depth]));
+        cache.Store(e); cache.Release(2+2*e); cache.Release(3+2*e);
+    };
+    for(int i=0; i<std::min(total,depth); ++i) upload(i);
+    Data scratch(INT8);
+    scratch.dataDevice = CUDA;
+    scratch.dataDeviceIds = {device};
+    const float limit = FindGroup(weights,weightsBatch)->layout.swigluLimit;
     auto table=cache.Weights();
     for(int i=0;i<int(active.size());++i) {
         const int e=active[i], count=bins[e].size(), offset=offsets[i];
-        checkCudaErrors("EXL3 prefill wait weights",cudaStreamWaitEvent(cudaStreamPerThread,transfer.ready[i%2],0));
+        checkCudaErrors("EXL3 prefill wait weights",cudaStreamWaitEvent(cudaStreamPerThread,transfer.ready[i%depth],0));
         gathered.Resize({count,hidden}); middle.Resize({count,2*mid});
         activation.Resize({count,mid}); result.Resize({count,hidden});
         auto *selectedRows=static_cast<int32_t *>(rowIds.cudaData)+offset;
         auto *selectedScales=static_cast<float *>(routeScales.cudaData)+offset;
-        Exl3PrefillGather<<<dim3((hidden+255)/256,count),256,0,cudaStreamPerThread>>>(
-            static_cast<const uint16_t *>(input.cudaData),static_cast<uint16_t *>(gathered.cudaData),selectedRows,hidden);
-        AssertInFastLLM(FastllmCudaExl3Linear(gathered,*table[2+2*e],empty,middle),"EXL3 prefill gate failed");
-        AssertInFastLLM(FastllmCudaDeepSeekV41SharedSwiglu(middle,
-            FindGroup(weights,weightsBatch)->layout.swigluLimit,activation),"EXL3 prefill activation failed");
-        AssertInFastLLM(FastllmCudaExl3Linear(activation,*table[3+2*e],empty,result),"EXL3 prefill down failed");
-        Exl3PrefillScatter<<<dim3((hidden+255)/256,count),256,0,cudaStreamPerThread>>>(
-            static_cast<const uint16_t *>(result.cudaData),static_cast<float *>(output.cudaData),selectedRows,selectedScales,hidden);
-        checkCudaErrors("EXL3 prefill compute",cudaEventRecord(transfer.done,cudaStreamPerThread));
-        if(i+1<int(active.size())) upload(i+1);
-        checkCudaErrors("EXL3 prefill temporary lifetime",cudaEventSynchronize(transfer.done));
-        cache.Store(e); cache.Release(2+2*e); cache.Release(3+2*e);
+        if (!FastllmCudaExl3PrefillExpert(input, *table[2+2*e], *table[3+2*e], selectedRows,
+                                           selectedScales, count, limit, scratch, output)) {
+            // A single expert can receive every row, including at 64K and above.
+            Exl3PrefillGather<<<count*((hidden+255)/256),256,0,cudaStreamPerThread>>>(
+                static_cast<const uint16_t *>(input.cudaData),static_cast<uint16_t *>(gathered.cudaData),selectedRows,hidden);
+            AssertInFastLLM(FastllmCudaExl3Linear(gathered,*table[2+2*e],empty,middle),"EXL3 prefill gate failed");
+            AssertInFastLLM(FastllmCudaDeepSeekV41SharedSwiglu(middle,
+                limit,activation),"EXL3 prefill activation failed");
+            AssertInFastLLM(FastllmCudaExl3Linear(activation,*table[3+2*e],empty,result),"EXL3 prefill down failed");
+            Exl3PrefillScatter<<<count*((hidden+255)/256),256,0,cudaStreamPerThread>>>(
+                static_cast<const uint16_t *>(result.cudaData),static_cast<float *>(output.cudaData),selectedRows,selectedScales,hidden);
+        }
+        checkCudaErrors("EXL3 prefill compute",cudaEventRecord(transfer.done[i%depth],cudaStreamPerThread));
+        // Retire only when reusing a slot; hits can now run ahead of PCIe.
+        if(i+1>=depth) retire(i+1-depth);
+        if(i+1<total && i+1>=depth) upload(i+1);
     }
+    for(int i=std::max(0,total-depth+1); i<total; ++i) retire(i);
     cache.Finish();
     return true;
 }

@@ -102,6 +102,7 @@ add_library(dsv41_engine SHARED
     src/devices/cuda/linear/fastllm-hybrid-bf16.cu
     src/devices/cuda/linear/fastllm-linear-bf16.cu
     src/devices/cuda/linear/fastllm-linear-exl3-maya.cu
+    src/devices/cuda/linear/fastllm-exl3-direct.cu
     src/devices/cuda/linear/fastllm-linear-exl3.cu
     src/devices/cuda/linear/fastllm-linear-fp16.cu
     src/devices/cuda/linear/fastllm-linear-fp32.cu
@@ -175,6 +176,7 @@ add_library(dsv41_engine SHARED
     src/devices/numas/numas.cpp
     src/devices/numas/numasdevice.cpp
     src/devices/numas/verify_queue.cpp
+    src/devices/numas/exl3_verify.cpp
     src/executor.cpp
     src/exl3.cpp
     src/fastllm.cpp
@@ -245,6 +247,12 @@ set(ARCH "--generate-code=arch=compute_120f,code=[compute_120f,sm_120f]")
 # Opt in only on high-core-count builders. Do not reduce optimization
 # levels or drop CUDA backends to meet the incremental-build budget.
 option(DSV41_PARALLEL_NVCC "Split heavy SM120 compiles across additional CPU threads" OFF)
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3 AND NOT DSV41_PARALLEL_NVCC)
+    # Split the two large units used in EXL3 adapter development, even
+    # when global parallel NVCC (much higher build memory usage) is off.
+    set_property(SOURCE third_party/maya_exl3/src/exl3.cu
+                 src/devices/cuda/moe/fastllm-moe-cache.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=8")
+endif()
 get_target_property(all dsv41_engine SOURCES)
 foreach(src IN LISTS all)
     if(src MATCHES "[.]cu$")

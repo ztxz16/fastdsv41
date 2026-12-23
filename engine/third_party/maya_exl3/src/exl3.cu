@@ -2698,6 +2698,15 @@ bool supported(const Mat& m) {
 
 void set_skip(const int* flag) { g_skip = flag; }
 
+// Fastllm: use exactly the same split and FP32 reduction order as mv()
+// for a batch of identical-shape projections (see NOTICE.txt).
+int mv_batch_splits(const Mat& m, int count, int& width) {
+    if (!supported(m) || count < 1 || count > kMaxMvJobs) return 0;
+    int splits = 1;
+    mv_split(m, sm_count(), mv_occ(m.k2), splits, width, count * (m.n / kCols));
+    return splits;
+}
+
 int mv_splits(const Mat& m) {
     if (!supported(m)) return 0;
     int S = 1, kr = 0;

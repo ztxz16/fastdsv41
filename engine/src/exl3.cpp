@@ -1,4 +1,5 @@
 #include "exl3.h"
+#include "exl3-shard-layout.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
 #ifdef USE_NUMAS
@@ -71,8 +72,10 @@ bool Exl3BitRateSupported(int bits) {
     return (bits >= 2 && bits <= 16 && bits % 2 == 0) || bits == 3 || bits == 5 || bits == 7;
 }
 uint64_t Exl3PartBytes(int outputs, int inputs, int twiceBits) {
-    AssertInFastLLM(outputs > 0 && inputs > 0 && outputs % 128 == 0 && inputs % 128 == 0 &&
-                    Exl3BitRateSupported(twiceBits), "EXL3: invalid dimensions or bit rate.");
+    // All NUMA workers query this on the inner dot path. Constructing an
+    // error string on success adds allocator traffic to every tile.
+    if (outputs <= 0 || inputs <= 0 || outputs % 128 || inputs % 128 || !Exl3BitRateSupported(twiceBits))
+        ErrorInFastLLM("EXL3: invalid dimensions or bit rate.");
     return uint64_t(outputs) * inputs * twiceBits / 16 + uint64_t(inputs + outputs) * 2;
 }
 uint64_t Exl3StorageBytes(const Data &weight) {
@@ -85,10 +88,34 @@ uint64_t Exl3StorageBytes(const Data &weight) {
     return weight.blockM * Exl3PartBytes(weight.dims[0] / weight.blockM, weight.dims[1], weight.blockK);
 }
 void Exl3Hadamard128(float *values, size_t count) {
-    AssertInFastLLM(count % 128 == 0, "EXL3: rotations require complete 128-value blocks.");
+    if (count % 128) ErrorInFastLLM("EXL3: rotations require complete 128-value blocks.");
     constexpr float normalization = 0.08838834764831845f;
     for (size_t base = 0; base < count; base += 128) {
         float *block = values + base;
+#if defined(__AVX512F__)
+        // In-register butterflies in the same order as the scalar transform.
+        __m512 v[8];
+        for (int i = 0; i < 8; ++i) {
+            auto a = _mm512_loadu_ps(block + 16 * i);
+            auto b = _mm512_permute_ps(a, 0xb1);
+            a = _mm512_mask_sub_ps(_mm512_add_ps(a, b), 0xaaaa, b, a);
+            b = _mm512_permute_ps(a, 0x4e);
+            a = _mm512_mask_sub_ps(_mm512_add_ps(a, b), 0xcccc, b, a);
+            b = _mm512_shuffle_f32x4(a, a, 0xb1);
+            a = _mm512_mask_sub_ps(_mm512_add_ps(a, b), 0xf0f0, b, a);
+            b = _mm512_shuffle_f32x4(a, a, 0x4e);
+            v[i] = _mm512_mask_sub_ps(_mm512_add_ps(a, b), 0xff00, b, a);
+        }
+        for (int step = 1; step < 8; step *= 2) {
+            for (int i = 0; i < 8; ++i) if (!(i & step)) {
+                const auto a = v[i], b = v[i + step];
+                v[i] = _mm512_add_ps(a, b);
+                v[i + step] = _mm512_sub_ps(a, b);
+            }
+        }
+        for (int i = 0; i < 8; ++i)
+            _mm512_storeu_ps(block + 16 * i, _mm512_mul_ps(v[i], _mm512_set1_ps(normalization)));
+#else
         for (unsigned stride = 1; stride < 128; stride *= 2) {
             for (unsigned first = 0; first < 128; first += 2 * stride)
                 for (unsigned j = 0; j < stride; ++j) {
@@ -97,6 +124,7 @@ void Exl3Hadamard128(float *values, size_t count) {
                 }
         }
         for (unsigned j = 0; j < 128; ++j) block[j] *= normalization;
+#endif
     }
 }
 namespace {
@@ -432,12 +460,16 @@ void Exl3CopyRowShard(const Data &weight, uint8_t *destination, int node, int no
     AssertInFastLLM(weight.cpuData && nodes > 0 && node >= 0 && node < nodes &&
         v.outputs % (16 * nodes) == 0 && v.inputs % (16 * nodes) == 0,
         "EXL3: invalid row shard");
+    const int width = exl3_layout::Panel(v.outputs / nodes, v.inputs);
+    const size_t panel = size_t(width) * weight.blockK;
     const size_t line = size_t(v.outputs / nodes) * weight.blockK;
     for (int part = 0; part < weight.blockM; ++part) {
         const auto *source = weight.cpuData + part * v.partBytes * nodes;
         auto *dst = destination + part * v.partBytes;
-        for (int tile = 0; tile < v.inputs / 16; ++tile)
-            std::memcpy(dst + tile * line, source + (size_t(tile) * nodes + node) * line, line);
+        for (size_t col = 0; col < line; col += panel)
+            for (int tile = 0; tile < v.inputs / 16; ++tile)
+                std::memcpy(dst + col * (v.inputs / 16) + tile * panel,
+                            source + (size_t(tile) * nodes + node) * line + col, panel);
         const auto *scales = source + v.packedBytes * nodes;
         std::memcpy(dst + v.packedBytes, scales + node * (v.inputs / nodes) * 2, v.inputs / nodes * 2);
         std::memcpy(dst + v.packedBytes + v.inputs / nodes * 2,
@@ -449,12 +481,16 @@ void Exl3CopyCanonical(const Data &weight, uint8_t *destination) {
     const int nodes = weight.numasData.size();
     AssertInFastLLM(nodes > 0, "EXL3: no host storage");
     const Exl3ShardView v(weight, nodes);
+    const int width = exl3_layout::Panel(v.outputs / nodes, v.inputs);
+    const size_t panel = size_t(width) * weight.blockK;
     const size_t line = size_t(v.outputs / nodes) * weight.blockK;
     for (int part = 0; part < weight.blockM; ++part) for (int node = 0; node < nodes; ++node) {
         const auto *source = weight.numasData[node] + part * v.partBytes;
         auto *dst = destination + part * v.partBytes * nodes;
-        for (int tile = 0; tile < v.inputs / 16; ++tile)
-            std::memcpy(dst + (size_t(tile) * nodes + node) * line, source + tile * line, line);
+        for (size_t col = 0; col < line; col += panel)
+            for (int tile = 0; tile < v.inputs / 16; ++tile)
+                std::memcpy(dst + (size_t(tile) * nodes + node) * line + col,
+                            source + col * (v.inputs / 16) + tile * panel, panel);
         auto *scales = dst + v.packedBytes * nodes;
         std::memcpy(scales + node * (v.inputs / nodes) * 2, source + v.packedBytes, v.inputs / nodes * 2);
         std::memcpy(scales + v.inputs * 2 + node * (v.outputs / nodes) * 2,
@@ -470,24 +506,19 @@ void Exl3PrepareInputBlock(const Data &weight, int part, const float *input,
     Exl3Hadamard128(rotated + first, 128);
     for (int c = 0; c < 128; ++c) rotated[first + c] = half_to_float(float_to_half(rotated[first + c]));
 }
-void Exl3DotRows(const Data &weight, int part, int node, int nodes,
-                const float *rotated, float *output, int first, int count) {
-    const int storedNodes = weight.numasData.empty() ? 1 : nodes;
-    const Exl3ShardView v(weight, storedNodes);
-    const int columns = v.outputs / storedNodes;
-    const auto *packed = weight.numasData.empty() ? weight.cpuData : weight.numasData[node];
-    const int start = weight.numasData.empty() ? node * (v.outputs / nodes) + first : first;
+static void Exl3DotPanel(const uint8_t *packed, int bits, int inputs, int outputs, int columns,
+                         int start, const float *rotated, float *output, int count) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     // Short projections can amplify codebook differences at FP16 subnormal
     // activation boundaries. Preserve their exact decoder; large decode
     // matrices amortize block quantization and use the bounded integer dot.
-    if (v.inputs >= 1024 && v.outputs >= 1024 && count % 16 == 0 && start % 16 == 0) {
+    if (inputs >= 1024 && outputs >= 1024 && count % 16 == 0 && start % 16 == 0) {
 #define EXL3_FAST_CASE(B) \
         case B: \
-            if (Exl3QuantDot<B>(packed + part * v.partBytes, columns, v.inputs, start, rotated, output, count)) \
+            if (Exl3QuantDot<B>(packed, columns, inputs, start, rotated, output, count)) \
                 return; \
             break
-        switch (weight.blockK) {
+        switch (bits) {
             EXL3_FAST_CASE(2);  EXL3_FAST_CASE(3);  EXL3_FAST_CASE(4);
             EXL3_FAST_CASE(5);  EXL3_FAST_CASE(6);  EXL3_FAST_CASE(7);
             EXL3_FAST_CASE(8);  EXL3_FAST_CASE(10); EXL3_FAST_CASE(12);
@@ -496,8 +527,26 @@ void Exl3DotRows(const Data &weight, int part, int node, int nodes,
 #undef EXL3_FAST_CASE
     }
 #endif
-    DecodeMatmul(packed + part * v.partBytes, columns, v.inputs, weight.blockK,
+    DecodeMatmul(packed, columns, inputs, bits,
         start, rotated, 1, output, count);
+}
+void Exl3DotRows(const Data &weight, int part, int node, int nodes,
+                const float *rotated, float *output, int first, int count) {
+    const int storedNodes = weight.numasData.empty() ? 1 : nodes;
+    const Exl3ShardView v(weight, storedNodes);
+    const int shard = v.outputs / storedNodes;
+    const int columns = weight.numasData.empty() ? shard : exl3_layout::Panel(shard, v.inputs);
+    const auto *base = weight.numasData.empty() ? weight.cpuData : weight.numasData[node];
+    int offset = weight.numasData.empty() ? node * (v.outputs / nodes) + first : first;
+    for (int remaining = count; remaining > 0;) {
+        const int start = offset % columns;
+        const int span = std::min(remaining, columns - start);
+        const uint8_t *packed = base + part * v.partBytes + size_t(offset - start) * v.inputs * weight.blockK / 16;
+        Exl3DotPanel(packed, weight.blockK, v.inputs, v.outputs, columns, start,
+                     rotated, output + count - remaining, span);
+        offset += span;
+        remaining -= span;
+    }
 }
 void Exl3FinishOutputBlock(const Data &weight, int part, float *output, int first) {
     Exl3Hadamard128(output + first, 128);
