@@ -1,3 +1,4 @@
+#include "dsv41_io.h"
 // CPU/NUMA experts: overlap, GPU cache, dynamic routing and host staging.
 // Pure GPU deployments never enter this backend.
 #include "deepseekv41_execution.h"
@@ -50,7 +51,7 @@ namespace fastllm {
         if (!std::uncaught_exceptions() && executionMode == ExecutionMode::Hybrid && moeExpertCacheAttempted &&
             V41DeviceMapUsesCuda(deviceMap) && NumasMoeGpuPrefillEnabled() &&
             v41AttentionDP == 1 && GetCudaSharedExpert() && !V41ReferenceMathEnabled() &&
-            !std::getenv("FASTLLM_DSV41_DUMP_DIR") && std::getenv("FASTLLM_MOE_EXCHANGE")) {
+            !std::getenv("FASTLLM_DSV41_DUMP_DIR") && dsv41::loadOptions().exchangeLimit > 0) {
             // Batched eager verification may still require CPU fallback even
             // for a cache hit. Do not retire those host copies.
             if (maxBatch == 1) {
@@ -131,6 +132,7 @@ namespace fastllm {
             }
             const bool automaticDraft = draftPlacement == DraftPlacement::Auto;
             const auto draftType = draftBytes ? draftWeights[0][2]->dataType : DATA_AUTO_SOURCE;
+            const uint64_t record = draftBytes ? draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes() : 0;
             // The draft has its own cache group. A mixed GGUF trunk does
             // not need to match its native block32 draft's storage.
             const bool external = weight.dicts.count("dspark_external_gguf");
@@ -154,7 +156,6 @@ namespace fastllm {
                 tpOwners.size() > 1 && tpOwners == v41DsparkTpDevices &&
                 std::is_sorted(tpOwners.begin(), tpOwners.end())) {
                 const uint64_t limit = GetMoeCudaCacheDeviceBytes(tpOwners.front()) / 3;
-                const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
                 fullDraft = record && draftBytes <= limit && record <= limit - draftBytes;
             }
             std::map<int, uint64_t> mainBudgets, draftBudgets;
@@ -169,7 +170,6 @@ namespace fastllm {
                 // PP places the draft after the final target stage.
                 draftDevice = tp ? v41DsparkTpDevices.front() :
                     stages.empty() ? FastllmCudaGetDevice() : stages.back().device;
-                const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
                 const uint64_t reserve = draftBytes + record;
                 AssertInFastLLM(GetMoeCudaCacheDeviceBytes(draftDevice) >= reserve,
                     "resident draft: draft GPU cache budget is too small; increase --cache");
@@ -200,7 +200,6 @@ namespace fastllm {
             if (automaticDraft && !tp && FastllmCudaGetDeviceCount() == 1 && draftBytes && compatible &&
                 (draftType == EXL3 || nativeDraft)) {
                 const uint64_t budget = GetMoeCudaCacheDeviceBytes(0);
-                const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
                 // Avoid borrowing a full record just to round a fraction.
                 // Aligned block32 records have no scale or padding overhead.
                 if (external && arch >= 80 && arch < 90 && record && record % 128 == 0) {

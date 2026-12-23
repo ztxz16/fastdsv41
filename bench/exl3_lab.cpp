@@ -113,7 +113,7 @@ struct Exl3Lab {
 int main(int argc,char **argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
     auto o=ds::parse(argc,argv);
-    require(!o.gpu && o.tp==1 && o.pp==1 && o.batch==1 && o.graph && o.dspark>=2 && o.policy=="auto" &&
+    require(!o.gpu && o.tp==1 && o.pp==1 && o.batch==1 && o.graph && o.dspark>=2 && !o.confidence &&
             o.capture.empty() && !o.port && !o.history && o.prompt.empty() && !o.warm.empty() &&
             !o.suite.empty() && o.resident && o.repeat==1,
             "lab requires single-card hybrid KVMem, --dspark 2..7 --confidence auto --warm FILE --suite FILE, no history or server");

@@ -2,12 +2,7 @@
 
 // Included in namespace fastllm after the ordinary cache budget helpers.
 static int ExchangeLimit() {
-    const char *option = std::getenv("FASTLLM_MOE_EXCHANGE");
-    if (!option || !*option) return 0;
-    if (!std::strcmp(option, "auto")) return INT_MAX;
-    char *end = nullptr;
-    auto n = std::strtoull(option, &end, 10);
-    return *option >= '0' && *option <= '9' && !*end && n <= INT_MAX ? int(n) : 0;
+    return dsv41::loadOptions().exchangeLimit;
 }
 
 static bool ExchangeType(DataType type) {

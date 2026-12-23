@@ -1,9 +1,19 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <optional>
+#include <climits>
 namespace dsv41 {
-extern int loadThreads;
-extern bool mapEngram;
+// One model per process. Publish the validated settings before starting
+// any load or inference workers; CLI parsing itself has no side effects.
+struct LoadOptions {
+    int loadThreads = 0, ep = 1, dspark = 5;
+    int exchangeLimit = INT_MAX; // auto; 0 disables exchange
+    std::optional<float> confidence; // auto unless explicitly set (including zero)
+    bool gpu = false, fast = true, mapEngram = false;
+};
+void configureLoad(const LoadOptions &options);
+const LoadOptions &loadOptions();
 void readTensor(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size);
 void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size);
 struct Stats {

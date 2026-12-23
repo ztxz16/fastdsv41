@@ -19,7 +19,7 @@ Options parse(int argc,char** argv) {
              "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
         exit(0);
     }
-    int loadThreads=0;
+    std::string policy="auto", exchange="auto";
     o.path=argv[1];
     for(int i=2;i<argc;i++){
         std::string key=argv[i];
@@ -42,7 +42,7 @@ Options parse(int argc,char** argv) {
         else if(key=="--batch") o.batch=number(1,256);
         else if(key=="--layers") o.layers=number(0,40);
         else if(key=="--threads") o.threads=number(1,1024);
-        else if(key=="--load-threads") loadThreads=number(1,64);
+        else if(key=="--load-threads") o.loadThreads=number(1,64);
         else if(key=="--cache") {
             const auto x=arg();
             size_t start=0;
@@ -66,7 +66,7 @@ Options parse(int argc,char** argv) {
         else if(key=="--device-mb") o.deviceMB=number(64,131072);
         else if(key=="--chunk") o.chunk=number();
         else if(key=="--dspark") o.dspark=number(0,7);
-        else if(key=="--confidence") o.policy=arg();
+        else if(key=="--confidence") policy=arg();
         else if(key=="--max-tokens") o.limit=number();
         else if(key=="--temperature") o.temp=std::stod(arg());
         else if(key=="--top-p") o.topP=std::stod(arg());
@@ -85,7 +85,7 @@ Options parse(int argc,char** argv) {
         else if(key=="--no-fast-prefill") o.fast=false;
         else if(key=="--kv") o.kv=arg();
         else if(key=="--engram") o.engram=arg();
-        else if(key=="--exchange") o.exchange=arg();
+        else if(key=="--exchange") exchange=arg();
         else if(key=="--base") o.base=arg();
         else if(key=="--projector") o.projector=arg();
         else if(key=="--draft") o.draft=arg();
@@ -100,21 +100,24 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("choose either --port or --suite/--prompt; use --warm for HTTP warmup");
     if(o.dp>1 && (o.resident || o.ep!=o.tp))
         throw std::invalid_argument("DP requires world EP and cannot use KVMem");
-    if(o.policy!="auto") {
+    if(policy!="auto") {
         size_t used=0;
-        double confidence=std::stod(o.policy,&used);
-        if (used!=o.policy.size() || !(confidence>=0 && confidence<=1))
+        double confidence=std::stod(policy,&used);
+        if (used!=policy.size() || !(confidence>=0 && confidence<=1))
             throw std::invalid_argument("invalid --confidence");
+        o.confidence=static_cast<float>(confidence);
     }
-    if(o.exchange!="auto" && o.exchange!="off") {
+    if(exchange=="off") o.exchangeLimit=0;
+    else if(exchange!="auto") {
         size_t used=0;
-        int v=std::stoi(o.exchange,&used);
-        if(used!=o.exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
+        int v=std::stoi(exchange,&used);
+        if(used!=exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
+        o.exchangeLimit=v;
     }
     // Mapped tables use the same CPU lookup and graph paths, without a
     // second 203 GB anonymous copy during repeated local development runs.
-    dsv41::mapEngram = o.engram == "mmap";
-    if (dsv41::mapEngram) o.engram = "cpu";
+    o.mapEngram = o.engram == "mmap";
+    if (o.mapEngram) o.engram = "cpu";
     if ((o.tp>1 && o.pp>1) || (o.ep!=1 && o.ep!=o.tp) || o.dp>o.tp || o.tp%o.dp ||
         (!o.gpu && (o.ep>1 || o.dp>1)) || o.resident>o.context ||
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
@@ -122,7 +125,7 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("incompatible layout or memory options");
     // Hybrid workers also pack, place and register host experts. Extra
     // readers beyond saturation compete for the same memory-map lock.
-    dsv41::loadThreads = loadThreads ? loadThreads : (o.gpu ? 24 : 12);
+    if (!o.loadThreads) o.loadThreads = o.gpu ? 24 : 12;
     return o;
 }
 }

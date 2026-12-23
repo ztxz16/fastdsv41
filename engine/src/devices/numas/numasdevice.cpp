@@ -63,6 +63,7 @@
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/cudadevice.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #ifndef USE_ROCM
@@ -7134,17 +7135,6 @@ namespace fastllm {
 #endif
     }
 
-    extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
-        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
-        bool isCrossSwiglu, MoeGateType gateType = MoeGateSwiglu,
-        bool deepSeekV4Mode = false, float swigluLimit = 0.0f,
-        int activationQuantBlock = 128, bool quantizeSharedExpert = false,
-        bool cacheAdmission = true);
-    extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
-        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
-        bool isCrossSwiglu, MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
-        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission,
-        const std::vector<std::vector<std::pair<int, float>>> *preparedTasks);
     extern void ReduceSumFromCPU(Data &output);
     void DoNumasMergeMOEOnCPU(
         Data &input, Data &output,

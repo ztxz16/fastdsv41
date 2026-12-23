@@ -5513,15 +5513,6 @@ namespace fastllm {
         input.FreeCudaTemporary({}, false);
     }
 
-    void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
-        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts, bool isCrossSwiglu,
-        MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
-        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission) {
-        DoCudaMergeMOEFromCPU(input, output, index, score, w1, w2, w3, weights, biass,
-            sharedScale, setZero, experts, isCrossSwiglu, gateType, deepSeekV4Mode,
-            swigluLimit, activationQuantBlock, quantizeSharedExpert, cacheAdmission, nullptr);
-    }
-
     void DoCudaKimiK3RoutedExpertsFromCPU(
             Data &input, Data &output,
             const int32_t *indexData, const float *scoreData, int topk,

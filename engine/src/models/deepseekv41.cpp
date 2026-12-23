@@ -618,7 +618,7 @@ namespace fastllm {
 
         void V41RMSNormBF16(const Data &input, Data &weight, float eps, Data &output) {
 #ifdef USE_CUDA
-            if (V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && FastllmCudaV41ReferenceNorm(input,weight,eps,output)) return;
+            if (V41ReferenceMathEnabled() && FastllmCudaV41ReferenceNorm(input,weight,eps,output)) return;
 #endif
             RMSNorm(input, weight, eps, output);
             ToDataType(output, DataType::BFLOAT16);
@@ -1533,7 +1533,7 @@ namespace fastllm {
         }
 
         decoderSwaTailLayer = -1;
-        if (V41EnvFlag("FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY")) {
+        if (dsv41::loadOptions().fast) {
             AssertInFastLLM(!kv_source_layer_ids.empty() && window_size > 0,
                             "DeepSeekV41: decoder SWA bounded replay needs KV sources and a sliding window.");
             decoderSwaTailLayer = *std::max_element(kv_source_layer_ids.begin(), kv_source_layer_ids.end()) + 1;
@@ -1639,10 +1639,8 @@ namespace fastllm {
             placements.push_back(moe);
             v41MoeCudaGraphCompatible &= !V41DeviceSpecUsesType(moe, "disk");
         }
-        const char *requested = std::getenv("FASTLLM_EXECUTION_MODE");
-        executionMode = ResolveExecutionMode(requested, placements);
-        printf("[Fastllm] FASTLLM_EXECUTION_MODE=%s -> %s (DeepSeek-V4.1)\n",
-               NormalizeExecutionMode(requested ? requested : "auto").c_str(), ExecutionModeName(executionMode));
+        executionMode = ResolveExecutionMode(dsv41::loadOptions().gpu ? "gpu" : "hybrid", placements);
+        printf("[Fastllm] DeepSeek-V4.1 execution mode: %s.\n", ExecutionModeName(executionMode));
         fflush(stdout);
     }
 
@@ -1812,7 +1810,7 @@ namespace fastllm {
         // 只有伴随 .scale 张量存在时才生效，BF16 权重的迷你模型不受影响。
         // 默认开启：保留 checkpoint 里的 FP8 比解量化成 float16 少一次舍入，且省约 300 MB 显存。
         // FASTLLM_DSV41_ENGRAM_WKV_FP8=0 可退回解量化。
-        static const bool wkvFp8 = V41EnvFlag("FASTLLM_DSV41_ENGRAM_WKV_FP8", true) && !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
+        static const bool wkvFp8 = V41EnvFlag("FASTLLM_DSV41_ENGRAM_WKV_FP8", true) && !V41ReferenceMathEnabled();
         std::set<std::string> tensorNameSet(tensorNames.begin(), tensorNames.end());
         // Hybrid single-GPU and serial PP keep complete projections on their
         // layer owner. TP/full-GPU and reference math retain their current layouts.
@@ -1982,7 +1980,7 @@ namespace fastllm {
         }
         auto mapped = basellm::GetTensorMap(ordinary);
         for (auto &it : mapped) {
-            if (V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+            if (V41ReferenceMathEnabled() &&
                 it.first.find(".ffn.shared_experts.") != std::string::npos &&
                 quantizedLinearNames.count(it.first)) {
                 // Preserve checkpoint block scales and block-32 accumulation.
@@ -1992,7 +1990,7 @@ namespace fastllm {
         }
         if (V41DeviceMapUsesCuda(this->deviceMap) &&
             !V41DeviceMapUsesMultiCuda(this->deviceMap) &&
-            !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+            !V41ReferenceMathEnabled() &&
             std::getenv("FASTLLM_DSV41_DUMP_DIR") == nullptr) {
             // Place PP projections as they finish loading. Keeping every
             // attention/head source on the host until the first forward makes
@@ -2053,7 +2051,7 @@ namespace fastllm {
             // Keep checkpoint block boundaries when checking numerical alignment.
             // A full-K GEMM can cross a BF16 rounding boundary even though both
             // its operands are exactly representable after dequantization.
-            static const bool block32 = V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
+            static const bool block32 = V41ReferenceMathEnabled();
             if (block32 && !replicated && !source->multiDeviceData &&
                 !weight[weightName].multiDeviceData &&
                 FastllmCudaDeepSeekV41LinearBlock32(*source, weight[weightName], output)) {
@@ -2062,7 +2060,7 @@ namespace fastllm {
 #endif
         }
 #ifdef USE_CUDA
-        if (V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && !replicated &&
+        if (V41ReferenceMathEnabled() && !replicated &&
             FastllmCudaV41ReferenceLinear(*source,weight[weightName],output,1,source->dataType==DataType::BFLOAT16)) return;
         if (replicated &&
             (V41EndsWith(weightName, ".engram.wkv.weight") ||
@@ -2074,7 +2072,7 @@ namespace fastllm {
                 source->multiDeviceDatas.size() == 2 && source->IsTensorParallelReplicated() &&
                 !source->dims.empty() && source->dims.back() > 0 &&
                 source->Count(0) / source->dims.back() <= 8 && FastllmCudaRuntimeArch() == 120))) &&
-            !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+            !V41ReferenceMathEnabled() &&
             TryCudaV41ReplicatedRowLinear(*source, weight[weightName], output, true, reductionScratch)) return;
 #endif
         // Match RowParallelLinear: each local GEMM rounds to the activation
@@ -2287,7 +2285,7 @@ namespace fastllm {
             AssertInFastLLM(table->dim == engram_head_dim && weightInfo.bytes == (uint64_t)table->rows * table->dim &&
                             scaleInfo.bytes == (uint64_t)table->rows * (table->dim / table->scaleBlock),
                             "DeepSeekV41: engram table byte count mismatch for " + base + "weight");
-            if (dsv41::mapEngram && ngramDevice == "cpu") {
+            if (dsv41::loadOptions().mapEngram && ngramDevice == "cpu") {
                 if (V41MapTable(weightInfo, table->mmapData, table->mmapDataLen, table->data) &&
                     V41MapTable(scaleInfo, table->mmapScale, table->mmapScaleLen, table->scale)) {
                     V41MadviseRandom(table->data, weightInfo.bytes);
@@ -2808,7 +2806,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         const bool direct = headWeight.dataType == BFLOAT16 && !quantizedLinearNames.count("head.weight") &&
             executionMode == ExecutionMode::Hybrid;
-        if ((executionMode != ExecutionMode::Gpu && !hybridGraph && !direct) || V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") ||
+        if ((executionMode != ExecutionMode::Gpu && !hybridGraph && !direct) || V41ReferenceMathEnabled() ||
             input.dataType != DataType::BFLOAT16 || !input.multiDeviceData ||
             !input.IsTensorParallelReplicated() || input.dims.empty() || &input == &output ||
             (!direct && (headWeight.dataType != DataType::FLOAT32 || !headWeight.multiDeviceData)) ||
@@ -4946,7 +4944,7 @@ namespace fastllm {
         std::optional<V41PrefillAttentionPrefix> prefix;
         if (projections && f.boundedPrefill && !f.boundedTailPrepared && f.tpAttention &&
             next < model.decoderSwaTailLayer && !model.attentionLayout[next].writesKV && !model.attentionLayout[next].computesIndex &&
-            !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH")) {
+            !V41ReferenceMathEnabled()) {
             auto &seg = f.inputSegments.front();
             const int ratio = model.attentionLayout[next].ratio;
             const std::string p = "layers." + std::to_string(next) + ".attn.";
@@ -5020,7 +5018,7 @@ namespace fastllm {
             ctx.parallelShared = CudaV41GraphBackend(work->tpDevices).ParallelSharedExperts(
                 work->single, work->dsparkVerify, work->seqlen, work->model.v41AttentionDP) &&
                 ctx.hasSharedExpertOut && !work->dumpDebug &&
-                !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+                !V41ReferenceMathEnabled() &&
                 V41DeviceSpecUsesType(mainDevice, "multicuda") &&
                 mainDevice == work->model.SelectMoeDeviceForLayer(layer);
             work->captureGpuMoeTogether = true;
@@ -5115,7 +5113,7 @@ namespace fastllm {
             ctx.moeWeights.size() > 2 && ctx.moeWeights[2] &&
             ctx.moeWeights[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
             !V41EnvFlag("FASTLLM_DSV41_DISABLE_SHARED_OVERLAP") &&
-            !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+            !V41ReferenceMathEnabled() &&
             sharedIndex < (int)work->graphState->segments.size()) {
             const auto &segment = work->graphState->segments[sharedIndex];
             if (!segment.passthrough && segment.execs.size() == 1 && segment.execs[0]) {
@@ -5333,7 +5331,7 @@ namespace fastllm {
             // PP enters only with a validated, device-local stage workspace.
             (f.pipeline || V41DeviceMapUsesMultiCuda(this->deviceMap) ||
              V41DeviceMapCudaDeviceCount(this->deviceMap) <= 1) &&
-            !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && GetFastllmEnv().cudaGraph) {
+            !V41ReferenceMathEnabled() && GetFastllmEnv().cudaGraph) {
             graphLock = f.pipeline ? std::unique_lock<std::mutex>(v41CudaGraphMutex) :
                 std::unique_lock<std::mutex>(v41CudaGraphMutex, std::try_to_lock);
             if (graphLock.owns_lock()) {
@@ -6536,7 +6534,7 @@ namespace fastllm {
             auto runAttentionPre = [&]() {
             // The workspace owns shared activation buffers across asynchronous
             // TP dispatch and graph replay; W8A16 paths consume BF16 directly.
-            const bool reuseQuantized = !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
+            const bool reuseQuantized = !V41ReferenceMathEnabled();
             bool weightOnlyQkv = false, weightOnlyQuery = false;
 #ifdef USE_CUDA
             // DP partitions work, not the activation precision contract. Keep
@@ -7402,7 +7400,7 @@ namespace fastllm {
             }
             bool referenceWoA = packedWoA;
 #ifdef USE_CUDA
-            if (V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") && !attnOutAll->multiDeviceData) {
+            if (V41ReferenceMathEnabled() && !attnOutAll->multiDeviceData) {
                 ToDataType(weight[pre+".attn.wo_a.weight"], DataType::BFLOAT16);
                 auto originalDims = attnOutAll->dims;
                 attnOutAll->Reshape({1,seqlen,num_attention_heads*headDim});
@@ -8030,7 +8028,7 @@ namespace fastllm {
             precomputedHeadLogits = &referenceHeadLogits;
         }
 #ifdef USE_CUDA
-        if (precomputedHeadLogits == nullptr && !tp && V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH")) {
+        if (precomputedHeadLogits == nullptr && !tp && V41ReferenceMathEnabled()) {
             headInput.ToDevice(DataDevice::CUDA);
             V41RMSNormBF16(headInput, weight["norm.weight"], rms_norm_eps, referenceHeadNorm);
             if (FastllmCudaV41ReferenceLinear(referenceHeadNorm, weight["head.weight"],
@@ -8175,7 +8173,7 @@ namespace fastllm {
                                 pre + ".ffn.shared_experts.gateup.weight", ww3,
                                 tp, nullptr, ws->ffnInputQuantizedReady);
 #ifdef USE_CUDA
-                if (!V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
+                if (!V41ReferenceMathEnabled() &&
                     quantizedLinearNames.count(pre + ".ffn.shared_experts.w2.weight") &&
                     !ww3.dims.empty() && ww3.dims.back() % 64 == 0) {
                     sharedQuantized = tp ?

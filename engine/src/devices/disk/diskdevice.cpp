@@ -46,6 +46,7 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/cudadevice.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
@@ -64,17 +65,6 @@ namespace fastllm {
     static void ReleaseDiskCompact(const Data *weight);
     static void AddDiskCompactStats(DiskMoeCacheStats &stats);
     static void TrimDiskCompact();
-#endif
-#ifdef USE_CUDA
-    extern void DoCudaMergeMOEFromCPU(Data &input, Data &output, Data &index, Data &score,
-                                      Data &w1, Data &w2, Data &w3,
-                                      Data **weights, Data **biass, float sharedScale,
-                                      bool setZero, const std::unordered_set<int> &experts,
-                                      bool isCrossSwiglu, MoeGateType gateType,
-                                      bool deepSeekV4Mode = false,
-                                      float swigluLimit = 0.0f,
-                                      int activationQuantBlock = 128, bool quantizeSharedExpert = false,
-                                      bool cacheAdmission = true);
 #endif
 
     DiskDevice::DiskDevice() {

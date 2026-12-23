@@ -546,19 +546,6 @@ namespace fastllm {
         }
 #endif
 
-        float DsEnvFloat(const char *name, float fallback) {
-            const char *value = std::getenv(name);
-            if (value == nullptr || value[0] == '\0') {
-                return fallback;
-            }
-            char *end = nullptr;
-            float ret = std::strtof(value, &end);
-            if (end == value || *end != '\0' || !std::isfinite(ret)) {
-                return fallback;
-            }
-            return ret;
-        }
-
         void DsRMSNormBF16(const Data &input, Data &weight, float eps, Data &output) {
             RMSNorm(input, weight, eps, output);
             ToDataType(output, DataType::BFLOAT16);
@@ -736,7 +723,7 @@ namespace fastllm {
     }
 
     void DeepSeekV41Model::InitDsparkParams() {
-        v41DsparkTokens = std::max(0, V41EnvInt("FASTLLM_DSPARK_TOKENS", 0));
+        v41DsparkTokens = dsv41::loadOptions().dspark;
         v41DsparkBlockSize = 0;
         v41DsparkEnabled = false;
         auto dictInt = [&](const std::string &key, int fallback) {
@@ -800,17 +787,13 @@ namespace fastllm {
             }
 #endif
         }
-        const char *threshold = std::getenv("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD");
+        const auto threshold = dsv41::loadOptions().confidence;
         // Decide placement once, not on every draft. Serial multi-GPU PP
         // retains its independent verifier stages and fixed-width policy.
-        v41DsparkAdaptive = threshold && std::string(threshold) == "auto" &&
+        v41DsparkAdaptive = !threshold &&
             (v41DsparkTpDevices.size() > 1 ||
              (V41DeviceSpecUsesType(device, "cuda") && V41DeviceMapCudaDeviceCount(deviceMap) == 1));
-        v41DsparkConfidenceThreshold = v41DsparkAdaptive ? 0.0f :
-            DsEnvFloat("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD", 0.0f);
-        if (!(v41DsparkConfidenceThreshold >= 0.0f && v41DsparkConfidenceThreshold <= 1.0f)) {
-            v41DsparkConfidenceThreshold = 0.0f;
-        }
+        v41DsparkConfidenceThreshold = threshold.value_or(0.0f);
         v41IsDsparkTarget.assign(block_cnt, 0);
         for (int layer : v41DsparkTargetLayerIds) {
             v41IsDsparkTarget[layer] = 1;

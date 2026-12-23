@@ -1,3 +1,4 @@
+#include "dsv41_io.h"
 #include "dsv41_grouped.h"
 #include "devices/cuda/fastllm-kernel-benchmark.cuh"
 //
@@ -90,8 +91,6 @@
 
 #ifndef USE_ROCM
 namespace fastllm {
-void DoCudaMergeMOEFromCPU(Data &, Data &, Data &, Data &, Data &, Data &, Data &, Data **, Data **,
-        float, bool, const std::unordered_set<int> &, bool, MoeGateType, bool, float, int, bool, bool);
 struct MoeExchangeLoad {
     int device, experts, topk, limit, tables = 0, slots = 0;
     size_t stride = 0, downOffset = 0;

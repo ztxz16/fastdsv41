@@ -14,16 +14,14 @@
 #endif
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
+#include "dsv41_io.h"
 
 namespace fastllm {
     bool PlaceCudaV41RoutedExpert(Data &weight, const std::string &type, std::vector<int> &devices,
                                  std::map<int, int> &ratios, int owner) {
-        const char *ep = std::getenv("FASTLLM_EP");
         const bool gate = type == "linearSwiglu";
         constexpr int block = 32;
-        if (devices.size() != 8 || !ep || std::strcmp(ep, "1") != 0 || weight.dims.size() != 2 ||
+        if (devices.size() != 8 || dsv41::loadOptions().ep != 1 || weight.dims.size() != 2 ||
             weight.dataType != NVFP4 || weight.blockK != 1 || weight.blockM != block ||
             !weight.scales.empty() || (!gate && type != "linearColumn"))
             return PlaceMultiCudaWeightOnDevice(weight, devices, owner);

@@ -16,8 +16,9 @@
 #include <vector>
 
 namespace dsv41 {
-int loadThreads = 24;
-bool mapEngram = false;
+static LoadOptions settings;
+void configureLoad(const LoadOptions &options) { settings = options; }
+const LoadOptions &loadOptions() { return settings; }
 namespace {
 std::atomic<uint64_t> rounds{0}, draft{0}, hits{0};
 std::atomic<uint64_t> steps{0}, targetNs{0}, draftNs{0};
@@ -153,6 +154,6 @@ void readTensor(const std::string& path, uint64_t offset, uint8_t* dest, uint64_
     readFile(path, offset, dest, size, 1);
 }
 void readRange(const std::string& path, uint64_t offset, uint8_t* dest, uint64_t size) {
-    readFile(path, offset, dest, size, std::clamp(loadThreads/2, 1, 24));
+    readFile(path, offset, dest, size, std::clamp(settings.loadThreads/2, 1, 24));
 }
 }

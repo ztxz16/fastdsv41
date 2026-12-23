@@ -1,12 +1,22 @@
 #pragma once
 
+#include "fastllm.h"
 #include <cstdint>
 #include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-namespace fastllm { class Data; class CudaWorkspace; }
+namespace fastllm {
+    class CudaWorkspace;
+    void DoCudaMergeMOEFromCPU(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
+        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
+        bool isCrossSwiglu, MoeGateType gateType = MoeGateSwiglu,
+        bool deepSeekV4Mode = false, float swigluLimit = 0.0f,
+        int activationQuantBlock = 128, bool quantizeSharedExpert = false,
+        bool cacheAdmission = true,
+        const std::vector<std::vector<std::pair<int, float>>> *preparedTasks = nullptr);
+}
 
 // Canonical cache records (codes, E4M3 block scales and global multipliers).
 // The pointer array is on the device and may include transient cache misses.

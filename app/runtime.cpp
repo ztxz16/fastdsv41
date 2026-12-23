@@ -10,18 +10,10 @@
 
 namespace ds {
 using namespace fastllm;
-static void env(const char* key, const std::string& x) {
-    if (setenv(key, x.c_str(), 1)) throw std::runtime_error(key);
-}
 Runtime::Runtime(Options options): o(std::move(options)) {
     const auto start = Clock::now();
-    env("FASTLLM_CUDA_TRITON", "0");
-    env("FASTLLM_EXECUTION_MODE", o.gpu ? "gpu" : "hybrid");
-    env("FASTLLM_EP", std::to_string(o.ep));
-    env("FASTLLM_DSPARK_TOKENS", std::to_string(o.dspark));
-    env("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD", o.policy);
-    env("FASTLLM_DSV41_DECODER_SWA_BOUNDED_REPLAY", o.fast ? "1" : "0");
-    env("FASTLLM_MOE_EXCHANGE", o.exchange);
+    dsv41::configureLoad(o);
+    if (setenv("FASTLLM_CUDA_TRITON", "0", 1)) throw std::runtime_error("FASTLLM_CUDA_TRITON");
     SetCudaGraph(o.graph);
     // Sharding every expert across TP ranks can exhaust CUDA allocation
     // resources long before VRAM is full. Pack small weights by layer.
@@ -50,7 +42,8 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     SetGpuMemRatio(0.99f);
     ContextOptions context;
     context.maxLength=o.context;
-    if (o.path.find(".gguf")!=std::string::npos)
+    const bool gguf = o.path.find(".gguf")!=std::string::npos;
+    if (gguf)
         model=CreateLLMModelFromGGUFFile(o.path,o.base,o.draft,o.projector,context);
     else
         model=CreateLLMModelFromHF(o.path,DATA_AUTO_SOURCE,-1,false,"","",false,false,FLOAT32,-1,"",context);
@@ -70,7 +63,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     }
     ds->SetDraftPlacement(placement);
     if (!o.gpu && o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
-        (ggufDraft || o.path.find(".gguf") == std::string::npos)) {
+        (ggufDraft || !gguf)) {
         // A verifier sees several consecutive tokens at once. Require a
         // margin before replacing a resident expert on a change of topic.
         MoeCacheConfig cache;

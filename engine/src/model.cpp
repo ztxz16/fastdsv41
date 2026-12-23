@@ -4554,7 +4554,7 @@ namespace fastllm {
                                     model->GetWeightLoadPriority(b, {});
                          });
 
-        const int threadNum = std::clamp(dsv41::loadThreads, 1, 64);
+        const int threadNum = std::clamp(dsv41::loadOptions().loadThreads, 1, 64);
         std::mutex locker;
         int cnt = 0;
         uint64_t completedLoadBytes = 0;
@@ -5717,7 +5717,7 @@ namespace fastllm {
                          });
 
         // 4.2 读取
-        int threadNum = std::clamp(dsv41::loadThreads, 1, 64);
+        int threadNum = std::clamp(dsv41::loadOptions().loadThreads, 1, 64);
         std::mutex locker;
         int cnt = 0;
         int loadProgressTotal = std::max(1, (int)tensorMap.size());
