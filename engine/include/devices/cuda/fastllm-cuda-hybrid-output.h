@@ -35,3 +35,7 @@ bool FastllmCudaHybridRotaryWoA(const fastllm::Data &input, const fastllm::Data 
     int groups, int rank, fastllm::Data &output, const fastllm::V41RopeParams &rope, int startPos);
 bool FastllmCudaPackRotaryWoA(const fastllm::Data &input, uint8_t *quant, uint8_t *scales,
     int groups, int cols, size_t scaleStride, const fastllm::V41RopeParams &rope, int startPos);
+
+// TP2 native prefill: reduce FP32 partials and replicate one BF16 result.
+// On success both partials are consumed; on rejection both remain intact.
+bool FastllmCudaHybridReducePair(float *partial, uint16_t *output, int count, int device);

@@ -24,6 +24,7 @@ struct Options {
     int topK=0;
     std::vector<int> perRank;
 };
+Options parse(int argc,char **argv);
 struct Image { int h,w; std::vector<float> data; };
 struct Request {
     std::string name;

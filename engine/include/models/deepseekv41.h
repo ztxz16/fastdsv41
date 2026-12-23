@@ -385,6 +385,9 @@ namespace fastllm {
         bool UseGpuToolCallConstraints() const override { return executionMode == ExecutionMode::Gpu; }
 
     protected:
+        friend struct Exl3Lab;
+        void WarmUpGraphs();
+        int FullGraphCount();
         void PrepareServingMemory();
         size_t PrefillLoanBytes(int tokens) const;
         bool HasFreeRequestStorage() const;

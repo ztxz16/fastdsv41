@@ -39,16 +39,6 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     if (!o.gpu) {
         SetLayeredMoeDeviceMap({{"host",1}});
         SetMoeDeviceLayers(o.layers);
-        // A verifier sees several consecutive tokens at once. Adapt to
-        // changes of subject quickly, but require a larger heat margin
-        // to avoid replacing a resident expert on a single extra hit.
-        if (o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
-            o.path.find(".gguf") == std::string::npos) {
-            MoeCacheConfig cache;
-            cache.halfLife = 16;
-            cache.replacementMargin = 2;
-            SetMoeCacheConfig(cache);
-        }
         SetMoeCudaCacheBytes(uint64_t(o.cache)<<30);
         for(size_t i=0;i<o.perRank.size();++i)
             SetMoeCudaCacheDeviceBytes(int(i),uint64_t(o.perRank[i])<<30);
@@ -66,8 +56,37 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         model=CreateLLMModelFromHF(o.path,DATA_AUTO_SOURCE,-1,false,"","",false,false,FLOAT32,-1,"",context);
     auto* ds = dynamic_cast<DeepSeekV41Model*>(model.get());
     if (!ds) throw std::runtime_error("not a DeepSeek V4.1 checkpoint");
+    const auto draft = model->weight.weight.find("mtp.0.ffn.experts.0.w2.weight");
+    const auto type = draft == model->weight.weight.end() ? DATA_AUTO_SOURCE : draft->second.dataType;
+    // GGUF imports MXFP4 as NVFP4 before host registration. Decide using
+    // the registered storage and cache budget, not the import-time type.
+    const bool ggufDraft = model->weight.dicts.count("dspark_external_gguf") && o.batch == 1;
+    const bool planDraft = type == EXL3 || ggufDraft;
     using Placement = DeepSeekV41Model::DraftPlacement;
-    ds->SetDraftPlacement(o.dspark && !o.gpu ? Placement::Resident : Placement::Shared);
+    auto placement = Placement::Shared;
+    if (!o.gpu && o.dspark) {
+        if (planDraft) placement = Placement::Auto;
+        else if (type == NVFP4_BLOCK_32_E8M0) placement = Placement::Resident;
+    }
+    ds->SetDraftPlacement(placement);
+    if (!o.gpu && o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
+        (ggufDraft || o.path.find(".gguf") == std::string::npos)) {
+        // A verifier sees several consecutive tokens at once. Require a
+        // margin before replacing a resident expert on a change of topic.
+        MoeCacheConfig cache;
+        if (planDraft) {
+            // Seed from the prompt but let recent verifier traffic displace
+            // stale experts. Limit the burst competing with the CPU lane.
+            cache.prefillPrior = 1;
+            cache.halfLife = 8;
+            cache.replacementMargin = 1.5;
+            cache.maxReplacements = 20;
+        } else {
+            cache.halfLife = 16;
+            cache.replacementMargin = 2;
+        }
+        SetMoeCacheConfig(cache);
+    }
     if (o.dp>1) ds->ConfigureAttentionParallel(o.dp);
     model->maxBatch=o.batch;
     model->SetSaveHistoryChat(o.history);

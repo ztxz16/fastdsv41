@@ -50,6 +50,7 @@ SOFTWARE.
 //
 
 #include "fastllm-cuda.cuh"
+#include "dsv41_memory.h"
 #include "devices/cuda/fastllm-cuda-hybrid-output.h"
 #include "devices/cuda/deepseekv41-fusion.h"
 #if defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) && !defined(USE_ROCM)
@@ -1957,6 +1958,9 @@ namespace {
         __shared__ float shared[kEngramThreads / 32];
         HT *h = hidden + ((uint64_t)t * hcMult + c) * dim;
         const int row = Indexed ? static_cast<const int *>(aux)[t] : t;
+        // Negative indices are outside the current compact projection tile.
+        // The predicate is uniform across this token/head CTA.
+        if (Indexed && row < 0) return;
         const KT *key = kv + (uint64_t)row * (hcMult + 1) * dim + (uint64_t)c * dim;
         const KT *value = kv + (uint64_t)row * (hcMult + 1) * dim + (uint64_t)hcMult * dim;
         float hss = 0.0f, kss = 0.0f, dot = 0.0f;
@@ -5666,8 +5670,12 @@ __global__ void V41ProjectNorm(const __nv_bfloat16 *input, const uint8_t *weight
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
     v41_mxfp8::ProjectTile<16, 10>(input, weight, scales, qkv, rows, 1792, 5120);
     cooperative_groups::this_grid().sync();
-    if (blockIdx.x < 2 * rows)
-        V41QKVNormBody<2, true>(qkv, qkv + 1280, qw, kw, qn, qq, kn, 1280, 512, 1792, 1792, eps);
+    if (blockIdx.x < 2 * rows) {
+        if ((blockIdx.x & 1) == 0)
+            V41QKVNormBody<2, true, false, 1280>(qkv, nullptr, qw, nullptr, qn, qq, nullptr, 1280, 0, 1792, 0, eps);
+        else
+            V41QKVNormBody<1, false, false, 512>(nullptr, qkv + 1280, nullptr, kw, nullptr, nullptr, kn, 0, 512, 0, 1792, eps);
+    }
 #endif
 }
 
@@ -7904,6 +7912,8 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
         if ((heads % 64 == 0 && initial && launch(std::integral_constant<int, 64>{}, std::true_type{})) ||
             (!FastllmCudaGetThreadError() && heads % 64 == 0 &&
              launch(std::integral_constant<int, 64>{}, std::false_type{})) ||
+            (initial && heads % 32 == 0 && !FastllmCudaGetThreadError() &&
+             launch(std::integral_constant<int, 32>{}, std::true_type{})) ||
             (!FastllmCudaGetThreadError() && launch(std::integral_constant<int, 32>{}, std::false_type{})))
             return V41CheckLaunch("SparseAttentionPrefillSharedKV");
     }
@@ -8768,7 +8778,7 @@ __global__ void V41FullDecodePrepareKernel(
         float *indexScores, float *blockScores, float *attentionScores, int tiles,
         V41RopeTable rope, int *candidateBlocks, int *candidateCounts, int rowOffset, bool directRing,
         __nv_bfloat16 *mlaQuery, float *mlaAngles, uint8_t *mlaRing, V41DecodeKeyNorm keyNorm,
-        void *decoded, int32_t *indices, int32_t *lengths) {
+        void *decoded, int32_t *indices, int32_t *lengths, uint8_t *packedIndex) {
     const int token = rowOffset + blockIdx.y;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
     if constexpr (History) {
@@ -8798,9 +8808,13 @@ __global__ void V41FullDecodePrepareKernel(
             const auto r = requests[token];
             if (tile * 4 < c.indexHeads) {
                 auto *iq = static_cast<__nv_bfloat16 *>(b.indexQ) + size_t(token) * c.indexHeads * 128;
-                if (head < c.indexHeads)
-                    V41DecodeTransformRow({iq, nullptr, c.indexHeads, 128, r.position, 2, 0, 32},
-                                          head, threadIdx.x % 128, rope, c.ropeDim, c.window);
+                if (head < c.indexHeads) {
+                    const V41DecodeTransformDescriptor item{iq, nullptr, c.indexHeads, 128, r.position, 2, 0, 32};
+                    if (packedIndex)
+                        V41DecodeTransformRow<false, true>(item, head, threadIdx.x % 128, rope,
+                                                           c.ropeDim, c.window, packedIndex, nullptr, token);
+                    else V41DecodeTransformRow(item, head, threadIdx.x % 128, rope, c.ropeDim, c.window);
+                }
             } else {
                 const int length = r.chunkLength > 0 ? r.chunkLength : c.batch;
                 const int end = requests[r.chunkBegin].position + length;
@@ -9249,16 +9263,17 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
     };
     const bool smallVerifyBatch = c.verifying && c.batch <= 64;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
-    // Scanning dense keys is cheaper near the candidate budget. Long sparse
-    // layouts retain the compact block list and its existing scorer.
+    // Packed keys and Q already lie on the same group-32 E2M1 grid.
+    // Score visible tiles, skipping unselected blocks on wide sparse rows.
+    const bool packedIndex = c.indexMode == 2 && c.batch <= 8 && c.maxKeys <= v41_tile_topk::MaxShards * v41_tile_topk::WideShard &&
+        c.blockSize > 0 && 16 % c.blockSize == 0 && c.ringMode && !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH");
+    const bool denseIndex = c.maxKeys <= v41_tile_topk::MaxShards * v41_tile_topk::Tile &&
+        (!c.useCandidates || (int64_t(c.maxKeys) * 4 <= int64_t(c.candidateTopK) * c.blockSize * 5 &&
+                             c.topK == v41_tile_topk::Width));
     if (smallVerifyBatch && (c.batch > 8 || c.indexMode == 2) && c.indexSource && c.indexKeysFp4Rounded &&
         (c.indexMode == 0 || c.indexMode == 2) &&
-        c.indexHeads == 32 && c.maxKeys >= 6144 &&
-        c.maxKeys <= v41_tile_topk::MaxShards * v41_tile_topk::Tile && V41IsSm<12, 0>() &&
-        (!c.writeCandidates || (p->fuseIndexBlocks && (!c.indexMode || c.blockSize <= 16))) &&
-        (!c.useCandidates || (
-            int64_t(c.maxKeys) * 4 <= int64_t(c.candidateTopK) * c.blockSize * 5 &&
-            c.topK == v41_tile_topk::Width))) {
+        c.indexHeads == 32 && c.maxKeys >= 6144 && V41IsSm<12, 0>() && (packedIndex || denseIndex) &&
+        (!c.writeCandidates || (p->fuseIndexBlocks && (!c.indexMode || c.blockSize <= 16)))) {
         if (!optionalScratch(&p->fp4IndexQueries, size_t(c.batch) * 32 * 80)) return nullptr;
     }
 #endif
@@ -9360,9 +9375,11 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
     // Source: compress and publish the independent FP4 KV page here, keeping
     // the pre-RoPE BF16 latent for Wk. Non-source: compact only the first user
-    // of a shared mask. Do not replace the separate packed-query scorer.
-    p->prepareIndex = packedSm120 && c.heads >= 32 && c.indexSource && c.indexMode == 2 &&
-        c.indexHeads <= 128 && c.batch <= 8 && !p->fp4IndexQueries &&
+    // of a shared mask. A packed scorer receives Q directly from prepare.
+    // The extra CTAs own index heads, not attention heads. TP shards
+    // retain the entire index projection even with fewer local Q heads.
+    p->prepareIndex = packedSm120 && c.heads > 0 && c.indexSource && c.indexMode == 2 &&
+        c.indexHeads <= 128 && c.batch <= 8 &&
         (c.kvSource ? b.indexNorm &&
             V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, true, false, true>, 512>() &&
             V41MmaKernelReady<V41PublishIndexK, 128>() :
@@ -9936,7 +9953,7 @@ static bool V41PrepareDecode(void *handle, bool allIndices, bool publish) {
             c, b, p->requests, p->transforms, p->index, p->attention,
             p->indexScores, p->blockScores, p->attentionScores, p->tiles, p->rope,
             p->candidateBlocks, p->candidateCounts, begin, p->directRing, packedQuery, angles, mlaRing,
-            V41DecodeKeyNorm{}, decoded, indices, lengths);
+            V41DecodeKeyNorm{}, decoded, indices, lengths, p->fp4IndexQueries);
     });
     if (c.ringMode && !p->directRing && !p->packVerify)
         V41FullVerifyPackWindow<<<c.batch, kKvQuantThreads, 0, cudaStreamPerThread>>>(c, b);
@@ -10112,7 +10129,7 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
         const bool indexReady = V41PreparesIndex(*p, publish);
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
         if (p->fp4IndexQueries) {
-            if (!fusedPages) V41IndexTransformPack<<<dim3(8, c.batch), 512, 0, cudaStreamPerThread>>>(
+            if (!fusedPages && !indexReady) V41IndexTransformPack<<<dim3(8, c.batch), 512, 0, cudaStreamPerThread>>>(
                 p->transforms + 4, p->rope, c.ropeDim, c.window, p->fp4IndexQueries);
         } else
 #endif
@@ -10123,7 +10140,7 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
             const auto topKWorkspace = V41FullDecodeTopKSlice(p->topKWorkspace, begin);
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
             if (p->fp4IndexQueries) {
-                if (p->candidateBlocks && !b.reuseCandidates)
+                if (!indexReady && p->candidateBlocks && !b.reuseCandidates)
                     V41CompactIndexCandidates<<<rows, 256, 0, cudaStreamPerThread>>>(index, c.blockSize, c.ratio);
                 fastllm_v41_indexer::Fp4Verify(index, p->fp4IndexQueries + size_t(begin) * 32 * 80,
                     rows, c.maxKeys, c.ratio, p->fuseIndexBlocks, c.indexMode == 2);
@@ -10475,10 +10492,10 @@ bool FastllmCudaV41CreateHostCopy(void *dst, size_t bytes, void **hostData,
     CUcontext ctx = nullptr;
     auto fail = [&] {
         if (graph) cudaGraphDestroy(graph);
-        if (host && !source) cudaFreeHost(host);
+        if (host && !source) FastllmCudaHostFreeSafe(host);
         cudaGetLastError(); return false;
     };
-    if ((!source && cudaHostAlloc(&host, bytes + 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) ||
+    if ((!source && !(host = dsv41::mappedHost(bytes + 64))) ||
         cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess ||
         cudaGraphCreate(&graph, 0) != cudaSuccess || context(&ctx) != CUDA_SUCCESS) return fail();
     CUstreamBatchMemOpParams op{};

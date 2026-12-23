@@ -29,6 +29,7 @@
 #include "devices/cuda/deepseekv41-graph-backend.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #endif
@@ -51,6 +52,7 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/cudadevice.h"
 #include "fastllm-v41-decode.cuh"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
@@ -482,15 +484,20 @@ namespace fastllm {
 
         // Copy each host embedding just once, then gather all HC lanes on
         // device. Invalid IDs still go through the standard checked lookup.
-        bool V41GatherHostEmbeddings(const Data &ids, Data &table, int rows, int hc, int width, Data &out) {
+        bool V41GatherHostEmbeddings(const Data &ids, Data &table, int rows, int hc, int width, Data &out,
+                                     const std::vector<int> &devices) {
+            const bool tp = !devices.empty();
+            if (tp && (devices.size() != 2 || rows < 4096 ||
+                       (out.multiDeviceData && (!out.IsTensorParallelReplicated() ||
+                           out.dims != std::vector<int>{1, rows, hc, width} || out.dataDeviceIds != devices)))) return false;
             if (rows < 128 || hc <= 0 || width <= 0 || width > INT_MAX / 2 || rows > INT_MAX / hc ||
                 ids.dataDevice != CPU || ids.dataType != FLOAT32 || !ids.cpuData || ids.Count(0) != rows ||
                 table.dataDevice != CPU || !table.cpuData || table.isDiskWeight || table.multiDeviceData ||
                 table.dataType != BFLOAT16 || table.dims.size() != 2 || table.isGGUFData ||
                 table.dims[1] != width || table.dims[0] <= 0 || table.dims[0] > (1 << 24) ||
                 table.strides.size() != 2 || table.strides[0] != width || table.strides[1] != 1 ||
-                ids.strides.empty() || ids.strides.back() != 1 || out.multiDeviceData || out.isFake ||
-                GetLowMemMode() || GetCudaEmbedding() || V41Executor().GetFirstDeviceType() != "cuda" ||
+                ids.strides.empty() || ids.strides.back() != 1 || (!tp && out.multiDeviceData) || out.isFake ||
+                GetLowMemMode() || GetCudaEmbedding() || (!tp && V41Executor().GetFirstDeviceType() != "cuda") ||
                 FastllmCudaGraphIsCapturingFast()) return false;
 
             const float *tokens = (const float *)ids.cpuData;
@@ -509,21 +516,42 @@ namespace fastllm {
                 std::fill_n((int *)index.cpuData + i * hc, hc, pos);
             }
 
+            // Large dictionaries can need more scratch than the normal
+            // embedding broadcast. Keep that path available for dense IDs.
+            if (tp && unique.size() * 2 > size_t(rows)) return false;
             Data compact(FLOAT32, {1, int(unique.size())}, unique), values;
             EmbeddingDirect(compact, table, values);
-            const int device = FastllmCudaGetDevice();
-            values.ToDevice(CUDA, {device}, true);
-            index.ToDevice(CUDA, {device}, true);
+            auto gather = [&](Data &dst, Data &src, Data &map) {
+                dst.Allocate(false);
+                // PickInput maps rows to grid.y, whose limit is 65535.
+                for (int i = 0, n; i < rows * hc; i += n) {
+                    n = std::min(65535, rows * hc - i);
+                    FastllmCudaPickInput((uint8_t *)src.cudaData, (uint8_t *)dst.cudaData + size_t(i) * width * 2,
+                                         n, width * 2, (int *)map.cudaData + i);
+                }
+            };
             out.dataType = BFLOAT16;
             out.UpdateUnitSize();
             out.Resize({1, rows, hc, width});
-            out.ToDevice(CUDA, {device}, false);
-            out.Allocate(false);
-            // PickInput maps rows to grid.y, whose limit is 65535.
-            for (int i = 0, n; i < rows * hc; i += n) {
-                n = std::min(65535, rows * hc - i);
-                FastllmCudaPickInput((uint8_t *)values.cudaData, (uint8_t *)out.cudaData + size_t(i) * width * 2,
-                                     n, width * 2, (int *)index.cudaData + i);
+            if (tp) {
+                // Never broadcast the expanded prompt. Copy the compact
+                // BF16 dictionary and map, then gather into each HC lease.
+                out.dataDevice = CUDA;
+                out.dataDeviceIds = devices;
+                PrepareMultiCudaReplicatedData(values, devices, true);
+                PrepareMultiCudaReplicatedData(index, devices, true);
+                PrepareMultiCudaReplicatedData(out, devices, false);
+                AssertInFastLLM(MultiCudaRunDeviceCallbacks(devices, [&](int, int device) {
+                    gather(*out.multiDeviceDatas.at(device), *values.multiDeviceDatas.at(device),
+                           *index.multiDeviceDatas.at(device));
+                }), "TP embedding dispatch failed");
+                V41SyncRootFromReplica(out, devices);
+            } else {
+                const int device = FastllmCudaGetDevice();
+                values.ToDevice(CUDA, {device}, true);
+                index.ToDevice(CUDA, {device}, true);
+                out.ToDevice(CUDA, {device}, false);
+                gather(out, values, index);
             }
             return true;
         }
@@ -1252,6 +1280,32 @@ namespace fastllm {
             uint64_t bytes = 0;
         };
 
+        // Weights remain immutable for the lifetime of the model. A cold
+        // mapping can cost more at first lookup; this is explicitly opt-in.
+        bool V41MapTable(const V41SafeTensorInfo &info, void *&mapping, size_t &length, const uint8_t *&data) {
+#if defined(_WIN32) || defined(_WIN64)
+            return false;
+#else
+            const long page = sysconf(_SC_PAGESIZE);
+            if (page <= 0 || !info.bytes) return false;
+            const uint64_t skip = info.offset % page;
+            if (info.bytes > SIZE_MAX - skip) return false;
+            const int fd = open(info.fileName.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            struct stat st{};
+            const bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                info.offset <= uint64_t(st.st_size) && info.bytes <= uint64_t(st.st_size) - info.offset;
+            void *base = valid ? mmap(nullptr, skip + info.bytes, PROT_READ, MAP_PRIVATE,
+                                      fd, off_t(info.offset - skip)) : MAP_FAILED;
+            close(fd);
+            if (base == MAP_FAILED) return false;
+            mapping = base;
+            length = skip + info.bytes;
+            data = static_cast<const uint8_t *>(base) + skip;
+            return true;
+#endif
+        }
+
         bool V41FindSafeTensor(const std::string &dir, const std::string &tensorName, V41SafeTensorInfo &info) {
             // 1. 通过 index 定位文件；没有 index 时尝试 model.safetensors
             std::vector<std::string> candidates;
@@ -1768,6 +1822,23 @@ namespace fastllm {
             V41DeviceMapUsesCuda(deviceMap) && !V41DeviceMapUsesMultiCuda(deviceMap) &&
             !V41ReferenceMathEnabled() && std::getenv("FASTLLM_DSV41_DUMP_DIR") == nullptr)
             CudaV41CompactCheckpointSupport(compactMatrix, compactHead);
+        // Shard the original BF16 vocabulary once. Target and draft use the
+        // same device pointers, not separate compressed copies of an FP32 head.
+        if (executionMode == ExecutionMode::Hybrid && deviceMap.size() == 1 &&
+            V41DeviceMapUsesMultiCuda(deviceMap) && !V41ReferenceMathEnabled() &&
+            !std::getenv("FASTLLM_DSV41_DUMP_DIR")) {
+            std::map<int, int> ratios;
+            auto devices = ParseDeviceIds(deviceMap.begin()->first, "multicuda", ratios);
+            if (devices.size() == 2 && std::is_sorted(devices.begin(), devices.end())) {
+                CudaDeviceScope restore;
+                compactHead = true;
+                for (int device : devices) {
+                    FastllmCudaSetDevice(device);
+                    compactHead &= FastllmCudaRuntimeArch() >= 80;
+                }
+                compactMatrix = compactHead;
+            }
+        }
 #endif
         auto compactCheckpoint = [&](const std::string &name, bool head) {
             auto dir = weight.dicts.find("model_directory");
@@ -1775,6 +1846,8 @@ namespace fastllm {
             V41SafeTensorInfo source, scale;
             if (!V41FindSafeTensor(dir->second, name, source) || source.shape.size() != 2) return false;
             if (head) return source.dtype == "BF16";
+            // The TP draft may use the separate fused BF16 attention path.
+            if (V41DeviceMapUsesMultiCuda(deviceMap) && !V41StartsWith(name, "layers.")) return false;
             const std::string scaleName = name.substr(0, name.size() - strlen("weight")) + "scale";
             return source.dtype == "F8_E4M3" && V41FindSafeTensor(dir->second, scaleName, scale) &&
                 (scale.dtype == "F8_E8M0" || scale.dtype == "U8") && scale.shape.size() == 2 &&
@@ -1993,7 +2066,14 @@ namespace fastllm {
             FastllmCudaV41ReferenceLinear(*source,weight[weightName],output,1,source->dataType==DataType::BFLOAT16)) return;
         if (replicated &&
             (V41EndsWith(weightName, ".engram.wkv.weight") ||
-             V41EndsWith(weightName, ".ffn.shared_experts.gateup.weight")) &&
+             (V41EndsWith(weightName, ".ffn.shared_experts.gateup.weight") &&
+              // During hybrid verification only the MoE owner waits for
+              // CPU routes. Keep the shared gate local so its peer can
+              // finish independently of the resident expert CTA waves.
+              !(executionMode == ExecutionMode::Hybrid && decodeProjection &&
+                source->multiDeviceDatas.size() == 2 && source->IsTensorParallelReplicated() &&
+                !source->dims.empty() && source->dims.back() > 0 &&
+                source->Count(0) / source->dims.back() <= 8 && FastllmCudaRuntimeArch() == 120))) &&
             !V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") &&
             TryCudaV41ReplicatedRowLinear(*source, weight[weightName], output, true, reductionScratch)) return;
 #endif
@@ -2207,6 +2287,21 @@ namespace fastllm {
             AssertInFastLLM(table->dim == engram_head_dim && weightInfo.bytes == (uint64_t)table->rows * table->dim &&
                             scaleInfo.bytes == (uint64_t)table->rows * (table->dim / table->scaleBlock),
                             "DeepSeekV41: engram table byte count mismatch for " + base + "weight");
+            if (dsv41::mapEngram && ngramDevice == "cpu") {
+                if (V41MapTable(weightInfo, table->mmapData, table->mmapDataLen, table->data) &&
+                    V41MapTable(scaleInfo, table->mmapScale, table->mmapScaleLen, table->scale)) {
+                    V41MadviseRandom(table->data, weightInfo.bytes);
+                    V41MadviseRandom(table->scale, scaleInfo.bytes);
+                    printf("[Fastllm] DeepSeek-V4.1: mapped read-only Engram for layer %d.\n", layer);
+                    engramTables.push_back(table);
+                    continue;
+                }
+                // Release partial mappings before falling back to the resident reader.
+                const int64_t rows = table->rows;
+                const int dim = table->dim, block = table->scaleBlock;
+                table = std::make_shared<V41EngramTable>();
+                table->rows = rows; table->dim = dim; table->scaleBlock = block;
+            }
             printf("[Fastllm] DeepSeek-V4.1: loading engram table for layer %d (%.1f GB, resident%s%s)...\n",
                    layer, (weightInfo.bytes + scaleInfo.bytes) / 1e9,
                    madviseCfg.random ? " +random" : "", madviseCfg.hugePage ? " +hugepage" : "");
@@ -2711,15 +2806,17 @@ namespace fastllm {
             return true;
         }
 #ifdef USE_CUDA
-        if ((executionMode != ExecutionMode::Gpu && !hybridGraph) || V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") ||
+        const bool direct = headWeight.dataType == BFLOAT16 && !quantizedLinearNames.count("head.weight") &&
+            executionMode == ExecutionMode::Hybrid;
+        if ((executionMode != ExecutionMode::Gpu && !hybridGraph && !direct) || V41EnvFlag("FASTLLM_DSV41_REFERENCE_MATH") ||
             input.dataType != DataType::BFLOAT16 || !input.multiDeviceData ||
             !input.IsTensorParallelReplicated() || input.dims.empty() || &input == &output ||
-            headWeight.dataType != DataType::FLOAT32 || !headWeight.multiDeviceData ||
+            (!direct && (headWeight.dataType != DataType::FLOAT32 || !headWeight.multiDeviceData)) ||
             headWeight.tpLinearType != TP_LINEAR_ROW || headWeight.dims.size() != 2 ||
             input.dims.back() != headWeight.dims[1]) return false;
         // Only keep an extra BF16 copy if both shards fit in the replicated
         // FP32 head budget. Never form this cache on the eager prefill path.
-        if (hybridGraph && (quantizedLinearNames.count("head.weight") || FastllmCudaRuntimeArch() != 120 ||
+        if (hybridGraph && !direct && (quantizedLinearNames.count("head.weight") || FastllmCudaRuntimeArch() != 120 ||
             input.multiDeviceDatas.size() < 2)) return false;
         struct HeadWeights {
             std::vector<int> devices, dims;
@@ -2730,12 +2827,11 @@ namespace fastllm {
         };
         std::vector<int> devices;
         for (const auto &entry : input.multiDeviceDatas) {
-            auto source = headWeight.multiDeviceDatas.find(entry.first);
-            if (!entry.second || !entry.second->cudaData || source == headWeight.multiDeviceDatas.end() ||
-                !source->second || !source->second->cudaData) return false;
+            if (!entry.second || !entry.second->cudaData) return false;
+            if (headWeight.multiDeviceData && !headWeight.multiDeviceDatas.count(entry.first)) return false;
             devices.push_back(entry.first);
         }
-        if (devices.size() < 2 || devices.size() != headWeight.multiDeviceDatas.size()) return false;
+        if (devices.size() < 2 || (headWeight.multiDeviceData && devices.size() != headWeight.multiDeviceDatas.size())) return false;
         std::vector<int> configured;
         std::map<int, int> ratios;
         FastllmGetMulticudaDeviceAndRatio(configured, ratios, true);
@@ -2748,35 +2844,40 @@ namespace fastllm {
         for (int device : devices) {
             int width = 0;
             for (const auto &range : ranges.at(device)) width += range.second - range.first;
-            if (hybridGraph && 3LL * width > 2LL * headWeight.dims[0]) return false;
-            if (headWeight.multiDeviceDatas.at(device)->dims != std::vector<int>{width, headWeight.dims[1]})
+            auto shard = headWeight.multiDeviceDatas.find(device);
+            if (shard == headWeight.multiDeviceDatas.end() || !shard->second || !shard->second->cudaData)
+                return false;
+            if (!direct && hybridGraph && 3LL * width > 2LL * headWeight.dims[0]) return false;
+            if (shard->second->dims != std::vector<int>{width, headWeight.dims[1]})
                 return false;
         }
         auto cache = std::static_pointer_cast<HeadWeights>(v41TargetHeadWeights);
-        bool matching = cache && cache->devices == devices && cache->dims == headWeight.dims &&
-            cache->ranges == ranges;
-        if (matching) for (int device : devices)
-            matching &= cache->sourcePointers.at(device) == headWeight.multiDeviceDatas.at(device)->cudaData;
-        if (!matching) {
-            if (FastllmCudaGraphIsCapturingFast()) return false;
-            cache = std::make_shared<HeadWeights>();
-            cache->devices = devices;
-            cache->dims = headWeight.dims;
-            cache->ranges = ranges;
-            for (int device : devices) {
-                cache->sourcePointers[device] = headWeight.multiDeviceDatas.at(device)->cudaData;
-                cache->compact[device] = std::make_unique<Data>();
+        if (!direct) {
+            bool matching = cache && cache->devices == devices && cache->dims == headWeight.dims &&
+                cache->ranges == ranges;
+            if (matching) for (int device : devices)
+                matching &= cache->sourcePointers.at(device) == headWeight.multiDeviceDatas.at(device)->cudaData;
+            if (!matching) {
+                if (FastllmCudaGraphIsCapturingFast()) return false;
+                cache = std::make_shared<HeadWeights>();
+                cache->devices = devices;
+                cache->dims = headWeight.dims;
+                cache->ranges = ranges;
+                for (int device : devices) {
+                    cache->sourcePointers[device] = headWeight.multiDeviceDatas.at(device)->cudaData;
+                    cache->compact[device] = std::make_unique<Data>();
+                }
+                std::vector<int> exact(devices.size());
+                if (!MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
+                    exact[rank] = FastllmCudaTryCompactBFloat16Weight(
+                        *headWeight.multiDeviceDatas.at(device), *cache->compact.at(device));
+                })) return false;
+                cache->exact = std::all_of(exact.begin(), exact.end(), [](int value) { return value != 0; });
+                if (!cache->exact) cache->compact.clear();
+                v41TargetHeadWeights = cache;
             }
-            std::vector<int> exact(devices.size());
-            if (!MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
-                exact[rank] = FastllmCudaTryCompactBFloat16Weight(
-                    *headWeight.multiDeviceDatas.at(device), *cache->compact.at(device));
-            })) return false;
-            cache->exact = std::all_of(exact.begin(), exact.end(), [](int value) { return value != 0; });
-            if (!cache->exact) cache->compact.clear();
-            v41TargetHeadWeights = cache;
+            if (!cache->exact) return false;
         }
-        if (!cache->exact) return false;
         auto dims = input.dims;
         dims.back() = headWeight.dims[0];
         const int axis = dims.size() - 1;
@@ -2791,7 +2892,8 @@ namespace fastllm {
         }
         AssertInFastLLM(MultiCudaRunDeviceCallbacks(devices, [&](int, int device) {
             AssertInFastLLM(FastllmCudaBFloat16LinearFloat32(*input.multiDeviceDatas.at(device),
-                *cache->compact.at(device), *output.multiDeviceDatas.at(device)),
+                direct ? *headWeight.multiDeviceDatas.at(device) : *cache->compact.at(device),
+                *output.multiDeviceDatas.at(device)),
                 "DeepSeekV41 BF16 head with FP32 logits failed");
         }), "DeepSeekV41 BF16 head dispatch failed");
         return true;
@@ -2922,6 +3024,98 @@ namespace fastllm {
             if (FastllmCudaDeepSeekV41IndexedEngram(hiddenStates, kv, weight[pre + ".q_weight"],
                     weight[pre + ".k_weight"], ids, rms_norm_eps)) return;
         }
+        auto tryPair = [&](Data &gathered) -> bool {
+            const bool indexed = !rowMap.empty();
+            if (indexed && rowMap.size() != size_t(total)) return false;
+            // WKV is replicated. Project and apply tiles locally instead of
+            // all-gathering two full [tokens, (hc+1)*hidden] tensors per rank.
+            // Only the gathered CPU rows cross PCIe; the gate stays token-local.
+            if (tpDevices.size() == 2 && !profiling && !hasDead && total >= 4096 &&
+                executionMode == ExecutionMode::Hybrid && !std::getenv("FASTLLM_DSV41_DUMP_DIR") &&
+                !V41ReferenceMathEnabled() && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
+                !FastllmCudaGraphIsCapturingFast() && gathered.dataDevice == CPU &&
+                gathered.cpuData && !gathered.multiDeviceData && gathered.dataType == BFLOAT16 &&
+                gathered.dims.size() == 3 && gathered.dims[0] == 1 && gathered.dims[1] > 0 &&
+                (indexed ? gathered.dims[1] < total : gathered.dims[1] == total) &&
+                gathered.dims[2] > 0 && gathered.dims[2] % 32 == 0 &&
+                hiddenStates.IsTensorParallelReplicated() && hiddenStates.dataType == BFLOAT16 &&
+                hiddenStates.dims == std::vector<int>{1, total, hc_mult, embed_dim} &&
+                quantizedLinearNames.count(pre + ".wkv.weight")) {
+                auto &w = weight[pre + ".wkv.weight"];
+                auto &q = weight[pre + ".q_weight"], &k = weight[pre + ".k_weight"];
+                const int input = gathered.dims[2], width = (hc_mult + 1) * embed_dim;
+                auto replicated = [&](Data &d) {
+                    if (!d.multiDeviceData) PrepareMultiCudaReplicatedData(d, tpDevices, true);
+                    if (!d.IsTensorParallelReplicated()) return false;
+                    for (int device : tpDevices) {
+                        auto it = d.multiDeviceDatas.find(device);
+                        if (it == d.multiDeviceDatas.end() || !it->second || !it->second->cudaData ||
+                            it->second->dims != d.dims || it->second->dataType != d.dataType) return false;
+                    }
+                    return true;
+                };
+                if (w.dataType == FP8_E4M3 && w.dims == std::vector<int>{width, input} &&
+                    q.dataType == FLOAT32 && k.dataType == FLOAT32 &&
+                    replicated(hiddenStates) && replicated(w) && replicated(q) && replicated(k)) {
+                    const bool ok = MultiCudaRunDeviceCallbacks(tpDevices, [&](int, int device) {
+                        auto local = [&](Data &d) -> Data & { return *d.multiDeviceDatas.at(device); };
+                        Data x, y;
+                        x.dataType = y.dataType = BFLOAT16;
+                        x.UpdateUnitSize(); y.UpdateUnitSize();
+                        x.ToDevice(CUDA, {device}, false);
+                        y.ToDevice(CUDA, {device}, false);
+                        const int rows = gathered.dims[1];
+                        Data ids(INT32, {total});
+                        std::vector<int> map;
+                        if (indexed) {
+                            ids.ToDevice(CUDA, {device}, false);
+                            ids.Allocate(false);
+                            map.resize(total);
+                        }
+                        for (int first = 0; first < rows; first += 4096) {
+                            const int n = std::min(4096, rows - first);
+                            x.Resize({1, n, input});
+                            x.Allocate(false);
+                            FastllmCudaCopyFromHostToDevice(x.cudaData,
+                                gathered.cpuData + size_t(first) * input * 2, x.GetBytes());
+                            y.Resize({1, n, width});
+    #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+                            if (!FastllmCudaTryMxfp8QuantizedLinear(x, local(w), y))
+    #endif
+                            {
+                                AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(x, x),
+                                    "TP Engram activation quantization failed");
+                                DoCudaLinear(x, local(w), *GetEmptyData(), y);
+                            }
+                            if (indexed) {
+                                // Project each identical tuple once. Gates still see the
+                                // original hidden state of each individual token.
+                                for (int i = 0; i < total; ++i) {
+                                    const int id = rowMap[i] - first;
+                                    map[i] = id >= 0 && id < n ? id : -1;
+                                }
+                                FastllmCudaCopyFromHostToDevice(ids.cudaData, map.data(), ids.GetBytes());
+                                AssertInFastLLM(FastllmCudaDeepSeekV41IndexedEngram(
+                                    local(hiddenStates), y, local(q), local(k), ids, rms_norm_eps),
+                                    "TP indexed Engram gate failed");
+                                continue;
+                            }
+                            Data h;
+                            h.FakeFrom(local(hiddenStates), size_t(first) * hc_mult * embed_dim * 2);
+                            h.Resize({1, n, hc_mult, embed_dim});
+                            AssertInFastLLM(FastllmCudaDeepSeekV41EngramApply(
+                                h, y, local(q), local(k), nullptr, rms_norm_eps, 1e-6f),
+                                "TP Engram gate failed");
+                        }
+                        FastllmCudaSyncCurrentThreadStream();
+                    });
+                    AssertInFastLLM(ok, "TP Engram dispatch failed");
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (tp && tryPair(prefetchedGather ? *prefetchedGather : localGather)) return;
         if (!rowMap.empty()) {
             // A different backend must never see the shortened input.
             V41BuildEngramInputs(engramMeta, engramLayerIndex, engram_max_ngram_size, engram_n_heads,
@@ -4093,6 +4287,7 @@ namespace fastllm {
 
     // 回放时被跳过的 host 侧形状变更。捕获时记下，回放时原样补上。
     struct DeepSeekV41GraphSegmentMeta {
+        int sharedSource = -1;
         bool containsGpuMoe = false;
         void *compressorInput = nullptr, *beforeCompressor = nullptr;
         void *beforeIndexProjection = nullptr;
@@ -5465,7 +5660,7 @@ namespace fastllm {
                     if (!lookahead && !f.pipeline && !f.prefill && v41AttentionParallel && v41AttentionDP == 8)
                         f.engramPrefetch->pool = v41AttentionParallel->engramPool;
                     f.engramPrefetch->compact = executionMode == ExecutionMode::Hybrid &&
-                        !tp && single && !f.pipeline && !f.prefill && !f.hasImageTokens &&
+                        (!tp || (f.tpDevices.size() == 2 && !std::getenv("FASTLLM_DSV41_DUMP_DIR"))) && single && !f.pipeline && !f.prefill && !f.hasImageTokens &&
                         !f.graphActive && !f.dumpDebug && !V41ReferenceMathEnabled() &&
                         deviceMap.size() == 1 && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
                         FastllmCudaRuntimeArch() >= 120 &&
@@ -5481,10 +5676,10 @@ namespace fastllm {
         }
 
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        // Only the serialized, eager, single-device path may lend its host
+        // Only serialized eager prefill may lend its host
         // expert slots. The lease is held by this frame's scratch tensors;
         // weights, KV, DSpark state and graph pointers stay outside it.
-        if (executionMode == ExecutionMode::Hybrid && single && maxBatch == 1 && !tp &&
+        if (executionMode == ExecutionMode::Hybrid && single && maxBatch == 1 && (!tp || f.tpDevices.size() == 2) &&
             !graphActive && !f.pipeline && !f.prefill && !f.dsparkVerify && !hasImageTokens &&
             f.boundedPrefill && ws == &f.localWorkspace && deviceMap.size() == 1 &&
             !v41AttentionParallel && !v41AttentionRankRuntime && !V41ReferenceMathEnabled() &&
@@ -5492,20 +5687,75 @@ namespace fastllm {
             weights[0][2] && weights[0][2]->dataType == NVFP4_BLOCK_32_E8M0 &&
             V41DeviceSpecUsesType(SelectMoeDeviceForLayer(0), "numa") &&
             GetCudaSharedExpert() && FastllmCudaMoeCacheRequested() && NumasMoeGpuPrefillEnabled()) {
-            // Q and attention output can both be live with both HC states.
-            // Reserve additional space for inputs, projections and reuse
-            // across the attention and FFN phases, not per layer.
-            const size_t bytes = PrefillLoanBytes(seqlen);
-            // Avoid evicting hot experts for small prompts when the same
-            // scratch fits comfortably alongside the cache.
-            if (bytes >= (2ull << 30) && bytes < GetMoeCudaCacheDeviceBytes(FastllmCudaGetDevice()) &&
-                FastllmCudaGetFreeSize() < int64_t(2 * bytes)) {
-                auto scratch = FastllmCudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), bytes);
-                if (scratch) {
-                    for (Data *t : {&ws->hiddenStates, &ws->hiddenTemp, &ws->q, &ws->attnOut,
-                                   &ws->attnInput, &ws->attnProj, &ws->woAOut, &ws->ffnInput,
-                                   &ws->ffnOut, &ws->sharedExpertOut})
-                        t->cudaWorkspace = scratch;
+            if (tp) {
+                // Reserve the two HC buffers and the Q/attention shards on
+                // their own rank only. Do not redirect the allocator: model
+                // weights, KV, graph workspaces and other requests must not
+                // retain an address from the temporary lease.
+                std::vector<int> devices;
+                std::map<int, int> ratios;
+                FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+                auto &wq = weight["layers.0.attn.wq_b.weight"];
+                const int width = num_attention_heads * f.headDim;
+                if (devices == f.tpDevices && wq.dims.size() == 2 && wq.dims[0] == width &&
+                    size_t(seqlen) * dim * hc_mult * 2 >= (1ull << 30)) {
+                    auto channels = BuildMultiCudaRowSplitScheme(wq, devices, ratios);
+                    auto heads = channels;
+                    std::map<int, std::shared_ptr<CudaWorkspace>> leases;
+                    CudaDeviceScope restore;
+                    for (int device : devices) {
+                        int local = 0;
+                        for (auto &range : heads[device]) {
+                            if (range.first % f.headDim || range.second % f.headDim) { local = -1; break; }
+                            local += range.second - range.first;
+                            range.first /= f.headDim; range.second /= f.headDim;
+                        }
+                        if (local <= 0) break;
+                        const size_t need = size_t(seqlen) * 4 * (dim * hc_mult + local) + 1024;
+                        if (GetMoeCudaCacheDeviceBytes(device) <= need) break;
+                        FastllmCudaSetDevice(device);
+                        auto arena = FastllmCudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), need, devices.size());
+                        if (!arena) break;
+                        leases.emplace(device, std::move(arena));
+                    }
+                    if (leases.size() == devices.size()) {
+                        auto bind = [&](Data &dst, const std::vector<int> &dims, const DivisionScheme *split) {
+                            dst.dataType = BFLOAT16;
+                            dst.UpdateUnitSize();
+                            dst.dataDevice = CUDA;
+                            dst.dataDeviceIds = devices;
+                            dst.Resize(dims);
+                            if (split) PrepareMultiCudaShardedData(dst, devices, dims, 2, *split);
+                            else PrepareMultiCudaReplicatedData(dst, devices, false);
+                            for (int device : devices) {
+                                FastllmCudaSetDevice(device);
+                                auto &t = *dst.multiDeviceDatas.at(device);
+                                t.cudaWorkspace = leases.at(device);
+                                t.Allocate(false);
+                            }
+                        };
+                        bind(ws->hiddenStates, {1, seqlen, hc_mult, dim}, nullptr);
+                        bind(ws->hiddenTemp, {1, seqlen, hc_mult, dim}, nullptr);
+                        bind(ws->q, {1, seqlen, width}, &channels);
+                        bind(ws->attnOut, {1, seqlen, num_attention_heads, f.headDim}, &heads);
+                    }
+                }
+            } else {
+                // Q and attention output can both be live with both HC states.
+                // Reserve additional space for inputs, projections and reuse
+                // across the attention and FFN phases, not per layer.
+                const size_t bytes = PrefillLoanBytes(seqlen);
+                // Avoid evicting hot experts for small prompts when the same
+                // scratch fits comfortably alongside the cache.
+                if (bytes >= (2ull << 30) && bytes < GetMoeCudaCacheDeviceBytes(FastllmCudaGetDevice()) &&
+                    FastllmCudaGetFreeSize() < int64_t(2 * bytes)) {
+                    auto scratch = FastllmCudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), bytes);
+                    if (scratch) {
+                        for (Data *t : {&ws->hiddenStates, &ws->hiddenTemp, &ws->q, &ws->attnOut,
+                                       &ws->attnInput, &ws->attnProj, &ws->woAOut, &ws->ffnInput,
+                                       &ws->ffnOut, &ws->sharedExpertOut})
+                            t->cudaWorkspace = scratch;
+                    }
                 }
             }
         }
@@ -5535,9 +5785,9 @@ namespace fastllm {
             view.Resize({1, seqlen, hc_mult, dim});
             hiddenStates.CopyFrom(view);
 #ifdef USE_CUDA
-        } else if (!inputEmbeds && executionMode == ExecutionMode::Hybrid && !tp && !f.graphActive &&
-                   !V41ReferenceMathEnabled() &&
-                   V41GatherHostEmbeddings(inputIds, weight["embed.weight"], seqlen, hc_mult, dim, hiddenStates)) {
+        } else if (!inputEmbeds && executionMode == ExecutionMode::Hybrid && !f.graphActive &&
+                   !V41ReferenceMathEnabled() && (!tp || (single && !f.pipeline && !f.prefill && !f.hasImageTokens)) &&
+                   V41GatherHostEmbeddings(inputIds, weight["embed.weight"], seqlen, hc_mult, dim, hiddenStates, f.tpDevices)) {
             // Includes the repeat across HC lanes.
 #endif
         } else {
@@ -5908,6 +6158,100 @@ namespace fastllm {
         state->captureFailed = false;
 #endif
     }
+
+#ifdef USE_CUDA
+    // Compression still needs the full prefix. Compact only tensors
+    // whose remaining consumers read the local window, on each rank.
+    static bool TryTpPrefillSuffix(const std::vector<int> &devices, int tokens, int retained,
+                                   std::initializer_list<Data *> live) {
+        if (devices.size() != 2 || retained <= 0 || tokens - retained < retained) return false;
+        std::vector<Data> views(live.size());
+        size_t i = 0;
+        for (Data *d : live) {
+            if (d->dims.size() < 3 || d->dims[1] != tokens ||
+                !V41DecodeSliceView(views[i++], *d, tokens - retained, devices, retained)) return false;
+        }
+        if (!MultiCudaRunDeviceCallbacks(devices, [&](int, int device) {
+            size_t j = 0;
+            for (Data *d : live) {
+                auto &src = *views[j++].multiDeviceDatas.at(device);
+                auto &dst = *d->multiDeviceDatas.at(device);
+                AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    dst.cudaData, src.cudaData, src.GetBytes()), "TP prefill suffix copy failed");
+            }
+        })) return false;
+        i = 0;
+        for (Data *d : live) {
+            auto &view = views[i++];
+            for (int device : devices)
+                d->multiDeviceDatas.at(device)->Resize(view.multiDeviceDatas.at(device)->dims);
+            d->Resize(view.dims);
+            d->tpGlobalDims = d->dims;
+        }
+        return true;
+    }
+#endif
+#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) && !defined(USE_ROCM)
+    static bool TryTpPrefillWoA(Data &input, Data &weight, int groups, int rank, Data &output,
+            const V41RopeParams &rope, int startPos, std::vector<int> devices) {
+        if (devices.size() != 2 || !input.IsTensorParallelSharded() || input.tpAxis != 2 || input.dims.size() != 4 ||
+            input.dims[0] != 1 || groups <= 0 || input.dims[2] % groups || rank <= 0 ||
+            weight.dims.size() != 2 || (weight.dataType != FP8_E4M3 && weight.dataType != BFLOAT16) ||
+            FastllmCudaRuntimeArch() != 120)
+            return false;
+        const int grain = input.dims[2] / groups;
+        if (!grain || weight.dims[0] != groups * rank || weight.dims[1] != grain * input.dims[3]) return false;
+        auto split = input.tpRanges;
+        for (int device : devices) {
+            if (split[device].empty()) return false;
+            for (auto &r : split[device]) {
+                if (r.first % grain || r.second % grain) return false;
+                r.first = r.first / grain * rank;
+                r.second = r.second / grain * rank;
+            }
+        }
+        Data bias;
+        if (!SplitMultiCudaWeight(weight, bias, devices, split, 0)) return false;
+        const std::vector<int> dims = {1, input.dims[1], groups * rank};
+        output.dataType = BFLOAT16; output.UpdateUnitSize();
+        if (!output.IsTensorParallelSharded() || output.tpGlobalDims != dims || output.tpRanges != split)
+            PrepareMultiCudaShardedData(output, devices, dims, 2, split);
+        std::vector<int> ok(devices.size());
+        return MultiCudaRunDeviceCallbacks(devices, [&](int i, int device) {
+            auto &w = *weight.multiDeviceDatas.at(device);
+            ok[i] = FastllmCudaHybridRotaryWoA(*input.multiDeviceDatas.at(device), w,
+                w.dims[0] / rank, rank, *output.multiDeviceDatas.at(device), rope, startPos);
+        }) && std::all_of(ok.begin(), ok.end(), [](int x) { return x != 0; });
+    }
+#endif
+
+#ifdef USE_CUDA
+    static bool HybridPrefillPostNorm(const std::vector<int> &devices, Data &x, Data *shared,
+            Data &residual, Data &pre, Data &post, Data &comb, Data &weight, float eps,
+            Data &hidden, Data &normalized) {
+        if (devices.empty()) return FastllmCudaDeepSeekV41PrefillPostNorm(x, shared, residual,
+            pre, post, comb, weight, eps, hidden, normalized);
+        if (devices.size() != 2 || residual.dims.size() != 4 || weight.dataType != FLOAT32) return false;
+        for (auto *d : {&x, shared, &residual, &pre, &post, &comb}) {
+            if (!d) continue;
+            if (!d->IsTensorParallelReplicated() || !d->multiDeviceData) return false;
+            for (int device : devices)
+                if (!d->multiDeviceDatas.count(device) || !d->multiDeviceDatas.at(device)->cudaData) return false;
+        }
+        if (!weight.multiDeviceData) PrepareMultiCudaReplicatedData(weight, devices, true);
+        if (!weight.IsTensorParallelReplicated()) return false;
+        V41AllocLike(hidden, BFLOAT16, residual.dims, residual, devices);
+        V41AllocLike(normalized, BFLOAT16, {residual.dims[0], residual.dims[1], residual.dims[3]}, residual, devices);
+        std::vector<int> ok(devices.size());
+        return MultiCudaRunDeviceCallbacks(devices, [&](int i, int device) {
+            auto local = [&](Data &d) -> Data & { return *d.multiDeviceDatas.at(device); };
+            ok[i] = FastllmCudaDeepSeekV41PrefillPostNorm(local(x), shared ? &local(*shared) : nullptr,
+                local(residual), local(pre), local(post), local(comb), local(weight), eps,
+                local(hidden), local(normalized));
+        }) && std::all_of(ok.begin(), ok.end(), [](int x) { return x != 0; });
+    }
+#endif
+
     void DeepSeekV41Model::ForwardLayerLinear(ForwardWorkspace &f, Data &input, const std::string &name,
             Data &output, bool replicated, Data *scratch, bool inputQuantized) {
 #ifdef USE_CUDA
@@ -5915,6 +6259,34 @@ namespace fastllm {
         // already prepared; only explicitly shared scratch must be filled.
         if (!scratch && !inputQuantized && name.find(".attn.") != std::string::npos &&
             CudaV41UsesWeightOnlyInput(input, weight[name], v41AttentionLogicalRows)) inputQuantized = true;
+#endif
+#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)
+        // Hybrid TP prefill has the same block32 input grid as a single
+        // device. Pack directly from each rank's input. In particular a
+        // replicated shared gate need not gather a full prompt across PCIe.
+        if (f.tp && f.tpDevices.size() == 2 && executionMode == ExecutionMode::Hybrid && !f.graphActive && !f.dumpDebug &&
+            !f.dsparkVerify && !scratch && f.seqlen >= 1024 && input.multiDeviceData &&
+            !V41ReferenceMathEnabled() && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
+            quantizedLinearNames.count(name) && weight[name].dataType == FP8_E4M3 &&
+            input.dataType == BFLOAT16 && FastllmCudaRuntimeArch() == 120) {
+            auto &w = weight[name];
+            if (!replicated) {
+                if (MultiCudaTryV41QuantizedProjection(input, w, output)) return;
+            } else if (input.IsTensorParallelReplicated() && w.dims.size() == 2 &&
+                       input.dims.back() == w.dims[1]) {
+                if (!w.multiDeviceData) PrepareMultiCudaReplicatedData(w, f.tpDevices, true);
+                if (w.IsTensorParallelReplicated()) {
+                    auto shape = input.dims;
+                    shape.back() = w.dims[0];
+                    V41AllocLike(output, BFLOAT16, shape, input, f.tpDevices);
+                    std::vector<int> done(f.tpDevices.size());
+                    if (MultiCudaRunDeviceCallbacks(f.tpDevices, [&](int rank, int device) {
+                            done[rank] = FastllmCudaTryMxfp8QuantizedLinear(*input.multiDeviceDatas.at(device),
+                                *w.multiDeviceDatas.at(device), *output.multiDeviceDatas.at(device));
+                        }) && std::all_of(done.begin(), done.end(), [](int v) { return v != 0; })) return;
+                }
+            }
+        }
 #endif
         // Graphs and asynchronous TP decode need stable per-weight buffers.
         // Synchronous TP prefill can release each full-chunk temporary as
@@ -6147,7 +6519,8 @@ namespace fastllm {
             // At the last KV writer the compressor still consumes every row.
             // Only the suffix needs attention/FFN output. Keep an extra window
             // of local KV so even the first retained query sees its full past.
-            const bool hybridBoundary = executionMode == ExecutionMode::Hybrid && !tp && single &&
+            const bool hybridBoundary = executionMode == ExecutionMode::Hybrid && single &&
+                (!tp || (tpDevices.size() == 2 && tpAttention && seqlen >= 4 * window_size)) &&
                 boundedPrefill && !f.boundedTailPrepared && layer + 1 == decoderSwaTailLayer &&
                 decoderSwaTailLayer < block_cnt && ratio > 0 && attention.writesKV && attention.computesIndex &&
                 !f.pipeline && !f.prefill && !f.graphActive && !f.dsparkVerify && !dumpDebug &&
@@ -6178,12 +6551,12 @@ namespace fastllm {
                      CudaV41UsesWeightOnlyInput(weight[pre + ".attn.indexer.wq_b.weight"], precisionRows));
             }
 #endif
-            // The single-GPU prefill backend packs directly into the GEMM
+            // The prefill backend packs directly into the GEMM
             // operand. Avoid a redundant BF16 fake-quant intermediate shared
             // by the two projections when both support their own packer.
             bool directPack = false;
 #if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)
-            if (executionMode == ExecutionMode::Hybrid && !tp && !f.graphActive && !dumpDebug &&
+            if (executionMode == ExecutionMode::Hybrid && (!tp || (f.tpDevices.size() == 2 && seqlen >= 1024)) && !f.graphActive && !dumpDebug &&
                 !V41ReferenceMathEnabled() && seqlen >= 128 && curHidden->dataDevice == CUDA &&
                 FastllmCudaRuntimeArch() >= 120 && FastllmCudaRuntimeArch() <= 121 &&
                 weight[pre + ".attn.wq_a.weight"].dataType == FP8_E4M3 &&
@@ -6426,15 +6799,27 @@ namespace fastllm {
             if (hybridBoundary && !cacheOnlyBoundary) {
                 const int retained = 2 * window_size;
                 const int skip = seqlen - retained;
-                auto suffix = [&](Data &d) {
-                    Data tmp;
-                    Split(d, 1, skip, seqlen, tmp);
-                    V41Assign(d, tmp, tpDevices);
-                };
-                suffix(q); suffix(kv); suffix(qIdxAll); suffix(idxWeightsAll);
-                suffix(*curHidden); suffix(attnPre); suffix(attnPost); suffix(attnComb);
-                tailSegments[0].startPos += skip;
-                tailSegments[0].seqlen = seqlen = retained;
+                bool trimmed = false;
+#ifdef USE_CUDA
+                if (tp) {
+                    trimmed = TryTpPrefillSuffix(tpDevices, seqlen, retained, {
+                        &q, &kv, &qIdxAll, &idxWeightsAll, curHidden, &attnPre, &attnPost, &attnComb});
+                } else
+#endif
+                {
+                    auto suffix = [&](Data &d) {
+                        Data tmp;
+                        Split(d, 1, skip, seqlen, tmp);
+                        V41Assign(d, tmp, tpDevices);
+                    };
+                    suffix(q); suffix(kv); suffix(qIdxAll); suffix(idxWeightsAll);
+                    suffix(*curHidden); suffix(attnPre); suffix(attnPost); suffix(attnComb);
+                    trimmed = true;
+                }
+                if (trimmed) {
+                    tailSegments[0].startPos += skip;
+                    tailSegments[0].seqlen = seqlen = retained;
+                }
             }
             // Batch independent decode requests without changing their QK /
             // softmax / BF16-probability arithmetic or per-request KV positions.
@@ -6545,11 +6930,13 @@ namespace fastllm {
                 // V4.1 quantizes the inverse-RoPE attention output in blocks
                 // of 32 before the grouped wo_a projection on every SM.
 #if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) && !defined(USE_ROCM)
-                if (!prefillAttentionProjected && !cacheBoundary && !tp && single && segLen >= 128 &&
+                if (!prefillAttentionProjected && !cacheBoundary && (!tp || (tpAttention && segLen >= 1024)) && single && segLen >= 128 &&
                     executionMode == ExecutionMode::Hybrid && !f.graphActive && !dumpDebug && !f.pipeline &&
                     !f.prefill && !V41ReferenceMathEnabled() && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
                     quantizedLinearNames.count(pre + ".attn.wo_a.weight"))
-                    packedWoA = FastllmCudaHybridRotaryWoA(*attnOutSeg, weight[pre + ".attn.wo_a.weight"],
+                    packedWoA = tp ? TryTpPrefillWoA(*attnOutSeg, weight[pre + ".attn.wo_a.weight"],
+                        o_groups, o_lora_rank, woAOut, rope, startPos, tpDevices) :
+                        FastllmCudaHybridRotaryWoA(*attnOutSeg, weight[pre + ".attn.wo_a.weight"],
                         o_groups, o_lora_rank, woAOut, rope, startPos);
 #endif
                 if (!prefillAttentionProjected && !cacheBoundary && !packedWoA)
@@ -6839,7 +7226,9 @@ namespace fastllm {
                     return false;
                 }
 #ifdef USE_CUDA
-                if (f.boundedPrefill && single && tpAttention && !f.graphActive && !dumpDebug && !f.dsparkVerify) {
+                if (f.boundedPrefill && single && tpAttention && !f.graphActive && !dumpDebug && !f.dsparkVerify &&
+                    (tpDevices.size() != 2 || (executionMode == ExecutionMode::Hybrid &&
+                     !f.pipeline && !f.prefill && quantizedLinearNames.count(pre + ".attn.wo_a.weight")))) {
                     V41PrefillFfnConsumer early{*ws,
                                                 *curHidden,
                                                 *nextHidden,
@@ -6865,7 +7254,7 @@ namespace fastllm {
                         weight[pre + ".attn.wo_b.weight"], rope, window_size, windowStart, startPos,
                         softmaxScale, o_groups, o_lora_rank,
                         quantizedLinearNames.count(pre + ".attn.wo_b.weight"), tpDevices, attnProj,
-                        earlyFfn ? &early : nullptr);
+                        earlyFfn ? &early : nullptr, &attnOut);
                     ffnPrepared = early.ready;
                     f.earlyExpertRows = early.producedRows;
                 }
@@ -7073,9 +7462,9 @@ namespace fastllm {
             ws->ffnInputQuantizedReady = false;
             bool fusedPost = false, normReady = false;
 #ifdef USE_CUDA
-            if (executionMode == ExecutionMode::Hybrid && !tp && single && seqlen >= 4096 &&
+            if (executionMode == ExecutionMode::Hybrid && single && seqlen >= 4096 &&
                 !ffnPrepared && !quantizeFfn && !f.graphActive && !dumpDebug && !V41ReferenceMathEnabled()) {
-                normReady = FastllmCudaDeepSeekV41PrefillPostNorm(attnProj, nullptr, *curHidden,
+                normReady = HybridPrefillPostNorm(f.tpDevices, attnProj, nullptr, *curHidden,
                     attnPre, attnPost, attnComb, weight[pre + ".ffn_norm.weight"], rms_norm_eps,
                     *nextHidden, ffnInput);
             }
@@ -7164,7 +7553,8 @@ namespace fastllm {
             auto select = [&] {
                 return cudaRoute && TryCudaV41RouterSelect(ffnInput, weight[gpre + ".weight"], weight[gpre + ".bias"],
                     gate_temp, routed_scaling_factor, num_experts_per_tok, norm_topk_prob, logits, expertIndex, expertScore,
-                    v41AttentionDP == 8 && !f.graphActive && !f.dumpDebug ? &xFloat : nullptr,
+                    (v41AttentionDP == 8 || (executionMode == ExecutionMode::Hybrid && f.tp && f.tpDevices.size() == 2)) &&
+                    !f.graphActive && !f.dumpDebug ? &xFloat : nullptr,
                     f.ws->ownerFfnLocal ? &f.tpDevices : nullptr);
             };
             if (select()) return;
@@ -7354,12 +7744,12 @@ namespace fastllm {
 #ifdef USE_CUDA
             if (combineFfnPostDispatch) {
                 const int next = layer + 1;
-                if (executionMode == ExecutionMode::Hybrid && !f.tp && f.single && f.boundedPrefill &&
+                if (executionMode == ExecutionMode::Hybrid && f.single && f.boundedPrefill &&
                     !f.boundedTailPrepared && f.seqlen >= 4096 && next < decoderSwaTailLayer &&
                     !f.pipeline && !f.graphActive && !dumpDebug && !f.hasImageTokens &&
                     deviceMap.size() == 1 && !V41ReferenceMathEnabled() &&
                     std::find(engram_layer_ids.begin(), engram_layer_ids.end(), next) == engram_layer_ids.end()) {
-                    ffnPostDone = FastllmCudaDeepSeekV41PrefillPostNorm(ffnOut, &sharedExpertOut,
+                    ffnPostDone = HybridPrefillPostNorm(f.tpDevices, ffnOut, &sharedExpertOut,
                         *curHidden, ffnPre, ffnPost, ffnComb,
                         weight["layers." + std::to_string(next) + ".attn_norm.weight"],
                         rms_norm_eps, *nextHidden, ws->attnInput);
@@ -7695,10 +8085,67 @@ namespace fastllm {
         auto &ffnInput = ws->ffnInput;
         auto &sharedExpertOut = ws->sharedExpertOut;
         ws->sharedExpertPartition = V41SharedExpertPartition::Replicated;
+        int standaloneOwner = -1;
         const std::string pre = "layers." + std::to_string(layer);
         auto body = [&] {
             if (hasSharedExpertOut) {
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+                // Each routed layer has a fixed cache owner. Keep exactly one
+                // shared expert on the opposite rank, including during prefill.
+                // Replicate its BF16 result, not its FP8 weights.
+                if (tp && executionMode == ExecutionMode::Hybrid && hybridMoeTpSplit > 0 &&
+                    f.tpDevices.size() == 2 && !f.captureGpuMoeTogether && !f.dumpDebug && !V41ReferenceMathEnabled() &&
+                    !V41EnvFlag("FASTLLM_DISABLE_NCCL") && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
+                    ffnInput.IsTensorParallelReplicated() && ffnInput.dataType == BFLOAT16 &&
+                    ffnInput.dims.size() == 2 && quantizedLinearNames.count(pre + ".ffn.shared_experts.gateup.weight") &&
+                    quantizedLinearNames.count(pre + ".ffn.shared_experts.w2.weight")) {
+                    auto &gate = weight[pre + ".ffn.shared_experts.gateup.weight"];
+                    auto &down = weight[pre + ".ffn.shared_experts.w2.weight"];
+                    const int rows = ffnInput.dims[0], width = ffnInput.dims[1];
+                    if (!gate.multiDeviceData && !down.multiDeviceData &&
+                        gate.dataType == FP8_E4M3 && down.dataType == FP8_E4M3 &&
+                        down.dims.size() == 2 && down.dims[0] == width && down.dims[1] % 64 == 0 &&
+                        gate.dims == std::vector<int>{2 * down.dims[1], width} && FastllmInitNccl(f.tpDevices)) {
+                        const int owner = f.tpDevices[1 - HybridMoeOwner(layer, 2)], mid = down.dims[1];
+                        CudaDeviceScope restore;
+                        FastllmCudaSetDevice(owner);
+                        for (Data *w : {&gate, &down})
+                            if (w->dataDevice != CUDA || !w->cudaData || w->dataDeviceIds != std::vector<int>{owner})
+                                w->ToDevice(CUDA, {owner}, true);
+                        auto &q = ws->ffnInputQuantizedReady ? ws->ffnInputQuantized : ws->quantizedActivation;
+                        if (!ws->ffnInputQuantizedReady)
+                            V41AllocLike(q, BFLOAT16, ffnInput.dims, ffnInput, f.tpDevices);
+                        V41AllocLike(ws->sharedGateup, BFLOAT16, {rows, 2 * mid}, ffnInput, f.tpDevices);
+                        V41AllocLike(ws->sharedSwiglu, BFLOAT16, {rows, mid}, ffnInput, f.tpDevices);
+                        V41AllocLike(sharedExpertOut, BFLOAT16, ffnInput.dims, ffnInput, f.tpDevices);
+                        const bool defer = ws->deferSharedCopy && FastllmCudaPeerAccessInit(f.tpDevices);
+                        if (defer) ws->sharedSource = owner;
+                        else standaloneOwner = owner;
+                        AssertInFastLLM(MultiCudaRunDeviceCallbacks(f.tpDevices, [&](int, int device) {
+                            auto local = [device](Data &d) -> Data & { return *d.multiDeviceDatas.at(device); };
+                            auto &out = local(sharedExpertOut);
+                            if (device == owner) {
+                                auto &g = local(ws->sharedGateup), &act = local(ws->sharedSwiglu);
+                                Data bias;
+                                auto linear = [&](Data &x, Data &w, Data &y, bool quantize) {
+#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+                                    if (rows >= 1024 && FastllmCudaTryMxfp8QuantizedLinear(x, w, y)) return true;
+#endif
+                                    if (quantize && !FastllmCudaDeepSeekV41QuantizeActivation(x, local(q))) return false;
+                                    return FastllmCudaBFloat16MatMulFP8E4M3(quantize ? local(q) : x,
+                                        w, bias, y, rows, w.dims[1], w.dims[0]);
+                                };
+                                const bool ready = ws->ffnInputQuantizedReady;
+                                AssertInFastLLM(linear(local(ready ? q : ffnInput), gate, g, !ready) &&
+                                    FastllmCudaDeepSeekV41SharedSwigluQuantized(g, swiglu_limit, act) &&
+                                    linear(act, down, out, false), "TP shared expert projection failed.");
+                            }
+                        }), "TP shared expert dispatch failed.");
+                        return;
+                    }
+                }
+#endif
                 auto placement = [&] {
                     std::string main = SelectDeviceFromMap(deviceMap, layer + 1, block_cnt);
                     if (main.empty()) main = V41Executor().GetFirstDeviceType();
@@ -7759,14 +8206,26 @@ namespace fastllm {
         }
         RunForwardGraphSegment(f, body, kV41GraphSegmentsPerLayer * layer + 3, hasSharedExpertOut,
             [&](DeepSeekV41GraphSegmentMeta &meta) {
+                meta.sharedSource = standaloneOwner;
                 meta.sharedExpertPartition = ws->sharedExpertPartition;
             }, [&](const DeepSeekV41GraphSegmentMeta &meta) {
                 // A standalone shared graph can feed an eager routed backend.
                 // Its partial output must retain the matching joint reduction.
+                standaloneOwner = meta.sharedSource;
                 ws->sharedExpertPartition = meta.sharedExpertPartition;
                 if (ws->sharedExpertPartition == V41SharedExpertPartition::Intermediate)
                     ws->ffnOut.Reshape(ffnInput.dims);
             });
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Outside the segment: full graphs consume the two producers at
+        // the existing peer barrier and need no second collective.
+        if (standaloneOwner >= 0) {
+            AssertInFastLLM(MultiCudaRunDeviceCallbacks(f.tpDevices, [&](int, int device) {
+                auto &out = *sharedExpertOut.multiDeviceDatas.at(device);
+                FastllmNcclBroadcastFrom(out.cudaData, out.cudaData, out.Count(0), BFLOAT16, standaloneOwner, device);
+            }), "TP shared result broadcast failed.");
+        }
+#endif
     }
     DeepSeekV41MoeContext DeepSeekV41Model::MakeForwardMoeContext(ForwardWorkspace &f, int layer) {
         auto &inputSegments = f.inputSegments;
@@ -7961,7 +8420,40 @@ namespace fastllm {
         auto &dumpDebug = f.dumpDebug;
         auto &preMixPtr = f.preMixPtr;
         const auto &segments = boundedPrefill ? tailSegments : inputSegments;
-            if (ws != &localWorkspace || tp || dumpDebug || seqlen <= window_size) return;
+            if (ws != &localWorkspace || dumpDebug || seqlen <= window_size) return;
+            if (tp) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                if (executionMode != ExecutionMode::Hybrid || f.tpDevices.size() != 2 ||
+                    !f.single || maxBatch != 1 || !boundedPrefill || f.graphActive ||
+                    f.dsparkVerify || f.pipeline || f.prefill || v41AttentionParallel ||
+                    v41AttentionRankRuntime || seqlen < 24576) return;
+                // Each ordered TP dispatch joins its consumers back to the
+                // corresponding caller stream. Release only owned per-rank
+                // intermediates, never borrowed slots or root aliases.
+                CudaDeviceScope restore;
+                for (auto *data : tensors) {
+                    if (data == preMixPtr || data->isFake || data->cudaData || data->cpuData ||
+                        !data->multiDeviceData || data->multiDeviceDatas.size() != 2) continue;
+                    bool owned = true;
+                    for (auto &[device, t] : data->multiDeviceDatas)
+                        if (!t || !t->cudaData || t->isFake || t->cudaWorkspace ||
+                            t->directMemory || t->cudaDataBorrowed || t->GetBytes() < (32ull << 20))
+                            owned = false;
+                    if (!owned) continue;
+                    for (auto &[device, t] : data->multiDeviceDatas) {
+                        FastllmCudaSetDevice(device);
+                        if (FastllmCudaFreeAfterCurrentThreadStream(t->cudaData)) t->cudaData = nullptr;
+                        else FastllmCudaSyncDevice(device);
+                    }
+                    V41ResetMultiDevice(*data);
+                    data->FreeSpace();
+                    data->expansionDims.clear();
+                    data->dims.clear();
+                    data->strides.clear();
+                }
+#endif
+                return;
+            }
             for (Data *data : tensors) {
                 if (data->isFake || data == preMixPtr) continue;
 #ifdef USE_CUDA
@@ -8171,7 +8663,38 @@ namespace fastllm {
                 fflush(stdout);
             }
         }
-        if (cudaWarmup && GetFastllmEnv().cudaGraph && v41MoeCudaGraphCompatible) {
+        if (cudaWarmup) WarmUpGraphs();
+#endif
+        this->kvCacheId = 0;
+        // 占位 KV 不反映真实占用；按模型几何估算每个 token 的长期缓存字节数
+        // （压缩 KV + indexer key；滑窗缓存长度固定，不计入），
+        // 折算成 kvCacheDataType 的元素数供调度器估算上下文预算。
+        const long long bytesPerToken = std::max(1LL, KVCacheBytesPerToken());
+        // 调度器算的是 GetDataBytes(kvCacheDataType, 1, elementsInKVCachePerToken)，这里反解元素数
+        if (this->kvCacheDataType == DataType::FP4_E2M1) {
+            elementsInKVCachePerToken = ((bytesPerToken + 8) / 9) * 16;      // 每 16 个元素 9 字节
+        } else if (this->kvCacheDataType == DataType::FP8_E4M3) {
+            elementsInKVCachePerToken = bytesPerToken;
+        } else {
+            long long unitBytes = std::max(1LL, (long long)GetDataBytes(this->kvCacheDataType, 1, 1));
+            elementsInKVCachePerToken = (bytesPerToken + unitBytes - 1) / unitBytes;
+        }
+        elementsInKVCachePerToken = std::max(1LL, elementsInKVCachePerToken);
+        printf("finish.\n");
+    }
+
+    int DeepSeekV41Model::FullGraphCount() {
+        int count = 0;
+        for (auto &slot : v41CudaGraphSlots) if (slot.second) {
+            auto state = V41GetCudaGraphState(slot.second);
+            if (state->captured && !state->disabled && state->fullDecode) ++count;
+        }
+        return count;
+    }
+
+    void DeepSeekV41Model::WarmUpGraphs() {
+#ifdef USE_CUDA
+        if (GetFastllmEnv().cudaGraph && v41MoeCudaGraphCompatible) {
             // Capture common decode sizes before accepting requests. Unknown
             // batch sizes and invalidated graphs fall back to eager execution.
             std::vector<int> batches;
@@ -8305,22 +8828,6 @@ namespace fastllm {
             v41CudaGraphWarmingUp = false;
         }
 #endif
-        this->kvCacheId = 0;
-        // 占位 KV 不反映真实占用；按模型几何估算每个 token 的长期缓存字节数
-        // （压缩 KV + indexer key；滑窗缓存长度固定，不计入），
-        // 折算成 kvCacheDataType 的元素数供调度器估算上下文预算。
-        const long long bytesPerToken = std::max(1LL, KVCacheBytesPerToken());
-        // 调度器算的是 GetDataBytes(kvCacheDataType, 1, elementsInKVCachePerToken)，这里反解元素数
-        if (this->kvCacheDataType == DataType::FP4_E2M1) {
-            elementsInKVCachePerToken = ((bytesPerToken + 8) / 9) * 16;      // 每 16 个元素 9 字节
-        } else if (this->kvCacheDataType == DataType::FP8_E4M3) {
-            elementsInKVCachePerToken = bytesPerToken;
-        } else {
-            long long unitBytes = std::max(1LL, (long long)GetDataBytes(this->kvCacheDataType, 1, 1));
-            elementsInKVCachePerToken = (bytesPerToken + unitBytes - 1) / unitBytes;
-        }
-        elementsInKVCachePerToken = std::max(1LL, elementsInKVCachePerToken);
-        printf("finish.\n");
     }
 
     // 每个 token 的长期 KV 缓存字节数（压缩 KV + indexer key，按 kv_source 层与 compress_ratio 累加）

@@ -17,6 +17,7 @@
 
 namespace dsv41 {
 int loadThreads = 24;
+bool mapEngram = false;
 namespace {
 std::atomic<uint64_t> rounds{0}, draft{0}, hits{0};
 std::atomic<uint64_t> steps{0}, targetNs{0}, draftNs{0};

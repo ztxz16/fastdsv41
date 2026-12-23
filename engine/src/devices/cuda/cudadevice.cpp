@@ -3182,6 +3182,14 @@ namespace fastllm {
         Data &output = *(datas.find("output")->second);
         int groups = intParams.find("groups") != intParams.end() ? intParams.find("groups")->second : 1;
         int oRank = intParams.find("oRank") != intParams.end() ? intParams.find("oRank")->second : 1;
+#ifndef USE_ROCM
+        // The V4.1 inverse-rotary producer has already applied the activation
+        // quantizer. Consume the checkpoint shard directly instead of
+        // requantizing its input or caching expanded weights for each shape.
+        if (weight.dataType == FP8_E4M3 && weight.blockK == 32 && weight.blockM == 32 &&
+            weight.name.find(".attn.wo_a.weight") != std::string::npos &&
+            FastllmCudaDeepSeekV41CompactWoA(input, weight, groups, oRank, output)) return;
+#endif
         if (weight.dataType == DATA_GGUF_FORMAT) {
             if (FastllmCudaGGUFGroupedGemv(input, weight, groups, oRank, output)) return;
             const int tokens = input.dims[0] * input.dims[1];
@@ -4863,10 +4871,11 @@ namespace fastllm {
                weight.dataType == DataType::NVFP4_BLOCK_32_E8M0;
     }
 
-    void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
+    void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
         Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts, bool isCrossSwiglu,
         MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
-        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission) {
+        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission,
+        const std::vector<std::vector<std::pair<int, float>>> *preparedTasks) {
         const bool deepSeekV41Mode = deepSeekV4Mode && activationQuantBlock == 32;
         int curDeviceId = FastllmCudaGetDevice();
         CudaMergeMoeFromCpuWorkspace &workspace =
@@ -4957,17 +4966,10 @@ namespace fastllm {
         int n = index.dims[0];
         int topk = index.dims[1];
         
-        // 计算最大专家数量
-        int maxExpert = 0;
-        for (int i = 0; i < n; i++) {
-            for (int j = 0; j < topk; j++) {
-                int expertIdx = indexData[i * topk + j];
-                if (expertIdx > maxExpert) {
-                    maxExpert = expertIdx;
-                }
-            }
-        }
-        int m = maxExpert + 1; // 专家数量
+        // NUMA partitions the complete route list before dispatch. The
+        // workers consume it read-only until the layer join.
+        const int m = preparedTasks ? int(preparedTasks->size()) - 1 :
+            (n > 0 && topk > 0 ? *std::max_element(indexData, indexData + size_t(n) * topk) + 1 : 1);
 
 #ifndef USE_ROCM
         // The host adapter checks the quantized formats, activation layout and
@@ -4983,16 +4985,18 @@ namespace fastllm {
         }
 #endif
         
-        std::vector <std::vector <std::pair <int, float> > > expertTasks; // expertTasks[i]代表专家i的task, expertTasks[i][j] = (第j个任务对应的行数， 权重)
-        expertTasks.resize(m + 1);
-        for (int b = 0; b < batch; b++) {
-            if (weights[0]) expertTasks[0].push_back(std::make_pair(b, sharedScale));
-            for (int j = 0; j < topk; j++) {
-                int expertIdx = indexData[b * topk + j];
-                float value = scoreData[b * topk + j];
-                expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
+        std::vector<std::vector<std::pair<int, float>>> localTasks;
+        if (!preparedTasks) {
+            localTasks.resize(m + 1);
+            for (int b = 0; b < batch; ++b) {
+                if (weights[0]) localTasks[0].emplace_back(b, sharedScale);
+                for (int j = 0; j < topk; ++j) {
+                    int idx = b * topk + j;
+                    localTasks[indexData[idx] + 1].emplace_back(b, scoreData[idx]);
+                }
             }
         }
+        const auto &expertTasks = preparedTasks ? *preparedTasks : localTasks;
 
         // Cache transport is shared across model families. Numerical semantics
         // remain in the existing projection/activation/reduction code below.
@@ -5312,7 +5316,18 @@ namespace fastllm {
                 order.push_back(i);
                 rows += expertTasks[i].size();
             }
+        } else if (depth > 1 && deepSeekV41Mode && cachedPrefill && firstExpert > 0 &&
+                   weights[2 * firstExpert]->dataType == NVFP4_BLOCK_32_E8M0) {
+            // In-place accumulation must retain the original expert order.
+            for (int i = firstExpert; i >= 0; i = findNextValidExpert(i)) order.push_back(i);
         }
+#endif
+        bool ring = false;
+#ifndef USE_ROCM
+        // Keep one slot per in-flight upload. A copy cannot overwrite its
+        // preceding reader until both projection and cache store complete.
+        ring = cachedPrefill && curDeviceId >= 0 && depth > 1 &&
+               prefillCache.BindUploadRing(order, depth + 1);
 #endif
         // GGUF projection scratch may be recycled as an upload destination
         // while its final kernel is still queued on the compute stream.
@@ -5462,13 +5477,13 @@ namespace fastllm {
             if (cachedPrefill) prefillCache.Store(i - 1);
 #endif
             FastllmCudaEventRecordCurrentThread(slot.done);
-            if (cur - head >= depth) retire();
+            if (!ring && cur - head >= depth) retire();
             if (next >= 0) {
-                if (ggufUpload) FastllmCudaStreamWaitEvent(copyStream, slot.done);
+                if (ring || ggufUpload) FastllmCudaStreamWaitEvent(copyStream, slot.done);
                 submit();
             }
         }
-        while (head < tail) retire();
+        if (!ring) while (head < tail) retire();
 #ifndef USE_ROCM
         if (packed) {
             FastllmCudaHybridReduceExperts(packed, (float *)floatOutput.cudaData, routes, batch, cols, topk);
@@ -5496,6 +5511,15 @@ namespace fastllm {
         }
 
         input.FreeCudaTemporary({}, false);
+    }
+
+    void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
+        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts, bool isCrossSwiglu,
+        MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
+        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission) {
+        DoCudaMergeMOEFromCPU(input, output, index, score, w1, w2, w3, weights, biass,
+            sharedScale, setZero, experts, isCrossSwiglu, gateType, deepSeekV4Mode,
+            swigluLimit, activationQuantBlock, quantizeSharedExpert, cacheAdmission, nullptr);
     }
 
     void DoCudaKimiK3RoutedExpertsFromCPU(

@@ -18,7 +18,7 @@ bool FastllmCudaSm70HybridPrefill(const fastllm::Data &input, const fastllm::Dat
 // payload slots. Addresses and graph mapping tables remain stable. Call only
 // between complete decode steps; release all scratch before the next decode.
 std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
-    fastllm::Data **weights, int weightsBatch, size_t bytes);
+    fastllm::Data **weights, int weightsBatch, size_t bytes, int serializedRanks = 1);
 std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaGetMoeWorkspace(const fastllm::Data *gate);
 
 // Shared weight transport for host-expert prefill. The caller retains its
@@ -39,6 +39,7 @@ public:
     bool TryFp8Batch(const fastllm::Data &input, fastllm::Data &output, int topk,
             const std::vector<std::vector<std::pair<int, float>>> &tasks,
             const std::unordered_set<int> &selected);
+    bool BindUploadRing(const std::vector<int> &order, int slots);
     void Upload(int slot, void *stream = nullptr);
     void Release(int slot);
     void Store(int expert);

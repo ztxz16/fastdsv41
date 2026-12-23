@@ -15,5 +15,8 @@ void *moeStaging(size_t n);
 bool isMoeStaging(const void *p);
 bool moeCopy(void *dst,const void *src,size_t bytes,void *stream,bool upload);
 void reserveTransfers(size_t outputBytes,int ranks);
+// Mapped mailboxes for graph construction. Uses the pre-reserved mapped
+// host arena on graph rebuild after seal. Release via FastllmCudaHostFree.
+void *mappedHost(size_t bytes);
 void reserveDevice(int rank, size_t bytes);
 }

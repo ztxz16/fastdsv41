@@ -1,5 +1,6 @@
 #include "utils/decode_graph.h"
 #include "dsv41_capture.h"
+#include "dsv41_memory.h"
 #include "devices/verify_plan.h"
 #pragma once
 
@@ -177,21 +178,20 @@ __global__ void ReduceNativeScoredMailbox(const float *cpu, const float *residen
     const int row = blockIdx.y, base = row * topk;
     cpu += size_t(base) * hidden; resident += size_t(base) * hidden; staged += size_t(base) * hidden;
     residentSlots += base; gpu += base; indices += base; output += size_t(row) * hidden;
-    __shared__ int order[16];
+    // EXL3 keeps the original route order on device. Resolve the source
+    // once per CTA, not once per warp via the host-mapped mailbox.
+    __shared__ const float *ordered[16];
     if(threadIdx.x<topk) {
         const int r=threadIdx.x; int rank=0;
         for(int j=0;j<topk;++j) rank+=indices[j]<indices[r] || (indices[j]==indices[r] && j<r);
-        order[rank]=r;
+        const float *source=gpu[r]<0?cpu:residentSlots[r]>=0?resident:staged;
+        ordered[rank]=source+size_t(r)*hidden;
     }
     __syncthreads();
     const int c=blockIdx.x*blockDim.x+threadIdx.x;
     if(c>=hidden) return;
     float sum=0;
-    for(int at=0;at<topk;++at) {
-        const int r=order[at];
-        const float *source=gpu[r]<0?cpu:residentSlots[r]>=0?resident:staged;
-        sum=__fadd_rn(sum,source[size_t(r)*hidden+c]);
-    }
+    for(int at=0;at<topk;++at) sum=__fadd_rn(sum,ordered[at][c]);
     output[c]=__float2bfloat16_rn(sum);
 }
 
@@ -221,7 +221,18 @@ __global__ void PublishNativeBatchMoe(NativeMoeControl *box, uint16_t *hostInput
         const uint16_t *input, const int32_t *indices, const float *scores,
         const int32_t *keys, const int32_t *slotKeys, int32_t *slots, int32_t *routeMap,
         unsigned long long *hits, unsigned long long *misses,
-        int base, int experts, int hidden, int rows, int topk, int tileRows = 8, bool sorted = true) {
+        int base, int experts, int hidden, int rows, int topk, int tileRows, bool sorted, uint8_t *packed) {
+    // CTA 0 publishes only the BF16 host payload and the route metadata.
+    // Independent CTAs pack the GPU operand while the host writes drain.
+    // The CPU never reads packed; GPU consumers wait for this whole node.
+    if (blockIdx.x) {
+        const int col = int(blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        if (col < rows * hidden) {
+            const float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(input)[col]);
+            dsv41::storeMX(packed + size_t(col / hidden) * 2 * hidden, hidden, col % hidden, x);
+        }
+        return;
+    }
     // Coalesce writes to the mapped BF16 input before the CTA publication barrier.
     const size_t elements = size_t(rows) * hidden;
     if (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(hostInput)) & 15u) == 0 &&
@@ -246,10 +257,42 @@ __global__ void PublishNativeBatchMoe(NativeMoeControl *box, uint16_t *hostInput
     if (!threadIdx.x) atomicExch_system(&box->published, 1u);
 }
 __global__ void ReadNativeBatchPlan(const NativeMoeControl *box, const int32_t *indices,
-        int32_t *staged, int32_t *gpu, int rows, int topk, bool sorted = true, int tileRows = 8) {
+        int32_t *staged, int32_t *gpu, int rows, int topk, bool sorted, int tileRows, int *uploads) {
+    // Read the mapped upload list once, not from every refill CTA.
+    // Record slots are shared by all routes of the same missed expert.
+    if (uploads) {
+        const int count = box->stagedCount;
+        if (!threadIdx.x) uploads[2 * kMaxTopK] = count;
+        if (threadIdx.x < count) {
+            uploads[threadIdx.x] = box->stagedExperts[threadIdx.x];
+            uploads[kMaxTopK + threadIdx.x] = box->stagedSlots[threadIdx.x];
+        }
+    }
     for (int r = threadIdx.x; r < rows * topk; r += blockDim.x) {
         staged[sorted ? NativeBatchRouteRank(indices, r, rows, topk, tileRows) : r] = box->staged()[r];
         gpu[r] = box->gpu()[r];
+    }
+}
+
+// EXL3 consumes unsorted slots. Publish the selected upload list to device
+// memory once, instead of every refill CTA fetching it across PCIe. In the
+// usual empty case only one host word (stagedCount) is needed.
+__global__ void ReadExl3Plan(const NativeMoeControl *box, const int32_t *indices, int32_t *slots, int routes) {
+    const int count = box->stagedCount;
+    const int tid = threadIdx.x;
+    int *uploads = slots + 3 * routes;
+    if (!tid) uploads[2 * kMaxTopK] = count;
+    if (tid < count) {
+        uploads[tid] = box->stagedExperts[tid];
+        uploads[kMaxTopK + tid] = box->stagedSlots[tid];
+    }
+    // Same layout as box->staged(), using the graph's route count to
+    // avoid a dependent PCIe read of box->routes.
+    const int32_t *stagedRoutes = box->ids() + 2 * routes;
+    for (int r = tid; r < routes; r += blockDim.x) {
+        const int staged = count ? stagedRoutes[r] : -1;
+        slots[routes + r] = staged;
+        slots[2 * routes + r] = slots[r] >= 0 || staged >= 0 ? indices[r] : -1;
     }
 }
 
@@ -383,16 +426,20 @@ struct NativeMoeMailbox {
             if (exec) cudaGraphExecDestroy(exec);
             if (finishExec) cudaGraphExecDestroy(finishExec);
             for (auto e : {begin, residentDone, stagedBegin, done, completed, uploadBegin, uploadDone}) if (e) cudaEventDestroy(e);
-            cudaFreeHost(host); cudaFreeHost(hostData); cudaFree(slots); cudaFree(routeMap);
+            FastllmCudaHostFreeSafe(host); FastllmCudaHostFreeSafe(hostData); cudaFree(slots); cudaFree(routeMap);
         }
         bool Init(const OffloadLayout &layout, int selected, int device, int inputRows = 1, std::shared_ptr<ComputeScratch> shared = {}) {
             standard = !layout.deepSeekV41 && !layout.glm5;
             hidden = layout.hidden; topk = selected; rows = inputRows; routes = rows * topk;
-            if (cudaHostAlloc(&host, sizeof(*host) + size_t(routes) * 6 * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess ||
-                cudaHostAlloc(&hostData, (routes + rows) * hidden * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
+            const bool devicePlan = !standard && (layout.weightType == fastllm::EXL3 ||
+                (layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0));
+            const int uploadWords = devicePlan ? 2 * kMaxTopK + 1 : 0;
+            const int slotWords = rows > 1 ? 3 * routes + uploadWords : 5 * routes + 1;
+            host = static_cast<NativeMoeControl *>(dsv41::mappedHost(sizeof(*host) + size_t(routes) * 6 * sizeof(int32_t)));
+            hostData = static_cast<float *>(dsv41::mappedHost(size_t(routes + rows) * hidden * sizeof(float)));
+            if (!host || !hostData || cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer(&mappedData, hostData, 0) != cudaSuccess ||
-                cudaMalloc(&slots, (rows > 1 ? 3 * routes : 5 * routes + 1) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&slots, slotWords * sizeof(int32_t)) != cudaSuccess ||
                 (!standard && rows > 1 && cudaMalloc(&routeMap, routes * sizeof(int32_t)) != cudaSuccess)) return false;
             new (host) NativeMoeControl{};
             host->routes = routes;
@@ -476,6 +523,10 @@ struct NativeMoeMailbox {
         return w.mixedMma && !group.exchange;
     }
 
+    bool CompressedBatch(const Layer &w) const {
+        return group.LayerLayout(w.table).weightType == fastllm::EXL3 && !group.exchange;
+    }
+
     void Observe(Layer &w, bool synchronize = true) {
         if (!w.pending) return;
         if (synchronize) checkCudaErrors("Native mailbox completion", cudaEventSynchronize(w.completed));
@@ -490,7 +541,7 @@ struct NativeMoeMailbox {
                 w.fullGraph ? w.uploadDone : copy->copyDone));
             w.cost.copiedExpert.Observe(ms * 1000 / w.staged);
             checkCudaErrors("Native staged timing", cudaEventElapsedTime(&ms, w.fullGraph ? w.uploadDone : w.stagedBegin, w.done));
-            const int units = w.rows == 1 || GroupedCosts(w) ? w.staged : w.stagedRoutes;
+            const int units = w.rows == 1 || GroupedCosts(w) || CompressedBatch(w) ? w.staged : w.stagedRoutes;
             w.cost.stagedExpert.Observe(ms * 1000 / units);
         }
         w.pending = false;
@@ -715,6 +766,10 @@ struct NativeMoeMailbox {
         const bool probe = w.fullGraph ? w.probe.Due(w.cost.calls, w.table, w.timed) : w.cost.PeriodicProbe();
         const bool grouped = GroupedCosts(w);
         fastllm::VerifyPlan plan{box.staged(), box.gpu(), box.stagedExperts, box.stagedSlots};
+        using Upload = fastllm::VerifyPlan::Upload;
+        if (CompressedBatch(w)) plan.upload = Upload::BatchExperts;
+        else if (layout.deepSeekV41 && layout.weightType == fastllm::DATA_GGUF_FORMAT && !group.exchange)
+            plan.upload = Upload::BatchRoutes;
         if (!fastllm::PlanVerification(w.cost, grouped, probe, layout.experts, w.routes,
                                        box.ids(), box.resident(), plan))
             fastllm::ErrorInFastLLM("Native verifier mailbox invalid expert ID.");
@@ -749,7 +804,9 @@ struct NativeMoeMailbox {
                 box.ids(), box.gpu(), box.scores(), w.topk, w.modelLayer, layout.swigluLimit,
                 true, 32, {}, nullptr, group.cpuDecodeReady);
             const int units = grouped ? plan.misses - w.staged : cpuRoutes;
-            w.cost.cpuExpert.Observe((HybridNowUs() - begin) / units);
+            const double elapsed = HybridNowUs() - begin;
+            if (plan.upload != Upload::Pipelined && cpuRoutes < int(w.cost.decodeCpu.size())) w.cost.ObserveDecodeCpu(cpuRoutes, elapsed);
+            else w.cost.cpuExpert.Observe(elapsed / units);
         }
         ++w.cost.calls;
         const uint64_t d[8] = {1, uint64_t(activeRoutes), uint64_t(w.hits), uint64_t(activeRoutes-w.hits),
@@ -915,7 +972,7 @@ struct NativeMoeMailbox {
                 resident ? w.owner->cache.slotOffsets : nullptr, layout.recordStride, layout.downOffset,
                 layout.inter, layout.gateBlockK, layout.downBlockK, scores, w.topk, layout.swigluLimit,
                 w.compute->partial + (resident ? 0 : size_t(w.routes) * w.hidden),
-                resident ? 0 : 1, w.routeMap, w.routes), "EXL3 graph expert compute failed");
+                resident ? 0 : 1, w.routeMap, w.routes, w.rows > 1), "EXL3 graph expert compute failed");
             return;
         }
         // The single-row mailbox has no route map. Keep native Blackwell
@@ -1077,12 +1134,15 @@ struct NativeMoeMailbox {
         }
         if (!fastllm::GraphCaptureScope::Allowed() || cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return nullptr;
         bool ok = [&] {
+            const bool packOnPublish = w.mixedMma && w.rows <= 8 && w.hidden % 256 == 0;
+            const int blocks = 1 + (packOnPublish ? w.rows * w.hidden / 256 : 0);
             if (w.standard) { if (!PublishStandard(w, layout, input, index, score)) return false; }
-            else if (w.rows > 1) PublishNativeBatchMoe<<<1, 256, 0, cudaStreamPerThread>>>(w.mapped,
+            else if (w.rows > 1) PublishNativeBatchMoe<<<blocks, 256, 0, cudaStreamPerThread>>>(w.mapped,
                 reinterpret_cast<uint16_t *>(w.mappedData), static_cast<const uint16_t *>(input.cudaData),
                 static_cast<const int32_t *>(index.cudaData), static_cast<const float *>(score.cudaData),
                 cache.keyToSlot, cache.slotKeys, w.slots, w.routeMap, cache.hitCount, cache.totalMissCount,
-                table * layout.experts, layout.experts, w.hidden, w.rows, topk, NativeBatchTileRows(layout, w.rows), NativeBatchSortRoutes(layout));
+                table * layout.experts, layout.experts, w.hidden, w.rows, topk, NativeBatchTileRows(layout, w.rows), NativeBatchSortRoutes(layout),
+                packOnPublish ? static_cast<uint8_t *>(w.compute->quantized.cudaData) : nullptr);
             else PublishNativeMoe<<<1, w.hidden >= 4096 ? 512 : 256, 0, cudaStreamPerThread>>>(w.mapped, w.mappedData,
                 static_cast<const __nv_bfloat16 *>(input.cudaData), static_cast<const int32_t *>(index.cudaData),
                 static_cast<const float *>(score.cudaData), cache.keyToSlot, cache.slotKeys, w.slots,
@@ -1099,7 +1159,7 @@ struct NativeMoeMailbox {
                 (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess ||
                  cudaGraphAddChildGraphNode(&shared, graph, nullptr, 0, sharedGraph) != cudaSuccess)) return false;
             if (w.mixedMma) {
-                if (!dsv41::packInput(input.cudaData, w.compute->quantized.cudaData, w.rows, w.hidden))
+                if (!packOnPublish && !dsv41::packInput(input.cudaData, w.compute->quantized.cudaData, w.rows, w.hidden))
                     return false;
             } else if (!w.standard && !PrepareCacheInput(layout, input, w.compute->quantized)) return false;
             if (cudaEventRecordWithFlags(w.begin, cudaStreamPerThread, cudaEventRecordExternal) != cudaSuccess) return false;
@@ -1114,16 +1174,24 @@ struct NativeMoeMailbox {
             if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess) return false;
             std::vector<cudaGraphNode_t> fork(deps, deps + count);
             std::vector<cudaGraphNode_t> residentFork = fork;
-            // Resolve the small batch plan before forking the two GPU paths.
-            // Otherwise the plan reader itself can queue behind resident CTA
-            // waves, leaving the entire copy branch on the completion tail.
+            // EXL3 uses unsorted slots and separate workspaces. Its resident
+            // branch can start as soon as the activation is ready. Keep the
+            // plan ahead of resident CTA waves for the other layouts.
+            const bool exlPlan = w.rows > 1 && !w.standard && !group.exchange &&
+                layout.weightType == fastllm::EXL3 && !NativeBatchSortRoutes(layout);
             if (w.rows > 1) {
                 WaitNativeMoe<<<1, 1, 0, cudaStreamPerThread>>>(&w.mapped->planned);
-                ReadNativeBatchPlan<<<1, 256, 0, cudaStreamPerThread>>>(w.mapped,
-                    static_cast<const int32_t *>(index.cudaData), w.slots + w.routes,
-                    w.slots + 2 * w.routes, w.rows, topk, !w.standard && NativeBatchSortRoutes(layout), NativeBatchTileRows(layout, w.rows));
-                if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess) return false;
-                residentFork.assign(deps, deps + count);
+                if (exlPlan) {
+                    ReadExl3Plan<<<1, 64, 0, cudaStreamPerThread>>>(w.mapped,
+                        static_cast<const int32_t *>(index.cudaData), w.slots, w.routes);
+                } else {
+                    ReadNativeBatchPlan<<<1, 256, 0, cudaStreamPerThread>>>(w.mapped,
+                        static_cast<const int32_t *>(index.cudaData), w.slots + w.routes,
+                        w.slots + 2 * w.routes, w.rows, topk, !w.standard && NativeBatchSortRoutes(layout),
+                        NativeBatchTileRows(layout, w.rows), w.mixedMma ? w.slots + 3 * w.routes : nullptr);
+                    if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess) return false;
+                    residentFork.assign(deps, deps + count);
+                }
             }
             if (cudaEventRecordWithFlags(w.uploadBegin, cudaStreamPerThread, cudaEventRecordExternal) != cudaSuccess) return false;
             // GPU reads the selected pinned records using device-side IDs.
@@ -1131,6 +1199,11 @@ struct NativeMoeMailbox {
             const int32_t *stagedExperts = w.rows > 1 ? w.mapped->stagedExperts : w.slots + 3 * topk;
             const int32_t *stagedSlots = w.rows > 1 ? w.mapped->stagedSlots : w.slots + 4 * topk;
             const int32_t *stagedCount = w.rows > 1 ? &w.mapped->stagedCount : w.slots + 5 * topk;
+            if (exlPlan || w.mixedMma) {
+                stagedExperts = w.slots + 3 * w.routes;
+                stagedSlots = stagedExperts + kMaxTopK;
+                stagedCount = stagedSlots + kMaxTopK;
+            }
             const int maxStaged = w.rows > 1 ? kMaxTopK : topk;
             if (cache.pageableSource) {
                 if (!cache.pageableSource->Copy(table, fullCopy->records, stagedExperts, stagedSlots,
@@ -1196,7 +1269,7 @@ struct NativeMoeMailbox {
             WaitNativeMoe<<<1, 1, 0, cudaStreamPerThread>>>(&w.mapped->computed);
             if (layout.weightType==fastllm::EXL3) ReduceNativeScoredMailbox<<<dim3((w.hidden+255)/256,w.rows),256,0,cudaStreamPerThread>>>(
                 w.mappedData+w.rows*w.hidden,w.compute->partial,w.compute->partial+size_t(w.routes)*w.hidden,
-                w.rows>1?w.mapped->resident():w.slots,w.slots+2*w.routes,static_cast<const int32_t *>(index.cudaData),
+                w.slots,w.slots+2*w.routes,static_cast<const int32_t *>(index.cudaData),
                 static_cast<__nv_bfloat16 *>(output.cudaData),w.hidden,topk);
             else if (w.standard) ReduceStandardMailbox<<<dim3((w.hidden+255)/256, w.rows), 256, 0, cudaStreamPerThread>>>(
                 w.mappedData + w.rows * w.hidden, w.compute->partial, w.compute->partial + w.routes * w.hidden,
@@ -1334,7 +1407,15 @@ struct NativeMoeMailbox {
         if (dsv41::capturing() && groups.size() == 1) {
             auto &owner = *groups.begin()->first;
             auto &w = *owner.fullLast;
-            if (w.mixedMma && !w.pure && w.rows == NativeBatchTileRows(owner.group.LayerLayout(w.table), w.rows)) {
+            if (w.rows > 1 && w.rows <= 8 && !w.pure && !owner.group.exchange &&
+                owner.group.LayerLayout(w.table).weightType == fastllm::EXL3) {
+                checkCudaErrors("EXL3 fixture completion", cudaStreamSynchronize(cudaStreamPerThread));
+                const auto &layout = owner.group.LayerLayout(w.table);
+                auto &box = *w.host;
+                dsv41::captureExl3(w.rows, w.hidden, layout.inter, w.topk, layout.swigluLimit,
+                    w.hostData, box.ids(), box.scores(), box.resident(), box.staged(),
+                    w.compute->partial, w.weights.data(), w.weights.size());
+            } else if (w.mixedMma && !w.pure && w.rows == NativeBatchTileRows(owner.group.LayerLayout(w.table), w.rows)) {
                 checkCudaErrors("Grouped fixture completion", cudaStreamSynchronize(cudaStreamPerThread));
                 auto &layout = owner.group.LayerLayout(w.table);
                 auto &box = *w.host;

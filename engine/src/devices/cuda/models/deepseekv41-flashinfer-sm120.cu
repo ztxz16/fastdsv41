@@ -13,6 +13,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include "fastllm-cuda.cuh" // Graph rebuilds must use the sealed CUDA reservation.
 
 namespace {
 using namespace flashinfer::sparse_mla_sm120;

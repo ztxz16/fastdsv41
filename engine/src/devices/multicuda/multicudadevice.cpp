@@ -4225,10 +4225,11 @@ namespace fastllm {
                                                std::shared_ptr<void> &workspace,
                                                MultiCudaDsparkMarkovRequest *markov, bool draftFp8) {
         if (markov) markov->completed = false;
+        const bool native = weight.dataType == DataType::BFLOAT16 && input.dataType == DataType::BFLOAT16;
         if (input.multiDeviceData || input.dataDevice != DataDevice::CUDA || !input.cudaData ||
             input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != weight.dims[1] ||
             (input.dataType != DataType::FLOAT32 && input.dataType != DataType::BFLOAT16) ||
-            (weight.dataType != DataType::FLOAT32 && weight.dataType != DataType::DATA_GGUF_FORMAT) ||
+            (!native && weight.dataType != DataType::FLOAT32 && weight.dataType != DataType::DATA_GGUF_FORMAT) ||
             MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_NCCL")) return false;
         std::vector<int> devices; std::map<int, int> ratios;
         FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
@@ -4271,15 +4272,15 @@ namespace fastllm {
             }
             // Remember an unsupported checkpoint in the same workspace so the
             // ordinary FP32 fallback does not retry a weight scan every token.
-            state->compact = compact;
-            if (!compact && weight.dataType != DataType::DATA_GGUF_FORMAT) state->type = DataType::FLOAT32;
+            state->compact = native || compact;
+            if (!state->compact && weight.dataType != DataType::DATA_GGUF_FORMAT) state->type = DataType::FLOAT32;
             for (size_t index = 0; index < devices.size(); ++index) {
                 const int device = devices[index];
                 auto &rank = state->ranks[index];
                 if (!compact) rank->compactWeight.FreeSpace();
                 allocate(rank->input, input.dims, device, state->type);
                 allocate(rank->output, {state->rows, weight.multiDeviceDatas.at(device)->dims[0]}, device);
-                if (!compact && state->type == DataType::BFLOAT16)
+                if (!state->compact && state->type == DataType::BFLOAT16)
                     allocate(rank->linearOutput, rank->output.dims, device, state->type);
                 allocate(rank->packet, {state->rows, state->width}, device);
                 allocate(rank->gathered, {(int)devices.size(), state->rows, state->width}, device);
@@ -4291,7 +4292,11 @@ namespace fastllm {
         }
         FastllmCudaSetDevice(root);
         if (state->type != input.dataType) return false;
-        auto markovState = markov ? PrepareDsparkMarkov(*state, *markov) : nullptr;
+        // A two-rank native projection can gather once into the existing
+        // root Markov chain instead of cloning both tables and synchronizing
+        // every chain step. Keep the fully distributed path for larger TP.
+        auto markovState = markov && !(native && devices.size() == 2) ?
+            PrepareDsparkMarkov(*state, *markov) : nullptr;
         FastllmCudaSetDevice(root);
         // DSpark replay waits on the root producer and joins every rank before q is read.
         // Eager execution only waits for the root worker, so it still needs the gather.
@@ -4313,11 +4318,11 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
                 // Approximation is requested only by the draft caller. Target
                 // verification retains the original compact BF16 projection.
-                if (draftFp8) projected = FastllmCudaTryFp8DraftHead(
+                if (draftFp8 && !native) projected = FastllmCudaTryFp8DraftHead(
                     rank.input, rank.compactWeight, rank.output);
 #endif
                 AssertInFastLLM(projected || FastllmCudaBFloat16LinearFloat32(
-                    rank.input, rank.compactWeight, rank.output),
+                    rank.input, native ? localWeight : rank.compactWeight, rank.output),
                     "MultiCuda BF16 projection with FP32 output failed.");
             } else if (state->type == DataType::BFLOAT16) {
                 // Preserve the ordinary GGUF linear's activation/output dtype
@@ -6191,8 +6196,13 @@ namespace fastllm {
 
     static bool TryV41QuantizedShards(const std::vector<int> &devices, Data &input, Data &weight, Data &output) {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
+        const bool prefill = input.Count(0) / input.dims.back() >= 1024;
         for (int device : devices) {
             const auto &w = *weight.multiDeviceDatas.at(device);
+            if (prefill) {
+                if (w.dims.size() != 2 || w.blockM != 32 || w.dims[1] % 128 || w.dims[0] % 128) return false;
+                continue;
+            }
             if (w.dims.size() != 2 || w.dims[0] < 4096 || w.dims[1] < 1024 || w.dims[1] > 1280 ||
                 w.dims[1] % 128 || w.blockM != 32 || w.blockK != 32 || w.IsRepacked) return false;
         }
@@ -6362,8 +6372,9 @@ namespace fastllm {
         if (!input.multiDeviceData || weight.dataType != FP8_E4M3 || input.dataType != BFLOAT16 ||
             input.dims.empty() || input.dims.back() <= 0) return false;
         const auto rows = input.Count(0) / input.dims.back();
-        if (rows < 2 || rows > 64 ||
-            (rows > 8 && (rows < 16 || weight.tpLinearType != TP_LINEAR_COLUMN))) return false;
+        if (rows >= 1024 && input.multiDeviceDatas.size() != 2) return false;
+        if (rows < 1024 && (rows < 2 || rows > 64 ||
+            (rows > 8 && (rows < 16 || weight.tpLinearType != TP_LINEAR_COLUMN)))) return false;
         if (weight.tpLinearType == TP_LINEAR_ROW && input.IsTensorParallelReplicated())
             return RunMultiCudaRowLinear(input, weight, *GetEmptyData(), output, true);
         if (weight.tpLinearType == TP_LINEAR_COLUMN && input.IsTensorParallelSharded())
@@ -6437,6 +6448,14 @@ namespace fastllm {
                 reinterpret_cast<uintptr_t>(local->cudaData) % 16 != 0) return false;
             devices.push_back(entry.first);
         }
+#ifndef USE_ROCM
+        // Two BF16 operands require only one rounded addition. There is no
+        // intermediate partial sum, unlike an N-way BF16 reduction. Keep the
+        // small/captured path and the N-way FP32 accumulation unchanged.
+        if (devices.size() == 2 && count >= 8 * 1024 * 1024 &&
+            !FastllmCudaGraphIsCapturingFast() && FastllmInitNccl(devices))
+            return MultiCudaReduceReplicated(data);
+#endif
         if (TryLargeBf16ReduceGather(data, devices, count)) {
             SyncReplicatedRootMetaFromDevice0(data, devices);
             return true;

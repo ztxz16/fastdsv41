@@ -129,8 +129,34 @@ namespace fastllm {
                         ".ffn.experts.0.gateup.weight", std::max(0, block_cnt - v41DsparkLayers + stage))),
                         "resident draft requires all host draft stages to support the native expert cache");
             }
-            const bool fullDraft = draftPlacement == DraftPlacement::Resident && draftBytes;
             const bool automaticDraft = draftPlacement == DraftPlacement::Auto;
+            const auto draftType = draftBytes ? draftWeights[0][2]->dataType : DATA_AUTO_SOURCE;
+            // The draft has its own cache group. A mixed GGUF trunk does
+            // not need to match its native block32 draft's storage.
+            const bool external = weight.dicts.count("dspark_external_gguf");
+            bool compatible = weights[0][2]->dataType == draftType;
+            if (external) {
+                compatible = supported && maxBatch == 1 && draftType == NVFP4_BLOCK_32_E8M0;
+                for (const auto &table : draftWeights)
+                    for (size_t i = 2; compatible && i < table.size(); ++i)
+                        compatible = table[i] && table[i]->dataType == draftType;
+            }
+            // The native cache also has an Ampere/Ada path. An external
+            // block32 draft does not need the SM120 projection kernels.
+            const int arch = automaticDraft && draftBytes && (!tp || external) ? FastllmCudaRuntimeArch() : 0;
+            const bool nativeDraft = draftType == NVFP4_BLOCK_32_E8M0 &&
+                (arch == 120 || (external && arch >= 80 && arch < 90));
+            // An imported block32 draft is separate from the mixed GGUF
+            // target. DSpark executes on the root, so charge only that rank.
+            // Leave the proportional fallback for small or incompatible maps.
+            bool fullDraft = draftPlacement == DraftPlacement::Resident && draftBytes;
+            if (automaticDraft && external && compatible && nativeDraft && tp &&
+                tpOwners.size() > 1 && tpOwners == v41DsparkTpDevices &&
+                std::is_sorted(tpOwners.begin(), tpOwners.end())) {
+                const uint64_t limit = GetMoeCudaCacheDeviceBytes(tpOwners.front()) / 3;
+                const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
+                fullDraft = record && draftBytes <= limit && record <= limit - draftBytes;
+            }
             std::map<int, uint64_t> mainBudgets, draftBudgets;
             int draftDevice = -1;
             if (fullDraft) {
@@ -171,18 +197,31 @@ namespace fastllm {
                 printf("[Fastllm] DSpark full GPU residency: device %d, %.3f GiB reserved within the expert cache budget.\n",
                     draftDevice, reserve / double(1ULL << 30));
             }
-            // On a single GPU, a small native draft group can fit completely
-            // inside the existing expert budget. Avoid recurrent CPU misses
-            // without increasing the model's total cache allocation.
-            if (automaticDraft && !tp && FastllmCudaGetDeviceCount() == 1 && FastllmCudaRuntimeArch() == 120 && draftBytes &&
-                weights[0][2]->dataType == NVFP4_BLOCK_32_E8M0 &&
-                !draftWeights.empty() && draftWeights[0][2]->dataType == NVFP4_BLOCK_32_E8M0) {
+            if (automaticDraft && !tp && FastllmCudaGetDeviceCount() == 1 && draftBytes && compatible &&
+                (draftType == EXL3 || nativeDraft)) {
                 const uint64_t budget = GetMoeCudaCacheDeviceBytes(0);
-                // One record of slack also avoids a lost slot after rounding
-                // the fractional byte budget in GetDeviceCache.
                 const uint64_t record = draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes();
-                if (budget && draftBytes <= budget / 4 && record <= budget / 4 - draftBytes)
-                    draftFraction = double(draftBytes + record) / budget;
+                // Avoid borrowing a full record just to round a fraction.
+                // Aligned block32 records have no scale or padding overhead.
+                if (external && arch >= 80 && arch < 90 && record && record % 128 == 0) {
+                    // Keep two thirds for verification. Below the full-residency
+                    // threshold, seed the hot set with up to two draft windows
+                    // instead of splitting purely by total model size.
+                    const uint64_t routes = uint64_t(v41DsparkBlockSize + 1) * v41DsparkTopk * draftWeights.size();
+                    const uint64_t hot = std::min(2 * routes, budget / 8 / record) * record;
+                    const uint64_t reserve = draftBytes <= budget / 3 ? draftBytes :
+                        std::max(uint64_t(budget * draftFraction), hot);
+                    if (budget && reserve) {
+                        draftBudgets[0] = reserve;
+                        mainBudgets[0] = budget - reserve;
+                        draftFraction = double(reserve) / budget;
+                    }
+                } else {
+                    // Keep one record of slack when rounding fractional budgets.
+                    const uint64_t limit = budget / (external ? 3 : 4);
+                    if (budget && draftBytes <= limit && record <= limit - draftBytes)
+                        draftFraction = double(draftBytes + record) / budget;
+                }
             }
             HybridMoeCachePlan cache(HybridMoeMath::DeepSeekV41, swiglu_limit,
                 fullDraft ? 1.0 : 1.0 - draftFraction);
@@ -494,14 +533,58 @@ namespace fastllm {
                 NumasMoeGpuPrefillEnabled() && moeWeights.size() > 2 && moeWeights[2] &&
                 moeWeights[2]->dataType == NVFP4_BLOCK_32_E8M0)
                 PrefetchNumasMoePrefillInput(ffnInput, expertIndex, expertScore, layer);
+            if (tpPrefill) {
+                const int original = FastllmCudaGetDevice();
+                PrefetchNumasMoePrefillInput(*prefillInput, *prefillIndex, *prefillScore, layer);
+                FastllmCudaSetDevice(original);
+            }
 #endif
-            // Finish both shared branches before NUMA can borrow their input.
+            // Ordinary replicated paths drain both branches before NUMA dispatch.
             ScopedTpDispatch sharedDispatch(tpPrefill, tpDevices);
+            ws->deferSharedCopy = tpPrefill;
+            ws->sharedSource = -1;
 #endif
             runSharedSegment();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            // The owner callback is ordered back onto its caller stream.
+            // Its inputs are immutable until MergeMOE returns; both NUMA
+            // workers use replicas drained at the end of the route segment.
+            if (tpPrefill && ws->sharedSource >= 0) sharedDispatch.MarkDeviceWorkComplete();
+#endif
         }
         if (ctx.joinSharedSegment) ctx.joinSharedSegment();
         ctx.releaseSharedScratch();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Only the joint residual consumes the shared replica. Overlap
+        // this copy with routed experts and join even on early returns.
+        struct PendingShared {
+            int source = -1;
+            ~PendingShared() {
+                if (source < 0) return;
+                const int original = FastllmCudaGetDevice();
+                FastllmCudaSetDevice(source);
+                FastllmCudaWaitPeerCopyCurrentThread();
+                FastllmCudaSyncCurrentThreadStream();
+                FastllmCudaSetDevice(original);
+            }
+        } pending;
+        ws->deferSharedCopy = false;
+        if (tpPrefill && ws->sharedSource >= 0) {
+            const int src = ws->sharedSource, dst = tpDevices.front() == src ? tpDevices.back() : tpDevices.front();
+            const int original = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(src);
+            Data &from = *sharedExpertOut.multiDeviceDatas.at(src);
+            Data &to = *sharedExpertOut.multiDeviceDatas.at(dst);
+            FastllmCudaBeginPeerCopyCurrentThread();
+            const bool copied = FastllmCudaMemcpyPeerAsyncPeerStream(dst, to.cudaData, src,
+                from.cudaData, from.GetBytes());
+            FastllmCudaEndPeerCopyCurrentThread();
+            FastllmCudaSetDevice(original);
+            pending.source = src;
+            AssertInFastLLM(copied, "TP shared result transfer failed.");
+            ws->sharedSource = -1;
+        }
+#endif
 
         // Add in the routed result's precision, then round once at the MoE
         // boundary. Resident GGUF returns FP32 while shared experts may be 16-bit.

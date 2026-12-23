@@ -83,11 +83,32 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     const char *prefill = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
     if (limit <= 0 || tables.empty() || Dsv41GpuCacheRequested() ||
         (prefill && !std::strcmp(prefill, "0"))) return;
-    auto *group = FindGroup(tables.front().data(), int(tables.front().size()));
-    if (!group || group->tableKeys.size() != tables.size() || !group->layout.deepSeekV41 ||
-        !group->layout.planarMxfp4 || !group->mappedWeights || !group->cpuDecodeReady ||
-        !group->layerLayouts.empty() || !group->expertDevices.empty() ||
+    // The cache planner partitions a mixed GGUF trunk by storage. Only
+    // the native block32 group has a reversible planar exchange layout.
+    // Its keys and slots are numbered locally, not by model layer.
+    OffloadGroup *group = nullptr;
+    std::vector<const std::vector<Data *> *> layers;
+    for (const auto &table : tables) {
+        int local = -1;
+        auto *owner = FindGroup(table.data(), int(table.size()), &local);
+        if (!owner || !owner->layout.planarMxfp4) continue;
+        if (!group) group = owner;
+        if (owner != group || local != int(layers.size())) return;
+        layers.push_back(&table);
+    }
+    if (!group || group->tableKeys.size() != layers.size() || !group->layout.deepSeekV41 ||
+        !group->mappedWeights || !group->cpuDecodeReady || !group->layerLayouts.empty() ||
+        !group->expertDevices.empty() ||
         !cuda::shared_weight_detail::ContiguousBlock32Planar(group->sharedLayout)) return;
+    if (layers.size() != tables.size()) {
+        // Only a linked family advances all format partitions in the same
+        // decode step. Incomplete plans retain every host copy.
+        if (draft || !group->family) return;
+        for (const auto &table : tables) {
+            auto *owner = FindGroup(table.data(), int(table.size()));
+            if (!owner || owner->family != group->family) return;
+        }
+    }
     auto &shared = group->sharedLayout;
     if (shared.weights[0].rowGroups != 2 || shared.weights[1].rowGroups != 1 || shared.auxiliaryBytes) return;
     for (const auto &view : shared.weights)
@@ -99,12 +120,12 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     if (!bytes || bytes > INT_MAX / 2 || bytes != shared.recordBytes ||
         size_t(shared.sourceBytes[0]) + shared.sourceBytes[1] != bytes) return;
     if (!shared.shards || group->numaPointers.size() != group->totalRecords * 2 * shared.shards ||
-        tables.size() * group->layout.experts != group->totalRecords) return;
+        layers.size() * group->layout.experts != group->totalRecords) return;
     std::unordered_set<Data *> seen;
     std::vector<Data *> weights;
     weights.reserve(group->totalRecords * 2);
-    for (size_t l = 0; l < tables.size(); ++l) {
-        const auto &layer = tables[l];
+    for (size_t l = 0; l < layers.size(); ++l) {
+        const auto &layer = *layers[l];
         if (layer.size() != size_t(group->layout.experts + 1) * 2 || layer[2] != group->tableKeys[l]) return;
         for (size_t i = 2; i < layer.size(); ++i) {
             Data *weight = layer[i];
@@ -126,15 +147,15 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         std::vector<void *> directory;
     };
     std::vector<Plan> plans;
-    std::vector<int> home(tables.size(), -1);
+    std::vector<int> home(layers.size(), -1);
     const int n = 2 * shared.shards;
     for (auto &item : group->deviceCaches) {
         if (!item.second || !item.second->ready) continue;
         auto &cache = *item.second;
         if (!cache.slots || !cache.numaPointers || !cache.hostKeyToSlot || cache.frequencyActive ||
             cache.prefillOwnerCount != 1 || !cache.prefillWorkspace.expired() ||
-            cache.layerSlots.size() != tables.size() || (draft && !cache.completeNative)) return;
-        for (size_t l = 0; l < tables.size(); ++l) {
+            cache.layerSlots.size() != layers.size() || (draft && !cache.completeNative)) return;
+        for (size_t l = 0; l < layers.size(); ++l) {
             if (!cache.layerSlots[l].count) continue;
             if (home[l] >= 0 || !NativeMailboxOwnsLayer(*group, cache, int(l))) return;
             home[l] = cache.device;

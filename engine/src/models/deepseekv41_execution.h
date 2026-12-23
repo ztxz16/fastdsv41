@@ -32,6 +32,8 @@ namespace fastllm {
         Data residentFfnOut;
         Data ffnInput, ffnOut, gateInput, gateLogits, expertIndex, expertScore;
         Data sharedGateup, sharedSwiglu, sharedExpertOut;
+        bool deferSharedCopy = false;
+        int sharedSource = -1;
         V41SharedExpertPartition sharedExpertPartition = V41SharedExpertPartition::Replicated;
         Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
         Data cpuMoeInput, cpuMoeIndex, cpuMoeScore;

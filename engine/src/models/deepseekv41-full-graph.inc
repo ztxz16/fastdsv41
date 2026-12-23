@@ -1988,9 +1988,28 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 score.Resize(state->segments[l * 4 + 2].expertScoreDims);
                 void *moeGraph = nullptr;
                 auto &output = V41FullLocal(g->routedOutput, device);
-                // Shared and routed experts only read ffnInput. On the owner,
-                // let the native mailbox fork them and join before broadcast.
-                // The other ranks compute their shared result independently.
+                const int sharedSource = state->segments[l * 4 + 3].sharedSource;
+                bool splitShared = false;
+#ifndef USE_ROCM
+                // Choose once for the group. A rank must never independently
+                // fall back to NCCL once its peer has entered a custom barrier.
+                const bool peerPost = !routed[2]->isDiskWeight && g->devices.size() == 2 && hc_mult == 4 &&
+                    batch <= 8 && embed_dim % 8 == 0 && batch * embed_dim <= 65536 &&
+                    FastllmCudaRuntimeArch() == 120 && FastllmCudaCustomAllReduceMatches(g->devices) &&
+                    FastllmCudaCustomAllReduceCanRun(batch * embed_dim, DataType::BFLOAT16, device);
+                // Both shared projections use full, replicated weights. With
+                // direct peer access run them only on the non-owner. The
+                // owner can devote its bandwidth to the routed experts, and
+                // both ranks read the two BF16 outputs at the same barrier.
+                splitShared = peerPost && batch > 1 && g->verifying &&
+                    routed[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
+                    state->segments[l * 4 + 3].sharedExpertPartition == V41SharedExpertPartition::Replicated &&
+                    ws.sharedExpertOut.IsTensorParallelReplicated() &&
+                    weight[prefix + ".ffn.shared_experts.gateup.weight"].IsTensorParallelReplicated() &&
+                    weight[prefix + ".ffn.shared_experts.w2.weight"].IsTensorParallelReplicated();
+                if (sharedSource >= 0)
+                    splitShared = peerPost && sharedSource == g->devices[1 - owner];
+#endif
                 for (size_t rank = 0; rank < children.size(); ++rank)
                     if (rank != owner || routed[2]->isDiskWeight)
                         children[rank].push_back(state->segments[l * 4 + 3].graphs[rank]);
@@ -2003,7 +2022,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                     HybridMoeDecodeStep preparation(true);
                     preparation.Begin(routed.data(), routed.size(), num_experts_per_tok);
                     void *handle = FastllmCudaCreateNativeMoeFullGraph(input, index, score, output,
-                        routed.data(), routed.size(), l, state->segments[l * 4 + 3].graphs[owner], &moeGraph);
+                        routed.data(), routed.size(), l, splitShared ? nullptr : state->segments[l * 4 + 3].graphs[owner], &moeGraph);
                     if (handle) {
                         g->rankMoeHandles[owner].push_back(handle);
                         if (g->rankMoeFirstLayer[owner] < 0) g->rankMoeFirstLayer[owner] = l;
@@ -2011,14 +2030,6 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 }
                 if (!moeGraph) throw std::runtime_error("TP MoE full graph rejected at layer " + std::to_string(l));
                 children[owner].push_back(moeGraph);
-#ifndef USE_ROCM
-                // Choose once for the group. A rank must never independently
-                // fall back to NCCL once its peer has entered a custom barrier.
-                const bool peerPost = !routed[2]->isDiskWeight && g->devices.size() == 2 && hc_mult == 4 &&
-                    batch <= 8 && embed_dim % 8 == 0 && batch * embed_dim <= 65536 &&
-                    FastllmCudaRuntimeArch() == 120 && FastllmCudaCustomAllReduceMatches(g->devices) &&
-                    FastllmCudaCustomAllReduceCanRun(batch * embed_dim, DataType::BFLOAT16, device);
-#endif
                 capture([&] {
                     V41FullDispatch(*g, [&](int, int rankDevice) {
                         auto local = [&](Data &data) -> Data & { return V41FullLocal(data, rankDevice); };
@@ -2026,12 +2037,18 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                         // Warm up with the synchronous broadcast. A captured
                         // peer kernel only executes later, on graph replay.
                         if (peerPost && g->pieces->capturing) {
-                            AssertInFastLLM(FastllmCudaV41Tp2MoeHcPost(output, local(ws.sharedExpertOut),
+                            AssertInFastLLM(FastllmCudaV41Tp2MoeHcPost(output,
+                                splitShared ? V41FullLocal(ws.sharedExpertOut, g->devices[1 - owner]) : local(ws.sharedExpertOut),
                                 local(ws.hiddenTemp), local(ws.ffnPost), local(ws.ffnComb), local(ws.hiddenStates),
                                 rankDevice), "full TP2 peer residual failed");
                             return;
                         }
 #endif
+                        if (sharedSource >= 0) {
+                            auto &shared = local(ws.sharedExpertOut);
+                            FastllmNcclBroadcastFrom(shared.cudaData, shared.cudaData, batch * embed_dim,
+                                shared.dataType, sharedSource, rankDevice);
+                        }
                         auto &result = local(g->routedOutput);
                         FastllmNcclBroadcastFrom(result.cudaData, result.cudaData, batch * embed_dim,
                             result.dataType, device, rankDevice);
@@ -2082,7 +2099,8 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 RMSNorm(g->head, weight["norm.weight"], rms_norm_eps, g->norm);
                 // The TP head backend accepts only BF16 activations and losslessly
                 // compacted weights. Its accumulator and output are both FP32.
-                const bool compactVerify = verifying && g->tensorParallel && backend.compactVerifyHead &&
+                const bool compactVerify = verifying && g->tensorParallel &&
+                    (backend.compactVerifyHead || weight["head.weight"].dataType == BFLOAT16) &&
                     !quantizedLinearNames.count("head.weight") && TryBFloat16HeadLinear(g->norm, g->headLogits, hybrid);
                 if (verifying && !compactVerify) {
                     Data *headInput = &g->norm;

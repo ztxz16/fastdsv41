@@ -4,6 +4,7 @@
 #include "baseblock.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
+#include "devices/cuda/fastllm-cuda-hybrid-output.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "utils.h"
 #include "fastllm-cuda.cuh"
@@ -274,9 +275,11 @@ namespace fastllm {
                                            Data &woB, const V41RopeParams &rope, int window, int windowStart,
                                            int ropeStart, float scale, int groups, int oRank, bool quantizeB,
                                            const std::vector<int> &devices, Data &output,
-                                           V41PrefillFfnConsumer *ffn) {
+                                           V41PrefillFfnConsumer *ffn, Data *scratch) {
         const int world = devices.size();
-        if (world != 8 || q.dims.size() != 4 || q.dims[0] != 1 || q.dims[1] < 2048 || q.dims[3] != 512 ||
+        const bool pair = world == 2 && !ffn && quantizeB && woB.dataType == FP8_E4M3 &&
+            !V41EnvFlag("FASTLLM_DISABLE_NCCL") && q.dims.size() == 4 && q.dims[1] >= 16384;
+        if ((!pair && world != 8) || q.dims.size() != 4 || q.dims[0] != 1 || q.dims[1] < 2048 || q.dims[3] != 512 ||
             !q.IsTensorParallelSharded() || q.tpAxis != 2 || q.dataType != BFLOAT16 ||
             !kv.IsTensorParallelReplicated() || kv.dataType != BFLOAT16 ||
             kv.dims != std::vector<int>({1, q.dims[1], 512}) || woB.dims.size() != 2 ||
@@ -290,7 +293,12 @@ namespace fastllm {
         // the preceding window in natural order, even at a nonzero chunk origin.
         if (FastllmCudaGetNcclForceSync() || hidden <= 0 || int64_t(rows) * hidden < 8 * 1024 * 1024 ||
             int64_t(rows) + std::max(windowStart, ropeStart) > INT_MAX) return false;
-        const int cut = rows / 2 - (windowStart + rows / 2) % window;
+        // With two ranks the second projection hides the first all-reduce.
+        // Leave enough work for that overlap, but less exposed communication
+        // at the end. Two thirds applies only to long compressed attention.
+        const int boundary = pair && compressed && indices && rows >= 32768 && rows <= INT_MAX - 2
+            ? rows - (rows + 2) / 3 : rows / 2;
+        const int cut = boundary - (windowStart + boundary) % window;
         const int longest = std::max(cut, rows - cut);
         const bool skipFirstStripe = ffn && ffn->retainedRows > 0 && ffn->retainedRows <= rows - cut;
         if (cut < window || cut <= 0 || cut >= rows || int64_t(longest) * hidden > INT_MAX - 255 ||
@@ -321,17 +329,21 @@ namespace fastllm {
         if (!FastllmInitNccl(devices)) return false;
         const int maxCount = longest * hidden;
         std::vector<void *> staging(world, nullptr);
+        std::vector<int> supported(world);
         if (!MultiCudaRunDeviceCallbacks(devices, [&](int rank, int) {
-            if (FastllmCudaRuntimeArch() == 120)
+            supported[rank] = FastllmCudaRuntimeArch() == 120;
+            if (!pair && supported[rank])
                 FastllmCudaTryMalloc(&staging[rank], (size_t(maxCount) + maxCount / world) * sizeof(float));
         })) return false;
+        if (pair && std::find(supported.begin(), supported.end(), 0) != supported.end()) return false;
         auto release = [&] {
+            if (pair) return;
             MultiCudaRunDeviceCallbacks(devices, [&](int rank, int) {
                 if (staging[rank] && !FastllmCudaFreeAfterCurrentThreadStream(staging[rank]))
                     FastllmCudaFree(staging[rank]);
             });
         };
-        if (std::find(staging.begin(), staging.end(), nullptr) != staging.end()) {
+        if (!pair && std::find(staging.begin(), staging.end(), nullptr) != staging.end()) {
             release();
             return false;
         }
@@ -423,6 +435,19 @@ namespace fastllm {
                 Data &query = *q.multiDeviceDatas.at(device), &keys = *kv.multiDeviceDatas.at(device);
                 Data &result = *output.multiDeviceDatas.at(device);
                 Data attention, projected, previous;
+                // This branch bypasses the ordinary attention output. Reuse
+                // its rank-local lease for both sequential stripe computations
+                // rather than claiming a second large block after pool seal.
+                if (pair && scratch && scratch->IsTensorParallelSharded() && scratch->tpAxis == 2 &&
+                    scratch->multiDeviceDatas.count(device)) {
+                    auto *local = scratch->multiDeviceDatas.at(device);
+                    if (local && local->cudaWorkspace && local->cudaData && local->dataType == BFLOAT16 &&
+                        local->dims == query.dims && local->strides == query.strides &&
+                        local->dataDeviceIds == query.dataDeviceIds && local->expansionSize >= query.Count(0) &&
+                        local->cudaData != query.cudaData && local->expansionDims.empty()) {
+                        slice(attention, *local, 0, rows);
+                    }
+                }
                 slice(previous, keys, cut - window, window);
                 auto compute = [&](int first, int count) {
                     Data x, k, ids, y;
@@ -435,8 +460,14 @@ namespace fastllm {
                     bool ok = FastllmCudaDeepSeekV41SparseAttention(x, k, history,
                         compressed ? compressed->multiDeviceDatas.at(device) : nullptr,
                         indices ? &ids : nullptr, *sink.multiDeviceDatas.at(device),
-                        window, windowStart + first, scale, attention) &&
-                        FastllmCudaDeepSeekV41RotaryQuant(attention, rope.ropeDim, rope.base, ropeStart + first,
+                        window, windowStart + first, scale, attention);
+#if defined(FASTLLM_ENABLE_CUTLASS_MXFP8_SM120) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120)
+                    if (pair && ok && FastllmCudaHybridRotaryWoA(attention,
+                            *woA.multiDeviceDatas.at(device), query.dims[2] / headsPerGroup,
+                            oRank, projected, rope, ropeStart + first) &&
+                        FastllmCudaTryMxfp8QuantizedLinear(projected, *woB.multiDeviceDatas.at(device), y)) return;
+#endif
+                    ok = ok && FastllmCudaDeepSeekV41RotaryQuant(attention, rope.ropeDim, rope.base, ropeStart + first,
                             1, true, rope.originalSeqLen, rope.factor, rope.betaFast, rope.betaSlow, 1, 512, 32);
                     Data *projection = &attention;
                     if (ok && first > cut) {

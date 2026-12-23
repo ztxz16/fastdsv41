@@ -171,6 +171,11 @@ bool moeCopy(void *dst,const void *src,size_t bytes,void *stream,bool upload) {
     }
     return true;
 }
+void *mappedHost(size_t bytes) {
+    if (sealed()) return FastllmCudaTryHostMalloc(bytes);
+    void *p=nullptr;
+    return cudaHostAlloc(&p,bytes,cudaHostAllocMapped|cudaHostAllocPortable)==cudaSuccess ? p : nullptr;
+}
 void reserveDevice(int rank,size_t bytes) {
     if (!rank) {
         pools=transfers.capacity?8:1;
@@ -184,7 +189,7 @@ void reserveDevice(int rank,size_t bytes) {
     // into the splittable serving arena. A later shape must be able to reuse
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
-    if (transfers.singleRank) {
+    if (transfers.singleRank || transfers.capacity) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
         bytes += recovered;
     }

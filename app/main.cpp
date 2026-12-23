@@ -8,11 +8,11 @@
 #include <cstring>
 
 namespace ds {
-static Options parse(int argc,char** argv) {
+Options parse(int argc,char** argv) {
     Options o;
     if (argc<2 || std::string(argv[1])=="--help") {
         puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N] [--gpu --ep N --dp N]\n"
-             "  --threads N --cache GiB[,GiB...] --layers N --engram cpu|disk|cuda --exchange auto|off|N --kvmem N\n"
+             "  --threads N --cache GiB[,GiB...] --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N --kvmem N\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
              "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
@@ -111,6 +111,10 @@ static Options parse(int argc,char** argv) {
         int v=std::stoi(o.exchange,&used);
         if(used!=o.exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
     }
+    // Mapped tables use the same CPU lookup and graph paths, without a
+    // second 203 GB anonymous copy during repeated local development runs.
+    dsv41::mapEngram = o.engram == "mmap";
+    if (dsv41::mapEngram) o.engram = "cpu";
     if ((o.tp>1 && o.pp>1) || (o.ep!=1 && o.ep!=o.tp) || o.dp>o.tp || o.tp%o.dp ||
         (!o.gpu && (o.ep>1 || o.dp>1)) || o.resident>o.context ||
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
@@ -121,6 +125,10 @@ static Options parse(int argc,char** argv) {
     dsv41::loadThreads = loadThreads ? loadThreads : (o.gpu ? 24 : 12);
     return o;
 }
+}
+
+#ifndef DSV41_LAB
+namespace ds {
 static void run(int argc,char** argv) {
     auto o=parse(argc,argv);
     Runtime rt(o);
@@ -160,3 +168,4 @@ int main(int argc,char** argv){
     catch(const std::string& e){ fprintf(stderr,"ERROR %s\n",e.c_str()); return 1; }
     catch(const char* e){ fprintf(stderr,"ERROR %s\n",e); return 1; }
 }
+#endif

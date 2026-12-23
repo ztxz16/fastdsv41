@@ -165,12 +165,13 @@ namespace fastllm {
         }
         // Keep FP32 router math on each row owner. Only six indices and
         // scores per token need to be made visible to the EP workers.
-        if (prefillFloat && rows >= 2048 && rows % 8 == 0 && devices.size() == 8 &&
+        const int ranks = int(devices.size());
+        if (prefillFloat && rows >= 2048 && (ranks == 2 || ranks == 8) && rows % ranks == 0 &&
             input.dims.size() == 2 && int64_t(rows) * input.dims[1] <= INT_MAX &&
             temperature == 1.f && FastllmCudaRuntimeArch() == 120 && !FastllmCudaGraphIsCapturingFast() &&
             !V41EnvFlag("FASTLLM_DISABLE_NCCL") && FastllmInitNccl(devices)) {
-            const int m = rows / 8, hidden = input.dims[1];
-            for (int rank = 0; rank < 8; ++rank)
+            const int m = rows / ranks, hidden = input.dims[1];
+            for (int rank = 0; rank < ranks; ++rank)
                 if (FastllmNcclDeviceRank(devices[rank]) != rank) return false;
             V41AllocLike(*prefillFloat, FLOAT32, {m, hidden}, input, devices);
             V41AllocLike(logits, FLOAT32, {m, 384}, input, devices);

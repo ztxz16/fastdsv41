@@ -32,6 +32,7 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 #include "devices/multicuda/tp2prefill.h"
+#include "devices/cuda/fastllm-cuda-hybrid-output.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
 #ifndef USE_ROCM
 #include "devices/multicuda/tp2mlppipeline.cuh"
@@ -817,12 +818,26 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
 
         if (srcOnGpu) {
             uint64_t bytes = data.GetBytes();
+            // Unpacked immutable model matrices need one allocation per rank,
+            // not an additional source allocation on the loading device.
+            // Transfer ownership only after every peer copy has been issued.
+            const bool transfer = data.isModelWeight && !data.isFake && !data.cudaDataBorrowed &&
+                !data.IsRepacked && !data.cpuData && !data.cudaWorkspace && data.expansionDims.empty() &&
+                data.dims.size() == 2 && data.expansionBytes >= bytes &&
+                data.extraCudaData.empty() && data.extraCudaHalfData.empty() &&
+                (data.dataType == fastllm::FP8_E4M3 || data.dataType == fastllm::FLOAT32);
+            fastllm::Data *owner = nullptr;
             for (int device : devices) {
                 FastllmCudaSetDevice(device);
                 auto *local = CreateMultiCudaLocalTensor(data, data.dims);
                 local->dataDevice = fastllm::DataDevice::CUDA;
                 local->dataDeviceIds = {device};
-                if (!data.expansionDims.empty() && data.expansionSize > 0) {
+                if (transfer && device == srcDevice) {
+                    owner = local;
+                    local->strides = data.strides;
+                    local->expansionSize = data.expansionSize;
+                    local->expansionBytes = data.expansionBytes;
+                } else if (!data.expansionDims.empty() && data.expansionSize > 0) {
                     // Cache tensors often have logical dims smaller than their backing
                     // allocation.  Preserve that layout: data.GetBytes() follows the
                     // expanded strides, so allocating only the logical shape would make
@@ -837,7 +852,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
                                          "MultiCuda replicated tensor allocation is smaller than its source layout.\n");
 
                 if (device == srcDevice) {
-                    FastllmCudaCopyFromDeviceToDevice(local->cudaData, data.cudaData, bytes);
+                    if (!owner) FastllmCudaCopyFromDeviceToDevice(local->cudaData, data.cudaData, bytes);
                 } else {
                     FastllmCudaMemcpyBetweenDevices(device, local->cudaData,
                                                      srcDevice, data.cudaData, bytes);
@@ -850,6 +865,11 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
                 local->zeros = data.zeros;
                 local->halfScales = data.halfScales;
                 data.multiDeviceDatas[device] = local;
+            }
+            if (owner) {
+                owner->cudaData = data.cudaData;
+                data.cudaData = nullptr;
+                data.expansionSize = data.expansionBytes = 0;
             }
         } else {
             data.ToDevice(fastllm::DataDevice::CPU);
@@ -4978,7 +4998,7 @@ bool EnsureDirectP2P(DirectP2PState<Ranks> &st, int deviceId, int &rankOut) {
                     for (int s = 0; s < DirectP2PState<Ranks>::kSlots && ok; ++s) {
                         if (!st.evReady[r][s] &&
                             cudaEventCreateWithFlags(&st.evReady[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
-                        // Only the two-rank in-place all-reduce needs a middle barrier.
+                        // Two-rank in-place reductions need a middle barrier.
                         if constexpr (Ranks == 2) {
                             if (cudaEventCreateWithFlags(&st.evMid[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
                         }
@@ -5177,7 +5197,63 @@ bool TryDirectAllGather(const void *localSrc, void *fullDst, int localCount, int
     ++st.seq[rank];
     return true;
 }
+
+__global__ void HybridReduceToBf16(const float4 *local, const float4 *received,
+                                  __nv_bfloat162 *result, int vectors) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += blockDim.x * gridDim.x) {
+        const float4 x = local[i], y = received[i];
+        result[2 * i] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+        result[2 * i + 1] = __floats2bfloat162_rn(x.z + y.z, x.w + y.w);
+    }
+}
 } // namespace
+
+bool FastllmCudaHybridReducePair(float *partial, uint16_t *output, int count, int device) {
+    auto &st = GetDirectP2PState<2>();
+    int rank = -1;
+    if (!EnsureDirectP2P(st, device, rank)) return false;
+    const int slot = st.Slot(rank), peer = 1 - rank, part = count / 2;
+    const bool ok = count > 0 && count % 16 == 0 && partial && output &&
+        static_cast<void *>(partial) != static_cast<void *>(output) &&
+        ((uintptr_t(partial) | uintptr_t(output)) & 15u) == 0;
+    st.reqSrc[rank] = partial;
+    st.reqDst[rank] = output;
+    if (!BeginDirectTransfer(st, rank, slot, ok, count, fastllm::FLOAT32)) return false;
+    const cudaStream_t stream = cudaStreamPerThread;
+    const int stripe = part / 2;
+    const size_t bytes = size_t(stripe) * sizeof(float); // also one BF16 half
+    const float *remote = static_cast<const float *>(st.reqSrc[peer]) + rank * part;
+    float *first = reinterpret_cast<float *>(output + peer * part);
+    float *second = partial + peer * part;
+    // The other rank's BF16 output range holds exactly one FP32 stripe.
+    // After both pulls, the first stripe of our outgoing partial is dead.
+    CheckDirectSubmission(cudaMemcpyPeerAsync(first, device, remote, st.devices[peer], bytes, stream));
+    FinishDirectStage(st, rank, slot, st.evMid);
+    FastllmCudaBeginPeerCopyCurrentThread();
+    if (!FastllmCudaMemcpyPeerAsyncPeerStream(device, second, st.devices[peer], remote + stripe, bytes)) {
+        FastllmCudaSetThreadError();
+    }
+    FastllmCudaEndPeerCopyCurrentThread();
+    // Write directly to the final local range while the second pull runs.
+    auto reduce = [&](const float *incoming, int offset) {
+        const int vectors = stripe / 4;
+        HybridReduceToBf16<<<std::min(512, (vectors + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<float4 *>(partial + rank * part + offset),
+            reinterpret_cast<const float4 *>(incoming),
+            reinterpret_cast<__nv_bfloat162 *>(output + rank * part + offset), vectors);
+        CheckDirectSubmission(cudaGetLastError());
+    };
+    reduce(first, 0);
+    FastllmCudaWaitPeerCopyCurrentThread();
+    reduce(second, stripe);
+    // Both kernels must finish reading the staging ranges before gathering.
+    FinishDirectStage(st, rank, slot, st.evReady);
+    CheckDirectSubmission(cudaMemcpyPeerAsync(output + peer * part, device,
+        static_cast<const uint16_t *>(st.reqDst[peer]) + peer * part, st.devices[peer], bytes, stream));
+    FinishDirectStage(st, rank, slot, st.evDone);
+    ++st.seq[rank];
+    return true;
+}
 
 bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId) {
@@ -5617,11 +5693,17 @@ static void ReduceBf16Prefill(uint16_t *data, int first, int second, int world, 
     ncclComm_t comm = FindNcclCommNoLog(device);
     const auto rank = g_ncclRanks.find(device);
     auto stage = [&](uint16_t *values, int n) {
-        if (routed) return;
+        if (routed || world == 2) return;
         FastllmCudaBF162FloatKernel<<<(n + 255) / 256, 256, 0, cudaStreamPerThread>>>(values, scratch, n);
         check(cudaGetLastError() == cudaSuccess);
     };
     auto reduce = [&](uint16_t *values, int n, cudaStream_t stream) {
+        if (!routed && world == 2) {
+            // Exactly two BF16 addends, with no intermediate rounding.
+            check(FastllmNcclSubmitGatherScatter("AllReduce", n, fastllm::BFLOAT16, device,
+                [&](cudaStream_t s) { return ncclAllReduce(values, values, n, ncclBfloat16, ncclSum, comm, s); }, stream));
+            return;
+        }
         const int part = n / world;
         float *input = routed ? scratch + (values - data) : scratch;
         const int offset = rank->second * part;

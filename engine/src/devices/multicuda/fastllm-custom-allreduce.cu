@@ -364,19 +364,17 @@ __device__ __forceinline__ void CustomArBarrierPublish(
 __global__ __launch_bounds__(256) void V41Tp2MoeHcPostKernel(CustomArRankSignals signals, int rank,
         const __nv_bfloat16 *owner, const __nv_bfloat16 *shared, const __nv_bfloat16 *residual,
         const float *post, const float *comb, __nv_bfloat16 *output, int count, int dim) {
-    // Fetch a packed pair once. Release the source before applying
-    // the local residual, so the peer need not wait for its stores.
+    // Routed and shared tensors may have different owners. Finish both
+    // reads before releasing the peer to overwrite either graph buffer.
     const int i = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
     const int t = i / dim, d = i % dim;
     CustomArBarrierStart<2>(signals, signals.signals[rank], rank);
-    __nv_bfloat162 pair;
-    if (i < count) pair = reinterpret_cast<const __nv_bfloat162 *>(owner)[i / 2];
-    asm volatile("" ::: "memory");
+    if (i < count) {
+        const float2 x = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(owner)[i / 2]);
+        fastllm::V41MoeHcPostElement<4>(x.x, shared, residual, post, comb, output, i, t, d, dim);
+        fastllm::V41MoeHcPostElement<4>(x.y, shared, residual, post, comb, output, i + 1, t, d + 1, dim);
+    }
     CustomArBarrierFinal<2>(signals, signals.signals[rank], rank);
-    if (i >= count) return;
-    const float2 x = __bfloat1622float2(pair);
-    fastllm::V41MoeHcPostElement<4>(x.x, shared, residual, post, comb, output, i, t, d, dim);
-    fastllm::V41MoeHcPostElement<4>(x.y, shared, residual, post, comb, output, i + 1, t, d + 1, dim);
 }
 
 // Owned slices are never overwritten, so peers can copy them directly without
@@ -1139,21 +1137,23 @@ __global__ void Sm120OwnerReduceGather(Input input, float4 *output,
         // the resident reducer's expert order, duplicate tie break and missing weights.
         const int row = join ? offset / rowPart : (peer * part + offset) / experts.hiddenVectors;
         const int col = join ? peer * rowPart + offset % rowPart : (peer * part + offset) % experts.hiddenVectors;
-        __shared__ int ordered[8][16];
-        if (offset < part && lane < experts.topk) {
+        // A joined stripe spans eight shards of the same token.
+        const int stripe = join ? 0 : peer;
+        __shared__ int ordered[join ? 1 : 8][16];
+        if (offset < part && (!join || peer == 0) && lane < experts.topk) {
             const int route = row * experts.topk + lane, id = experts.ids[route];
             int dest = 0;
             for (int i = 0; i < experts.topk; ++i) {
                 const int other = experts.ids[row * experts.topk + i];
                 dest += other < id || (other == id && i < lane);
             }
-            ordered[peer][dest] = id >= 0 && id < experts.experts && experts.weights[2 * id] ? route : -1;
+            ordered[stripe][dest] = id >= 0 && id < experts.experts && experts.weights[2 * id] ? route : -1;
         }
         __syncthreads();
         if (offset < part) {
             float4 sum{};
             for (int i = 0; i < experts.topk; ++i) {
-                const int route = ordered[peer][i];
+                const int route = ordered[stripe][i];
                 if (route < 0) continue;
                 const float4 v = experts.partial[size_t(route) * experts.hiddenVectors + col];
                 sum.x = __fadd_rn(sum.x, v.x); sum.y = __fadd_rn(sum.y, v.y);

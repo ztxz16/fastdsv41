@@ -490,12 +490,19 @@ namespace fastllm {
             return *profile;
         }
 
-        void RecordGpu(int device, int expertCount, double elapsedMs) {
+        // Keep the same work unit for timing feedback and assignment. Even
+        // a layer with few active experts can process a full chunk of rows.
+        // The nominal average must not depend on the current active set.
+        static double GpuWork(size_t experts, size_t routes, double nominalRows) {
+            return nominalRows >= 128 ? 0.5 * (experts + routes / nominalRows) : double(experts);
+        }
+
+        void RecordGpu(int device, int expertCount, double elapsedMs, double work) {
             if (AutotuneRecording()) RecordAutotuneSample("numa_gpu", tuningKey, expertCount, elapsedMs, device);
             if (device < 0 || expertCount <= 0 || !std::isfinite(elapsedMs) || elapsedMs <= 0.0) {
                 return;
             }
-            const double sample = elapsedMs / expertCount;
+            const double sample = elapsedMs / work;
             std::lock_guard<std::mutex> guard(locker);
             auto it = msPerExpert.find(device);
             if (it == msPerExpert.end()) {
@@ -550,7 +557,7 @@ namespace fastllm {
                 int minSamples,
                 double *outCpuMs, double *outGpuMs,
                 const std::vector<std::vector<uint8_t>> &residents,
-                bool nativePrefill) {
+                bool nativePrefill, double nominalRows) {
             std::vector<double> unitCost;
             double cpuUnit = 0.0;
             {
@@ -615,6 +622,8 @@ namespace fastllm {
                 return expertTasks[a].size() != expertTasks[b].size()
                     ? expertTasks[a].size() > expertTasks[b].size() : a < b;
             });
+            // Leave room for transfer of the CPU partial.
+            if (nominalRows >= 128) cpuUnit *= 1.3;
             std::set<int> candidates{1};
             for (int e : order) candidates.insert(expertTasks[e].size()+1);
             for (int t : candidates) {
@@ -633,7 +642,7 @@ namespace fastllm {
                             if (pinnedResident && !residents[i][e]) continue;
                             if (worker < 0 || gpuLoads[i] < gpuLoads[worker]) worker = i;
                         }
-                        gpuLoads[worker] += unitCost[worker];
+                        gpuLoads[worker] += unitCost[worker] * GpuWork(1, expertTasks[e].size(), nominalRows);
                     }
                 }
                 const double cpuMs = cpuRoutes * cpuUnit;
@@ -7125,12 +7134,17 @@ namespace fastllm {
 #endif
     }
 
-    extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
+    extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
         Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
         bool isCrossSwiglu, MoeGateType gateType = MoeGateSwiglu,
         bool deepSeekV4Mode = false, float swigluLimit = 0.0f,
         int activationQuantBlock = 128, bool quantizeSharedExpert = false,
         bool cacheAdmission = true);
+    extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
+        Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
+        bool isCrossSwiglu, MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
+        int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission,
+        const std::vector<std::vector<std::pair<int, float>>> *preparedTasks);
     extern void ReduceSumFromCPU(Data &output);
     void DoNumasMergeMOEOnCPU(
         Data &input, Data &output,
@@ -7820,7 +7834,7 @@ namespace fastllm {
         // instead of copying and quantizing the entire prompt.
         const bool quantizeGathered = deepSeekV4Mode && activationQuantBlock == 32 &&
             input.dataType == BFLOAT16 && startDataType == BFLOAT16 &&
-            !weights[0] && !fp8EagerMode && bs >= kNumasMoeGpuPrefillMinRows &&
+            !weights[0] && !fp8EagerMode && (bs >= kNumasMoeGpuPrefillMinRows || perRouteOutput) &&
             inputDim % 32 == 0 && totalLines > 0 && totalLines < bs;
         // New route splits often grow by just a few rows. Reserve a few
         // extra row tiles instead of reallocating every expert scratch array.
@@ -10133,9 +10147,10 @@ namespace fastllm {
         for (int row = 0; row < n; row++) {
             for (int j = 0; j < topk; j++) {
                 int expert = indexData[row * topk + j] + 1;
-                AssertInFastLLM(expert > 0 && expert < weightsBatch / 2 &&
-                    weights[expert * 2] != nullptr && weights[expert * 2 + 1] != nullptr,
-                    "NumasMergeMOE: invalid routed expert or missing weight.");
+                // Avoid constructing the diagnostic string for every good route.
+                if (expert <= 0 || expert >= weightsBatch / 2 ||
+                    !weights[expert * 2] || !weights[expert * 2 + 1])
+                    ErrorInFastLLM("NumasMergeMOE: invalid routed expert or missing weight.");
                 if (!seen.empty()) {
                     if (seen[expert]) continue;
                     seen[expert] = 1;
@@ -11171,6 +11186,10 @@ namespace fastllm {
                 activationQuantBlock == 32 ? HybridMoeMath::DeepSeekV41 : HybridMoeMath::Glm5;
             const bool measuredNativePrefill = HybridMoeMeasuredNativePrefill(weights[2], weights[3], hybridMath);
             const bool allowResidentMigration = measuredNativePrefill && !allCacheOwners;
+#ifdef USE_CUDA
+            const double nominalRows = multiGpuBlock32 && allowResidentMigration && m > 0 ?
+                double(bs) * topk / m : 0.0;
+#endif
             const bool measuredV41GGUF = hybridMath == HybridMoeMath::DeepSeekV41 &&
                 weights[2] && weights[3] && weights[2]->dataType == DATA_GGUF_FORMAT &&
                 weights[3]->dataType == DATA_GGUF_FORMAT;
@@ -11210,7 +11229,7 @@ namespace fastllm {
                     double predictCpuMs = 0.0, predictGpuMs = 0.0;
                     measuredLimit = speedTracker->PredictExpertLimit(
                             expertTasks, weights, weightsBatch, gpuDevices,
-                            2, &predictCpuMs, &predictGpuMs, residentByDevice, allowResidentMigration);
+                            2, &predictCpuMs, &predictGpuMs, residentByDevice, allowResidentMigration, nominalRows);
                     // Single-expert calibration cannot model batched FP8 GEMMs
                     // or parallel uploads. Bootstrap with the smallest misses
                     // and use actual layer timings for subsequent splits.
@@ -11352,6 +11371,7 @@ namespace fastllm {
             // 每个 assist worker 的归约落地缓冲（在 root 卡上）与完成事件。
             std::vector<void *> assistReduceTargets;
             std::vector<void *> assistPartialEvents;
+            bool scatterPartials = false;
             if (gpuPrefill && !gpuExperts.empty()) {
                 int gpuWorkerCount = (int)cudaInputReplicas.size();
                 assistReduceTargets.assign(gpuWorkerCount, nullptr);
@@ -11392,11 +11412,13 @@ namespace fastllm {
                 // at the worker's measured share so a hot owner cannot serialize
                 // the whole layer. Explicit partitions and EP ownership win.
                 const bool preferLocal = multiGpuBlock32 && allowResidentMigration && useMeasuredCost;
+                size_t gpuRoutes = 0;
+                if (preferLocal) for (int e : orderedGpuExperts) gpuRoutes += expertTasks[e].size();
                 double shareMs = 0;
                 if (preferLocal) {
                     double throughput = 0;
                     for (double cost : workerUnitCost) throughput += 1.0 / cost;
-                    shareMs = orderedGpuExperts.size() / throughput;
+                    shareMs = speedTracker->GpuWork(orderedGpuExperts.size(), gpuRoutes, nominalRows) / throughput;
                     std::stable_partition(orderedGpuExperts.begin(), orderedGpuExperts.end(),
                         [&](int e) { return bool(residentExperts[e]); });
                 }
@@ -11423,7 +11445,10 @@ namespace fastllm {
                     AssertInFastLLM(worker >= 0, "NUMA prefill lost resident expert owner.");
                     gpuExpertSets[worker].insert(expert);
                     gpuExpertLoads[worker] += expertTasks[expert].size();
-                    predictedMs[worker] += useMeasuredCost ? workerUnitCost[worker] : expertTasks[expert].size();
+                    double cost = useMeasuredCost ?
+                        workerUnitCost[worker] * speedTracker->GpuWork(1, expertTasks[expert].size(), nominalRows) :
+                        expertTasks[expert].size();
+                    predictedMs[worker] += cost;
                 }
 
                 gpuId = cudaInputReplicas.front().deviceId;
@@ -11468,6 +11493,22 @@ namespace fastllm {
                     }
                 }
 
+#ifndef USE_ROCM
+                // A TP2 prompt already has two local inputs. Reduce just
+                // half of each FP32 result per rank in parallel, then share
+                // the final rounded halves. Preserve (owner + CPU) + assist.
+                if (numasMoeReplicatedInput && gpuWorkerCount == 2 && floatPartials &&
+                    !std::getenv("FASTLLM_DISABLE_NCCL") &&
+                    numasMoeReplicatedInput->multiDeviceDatas.size() == 2 &&
+                    outputBytes >= (64ull << 20) && outputBytes % 8 == 0 &&
+                    outputBytes / 8 <= INT_MAX && !gpuExpertSets[0].empty() &&
+                    !gpuExpertSets[1].empty() && !FastllmCudaGraphIsCapturingFast()) {
+                    const int a = FastllmNcclDeviceRank(gpuId);
+                    const int b = FastllmNcclDeviceRank(cudaInputReplicas[1].deviceId);
+                    scatterPartials = a >= 0 && b >= 0 && a != b && a + b == 1 &&
+                        FastllmInitNccl({gpuId, cudaInputReplicas[1].deviceId});
+                }
+#endif
                 // 归约落地缓冲与完成事件都提前在主线程准备好（分配走 CUDA
                 // 内存池，跨层复用），worker 线程里只发拷贝、不做分配；
                 // assistResources 的表项也在这里建好，worker 只做查找。
@@ -11475,7 +11516,7 @@ namespace fastllm {
                     for (int i = 1; i < gpuWorkerCount; i++) {
                         const int assistDevice =
                             cudaInputReplicas[i].deviceId;
-                        assistReduceTargets[i] = fastllmMoeDataManagerNumas.
+                        if (!scatterPartials) assistReduceTargets[i] = fastllmMoeDataManagerNumas.
                             EnsureAssistReduceStaging(
                                 assistDevice, gpuId, outputBytes);
                         assistPartialEvents[i] = fastllmMoeDataManagerNumas.
@@ -11507,6 +11548,14 @@ namespace fastllm {
                 }
 
                 assistPartialEvents[0] = fastllmMoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
+                // A prefetched route is ready before the shared FFN. Its
+                // completion says nothing about the shared GEMM, which can
+                // still be using the device dequant and cuBLAS workspaces.
+                void *sharedDone = nullptr;
+                if (deepSeekV4Mode && gpuId == cudaDeviceId && !assistSourceEvent) {
+                    sharedDone = fastllmMoeDataManagerNumas.EnsureInputSourceEvent(gpuId);
+                    FastllmCudaEventRecordCurrentThread(sharedDone);
+                }
                 prefillGpuTasks.reserve(gpuWorkerCount);
                 for (int i = 0; i < gpuWorkerCount; i++) {
                     int workerDevice = cudaInputReplicas[i].deviceId;
@@ -11514,9 +11563,11 @@ namespace fastllm {
                     // 的 dims，避免与主线程的 CPU 分支并发访问同一个 Data。
                     const size_t workerInputBytes = input.GetBytes();
                     const size_t workerOutputBytes = outputBytes;
-                    auto gpuTask = [&, i, workerDevice,
+                    auto gpuTask = [&, i, workerDevice, sharedDone,
                          workerInputBytes, workerOutputBytes]() {
                         FastllmCudaSetDevice(workerDevice);
+                        if (sharedDone && workerDevice == gpuId)
+                            FastllmCudaCurrentThreadStreamWaitEvent(sharedDone);
                         // 输入搬运：主线程只分配了副本缓冲，这里在本线程的
                         // per-thread stream 上排队，与 root 卡的专家计算和
                         // 主线程的 CPU 专家完全并行。后续 compute 走同一条
@@ -11592,13 +11643,14 @@ namespace fastllm {
                             index, score, w1, w2, w3, weights, biass,
                             sharedScale, true, gpuExpertSets[i], true,
                             MoeGateSwiglu, deepSeekV4Mode, swigluLimit, activationQuantBlock, quantizeSharedExpert,
-                            workerDevice == cudaDeviceId);
+                            workerDevice == cudaDeviceId, multiGpuBlock32 ? &expertTasks : nullptr);
                         if (speedTracker) {
                             speedTracker->RecordGpu(
                                 workerDevice, (int)gpuExpertSets[i].size(),
                                 std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() -
-                                    workerStart).count());
+                                    workerStart).count(),
+                                speedTracker->GpuWork(gpuExpertSets[i].size(), gpuExpertLoads[i], nominalRows));
                         }
                         // 归约的跨卡传输也在 worker 线程里发起：DoCuda... 返回
                         // 时本卡的 partial 已经算完，这一步与 root 卡的剩余
@@ -11640,10 +11692,10 @@ namespace fastllm {
                                 assistPartialEvents[i] = nullptr;
                             }
                         }
-                        if (i == 0) {
+                        if (i == 0 || scatterPartials) {
                             // Native experts may leave the final BF16 cast in
                             // flight. A finished host task is not GPU completion.
-                            FastllmCudaEventRecordCurrentThread(assistPartialEvents[0]);
+                            FastllmCudaEventRecordCurrentThread(assistPartialEvents[i]);
                         }
                     };
                     prefillDevices.push_back(workerDevice);
@@ -11767,6 +11819,48 @@ namespace fastllm {
                         FastllmCudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
                     }
                 }
+#ifndef USE_ROCM
+                if (scatterPartials) {
+                    const std::vector<int> devices = {gpuId, cudaInputReplicas[1].deviceId};
+                    const int part = partialOutput.GetBytes() / (2 * sizeof(float));
+                    FastllmCudaSyncCurrentThreadStream();
+                    FastllmCudaEventSynchronize(assistPartialEvents[1]);
+                    output.dataDevice = CUDA;
+                    output.dataDeviceIds = devices;
+                    PrepareMultiCudaReplicatedData(output, devices, false);
+                    // Allocate before entering either collective. No rank may
+                    // enter a rendezvous until its peer has a destination.
+                    for (int device : devices) {
+                        FastllmCudaSetDevice(device);
+                        output.multiDeviceDatas.at(device)->Allocate(false);
+                    }
+                    FastllmCudaSetDevice(gpuId);
+                    // Disjoint FP32 reduction, then one BF16
+                    // rounding before exchanging the two owned halves.
+                    const bool direct = part <= INT_MAX / 2 && FastllmCudaPeerAccessInit(devices);
+                    // Both producers were drained above. The callback joins
+                    // its own stream before releasing either partial, so there
+                    // is no need for a device-wide fence on either side.
+                    auto reduce = [&](int i, int device) {
+                        auto *partial = static_cast<float *>(gpuOutputPartials[i]->cudaData);
+                        auto *dst = static_cast<uint16_t *>(output.multiDeviceDatas.at(device)->cudaData);
+                        if (!direct || !FastllmCudaHybridReducePair(partial, dst, 2 * part, device)) {
+                            const size_t offset = size_t(FastllmNcclDeviceRank(device)) * part;
+                            AssertInFastLLM(FastllmNcclReduceScatter(partial, partial + offset, part, FLOAT32, device),
+                                "NUMA MoE reduce scatter failed");
+                            FastllmFloatToBF16(partial + offset, dst + offset, part);
+                            AssertInFastLLM(FastllmNcclAllGather(dst + offset, dst, part, BFLOAT16, device),
+                                "NUMA MoE all gather failed");
+                        }
+                        FastllmCudaSyncCurrentThreadStream();
+                        AssertInFastLLM(!FastllmCudaGetThreadError(), "NUMA MoE distributed reduction failed");
+                    };
+                    AssertInFastLLM(MultiCudaRunDeviceCallbacksEnqueueOnly(devices, reduce) ||
+                        MultiCudaRunDeviceCallbacks(devices, reduce), "NUMA MoE distributed reduction unavailable");
+                    FastllmCudaSetDevice(gpuId);
+                    return;
+                }
+#endif
                 if (gpuOutputPartials.size() > 1) {
                     // Workers have copied each partial into its own root-device
                     // buffer. Join their streams before reducing those buffers.

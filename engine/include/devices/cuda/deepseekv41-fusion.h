@@ -80,7 +80,7 @@ namespace fastllm {
                                            Data &woB, const V41RopeParams &rope, int window, int windowStart,
                                            int ropeStart, float scale, int groups, int oRank, bool quantizeB,
                                            const std::vector<int> &devices, Data &output,
-                                           V41PrefillFfnConsumer *ffn);
+                                           V41PrefillFfnConsumer *ffn, Data *scratch);
 
     bool TryCudaV41AttentionOutputA(Data &input, Data &weight, int groups, int rank,
                                     bool inputQuantized, Data &output);
