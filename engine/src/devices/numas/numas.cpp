@@ -144,65 +144,36 @@ namespace fastllm {
         }
     };
 
-    MachineNumaInfo::MachineNumaInfo() {
+    NumaConfig::NumaConfig(int workers, AliveThreadPool &pool, bool unbound) {
         const auto &topology = host::topology();
-        nodeIds = topology.nodes;
-        cpuIds = topology.cpus;
-        numaCnt = (int)nodeIds.size();
-        int defaultThreads = 0;
-        for (const auto &cpus : cpuIds)
-            defaultThreads += std::max(1, (int)cpus.size() / 2 - 2);
-        const char *ftThreads = std::getenv("FT_THREADS");
-        const int requested = ftThreads ? std::atoi(ftThreads) : 0;
-        threads = requested > 0 ? requested :
-            GetFastllmEnv().numaThreads > 0 ? numaCnt * GetFastllmEnv().numaThreads : defaultThreads;
-        SetThreads(threads);
-    }
+        numaCnt = unbound ? 1 : topology.shards(workers);
+        const int per = workers / numaCnt;
+        threads = per * numaCnt;
+        if (!unbound)
+            std::fprintf(stderr, "HOST workers=%d shards=%d placement=%s\n",
+                         threads, numaCnt, numaCnt > 1 ? "numa" : "local");
 
-    NumaConfig::NumaConfig (int threads, AliveThreadPool *pool, MachineNumaInfo *machineNumaInfo) {
-        this->numaCnt = host::topology().shards(threads);
-        const int per = threads / this->numaCnt;
-        this->threads = per * this->numaCnt;
-        std::fprintf(stderr, "HOST workers=%d shards=%d placement=%s\n", this->threads, this->numaCnt,
-                     this->numaCnt > 1 ? "numa" : "local");
-        if (this->numaCnt == 1) {
-            this->threadIdToNumaDict.assign(threads, 0);
-            this->numaToCpuDict.resize(1);
-            for (int i=0; i<threads; ++i) this->numaToCpuDict[0].emplace_back(i,-1);
-            return;
-        }
-
-        this->numaToCpuDict.resize(this->numaCnt);
-        this->threadIdToNumaDict.resize(this->threads);
-        int threadIdx = 0;
-
-        for (int i = 0; i < this->numaCnt; i++) {
-            std::vector<int> workerCpuIds = machineNumaInfo->cpuIds[i];
-            if (std::getenv("FASTLLM_NUMAS_DISABLE_LLC_SPREAD") == nullptr) {
-                workerCpuIds = SpreadCpusAcrossLastLevelCaches(workerCpuIds);
-            }
-            for (int j = 0; j < per; j++) {
-                this->threadIdToNumaDict[threadIdx] = i;
-                this->numaToCpuDict[i].push_back(
-                    std::make_pair(threadIdx++, workerCpuIds[j % workerCpuIds.size()]));
+        const bool spread = numaCnt > 1 && !std::getenv("FASTLLM_NUMAS_DISABLE_LLC_SPREAD");
+        numaToCpuDict.resize(numaCnt);
+        threadIdToNumaDict.reserve(threads);
+        std::vector<BindCPUOp> bindings;
+        if (numaCnt > 1) bindings.reserve(threads);
+        for (int node = 0; node < numaCnt; ++node) {
+            auto &team = numaToCpuDict[node];
+            team.reserve(per);
+            std::vector<int> cpus;
+            if (numaCnt > 1)
+                cpus = spread ? SpreadCpusAcrossLastLevelCaches(topology.cpus[node]) : topology.cpus[node];
+            for (int i = 0; i < per; ++i) {
+                const int cpu = cpus.empty() ? -1 : cpus[i % cpus.size()];
+                team.emplace_back(node * per + i, cpu);
+                threadIdToNumaDict.push_back(node);
+                if (numaCnt > 1) bindings.emplace_back(cpu, topology.nodes[node]);
             }
         }
 
-        std::vector<fastllm::BindCPUOp*> ops;
-        ops.resize(this->threads);
-        for (int i = 0; i < this->numaCnt; i++) {
-            for (int j = 0; j < this->numaToCpuDict[i].size(); j++) {
-                ops[this->numaToCpuDict[i][j].first] = new BindCPUOp(this->numaToCpuDict[i][j].second, machineNumaInfo->nodeIds[i]);
-            }
-        }
-        
-        for (int i = 0; i < ops.size(); i++) {
-            pool->PushOp(i, ops[i]);
-        }
-
-        for (int i = 0; i < ops.size(); i++) {
-            pool->Wait(i);
-            delete ops[i];
-        }
+        // Submit only after storage is stable. Local workers keep their inherited mask.
+        for (int i = 0; i < int(bindings.size()); ++i) pool.PushOp(i, &bindings[i]);
+        for (int i = 0; i < int(bindings.size()); ++i) pool.Wait(i);
     }
 }

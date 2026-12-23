@@ -5,6 +5,9 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#ifdef USE_NUMAS
+#include "devices/numas/host_placement.h"
+#endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/linear/packed-half-weights.h"
 #endif
@@ -335,7 +338,6 @@ namespace fastllm {
     static std::mutex globalLocker;
     static std::mutex modelLoadProgressLocker;
     static ModelLoadProgressCallback modelLoadProgressCallback;
-    static int threads = 4;
     static AliveThreadPool *fastllmAliveThreadPool = nullptr;
     static bool lowMemMode = false;
     static bool kvCacheInCPU = false;
@@ -381,6 +383,12 @@ namespace fastllm {
         }
     }
     static FastllmEnv fastllmEnv;
+#ifdef USE_NUMAS
+    // Read defaults after environment initialization, before creating the pool.
+    static int threads = host::defaultWorkers(fastllmEnv.numaThreads);
+#else
+    static int threads = 4;
+#endif
 
     static std::map <DataType, int> DataTypeBits = {
         {DataType::FLOAT32, 32}, {DataType::BFLOAT16, 16}, {DataType::INT16, 16}, 
@@ -6306,7 +6314,11 @@ namespace fastllm {
     }
 
     void SetMoeDeviceMap(const std::map <std::string, int> &deviceMap) {
+#ifdef USE_NUMAS
+        defaultMoeDeviceMap = host::moeDeviceMap(deviceMap);
+#else
         defaultMoeDeviceMap = deviceMap;
+#endif
     }
 
     std::map <std::string, int> GetMoeDeviceMap() {
@@ -6314,13 +6326,11 @@ namespace fastllm {
     }
 
     void SetLayeredMoeDeviceMap(const std::map <std::string, int> &deviceMap) {
-        // CPU and NUMA are compatibility names for the same hybrid backend.
-        // Keep ordinary CPU tensors and GPU placement outside this normalization.
-        defaultLayeredMoeDeviceMap.clear();
-        for (const auto &entry : deviceMap) {
-            const auto &name = entry.first;
-            defaultLayeredMoeDeviceMap[name == "cpu" || name == "host" ? "numa" : name] += entry.second;
-        }
+#ifdef USE_NUMAS
+        defaultLayeredMoeDeviceMap = host::moeDeviceMap(deviceMap);
+#else
+        defaultLayeredMoeDeviceMap = deviceMap;
+#endif
     }
 
     std::map <std::string, int> GetLayeredMoeDeviceMap() {

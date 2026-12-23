@@ -4,9 +4,6 @@
 #include <climits>
 
 namespace fastllm {
-    AliveThreadPool *GetHostMoePool();
-    NumaConfig *GetNumaConfig();
-
     bool FitsVerifyPipeline(int shards, size_t experts) {
         return VerifyPipeline::Fits(shards, experts);
     }

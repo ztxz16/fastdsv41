@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace fastllm::host {
@@ -15,6 +17,9 @@ struct Topology {
     int nodeForCpu(int cpu) const;
 };
 const Topology &topology();
+int defaultWorkers(int perNode);
+// Only for MoE device maps: plain CPU tensors must not change device.
+std::map<std::string, int> moeDeviceMap(const std::map<std::string, int> &devices);
 std::size_t pageSize();
 void *allocate(std::size_t bytes, int physicalNode = -1);
 void release(void *base, std::size_t bytes);

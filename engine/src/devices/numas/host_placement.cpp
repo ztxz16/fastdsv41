@@ -28,6 +28,27 @@ int Topology::shards(int workers) const {
         n *= 2;
     return n;
 }
+int defaultWorkers(int perNode) {
+    const auto &t = topology();
+    const char *value = std::getenv("FT_THREADS");
+    const int total = value ? std::atoi(value) : 0;
+    if (total > 0) return total;
+    if (perNode > 0) return int(t.nodes.size()) * perNode;
+    int workers = 0;
+    for (const auto &cpus : t.cpus)
+        workers += std::max(1, int(cpus.size()) / 2 - 2);
+    return std::max(1, workers);
+}
+
+std::map<std::string, int> moeDeviceMap(const std::map<std::string, int> &devices) {
+    std::map<std::string, int> result;
+    for (const auto &[name, weight] : devices) {
+        // "numa" is the registered operator name, not a binding request.
+        result[name == "cpu" || name == "host" ? "numa" : name] += weight;
+    }
+    return result;
+}
+
 int Topology::nodeForCpu(int cpu) const {
     for (std::size_t i=0; i<cpus.size(); ++i)
         if (std::find(cpus[i].begin(), cpus[i].end(), cpu)!=cpus[i].end()) return nodes[i];

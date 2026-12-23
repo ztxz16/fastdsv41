@@ -3,26 +3,19 @@
 #include "fastllm.h"
 
 namespace fastllm {
-    struct MachineNumaInfo {
-        int numaCnt = 1;
-        int threads = -1;
-        std::vector<int> nodeIds; // logical expert shard -> physical NUMA node
-        std::vector <std::vector <int> > cpuIds; // { numaId -> {cpuId} }
-
-        MachineNumaInfo ();
-    };
-
+    // One worker layout for host experts. A single shard has no CPU binding.
     struct NumaConfig {
         int numaCnt = 1;
         int threads = -1;
-        std::vector <std::vector <std::pair <int, int> > > numaToCpuDict; // { numaId -> {(threadId, cpuId)} }
-        std::vector <int> threadIdToNumaDict; // {threadId -> numaId}
+        std::vector<std::vector<std::pair<int, int>>> numaToCpuDict; // shard -> (worker, CPU)
+        std::vector<int> threadIdToNumaDict;
 
-        NumaConfig () {}
-        
-        NumaConfig (int threads, AliveThreadPool *pool, MachineNumaInfo *machineNumaInfo);
+        NumaConfig() = default;
+        NumaConfig(int workers, AliveThreadPool &pool, bool unbound);
     };
 
+    AliveThreadPool *GetHostMoePool();
+    NumaConfig *GetNumaConfig();
     int GetNumasPhysicalNode(int logicalNode);
 
     void* allocate_aligned_numa(size_t size, int node);

@@ -1107,7 +1107,7 @@ namespace fastllm {
 
     static inline __m512i NVFP4BFloat16Lookup_AVX512BF16() {
         // Each 32-bit literal contains two little-endian BF16 entries. Duplicate
-        // the 16-entry table because vpermw indexes independently in each lane.
+        // the 16-entry table so VPERMW can ignore index bit 4.
         return _mm512_setr_epi32(
             0x1f000000, 0x1fc01f80, 0x20402000, 0x20c02080,
             0x9f000000, 0x9fc09f80, 0xa040a000, 0xa0c0a080,
@@ -1118,22 +1118,12 @@ namespace fastllm {
     static inline __m512bh NVFP4BytesToBFloat16Lookup_AVX512BF16(
         __m128i bytes, __m512i bf16Lookup
     ) {
-        // Expand the 16 packed bytes first, then use one vpermt2w to interleave
-        // their low/high nibbles. Compared with byte unpack + word expansion,
-        // this removes two instructions from every 32-weight decode.
-        __m256i expanded = _mm256_cvtepu8_epi16(bytes);
-        __m256i low = _mm256_and_si256(
-            expanded, _mm256_set1_epi16(0x0F));
-        __m256i high = _mm256_srli_epi16(expanded, 4);
-        const __m512i interleave = _mm512_setr_epi32(
-            0x00200000, 0x00210001, 0x00220002, 0x00230003,
-            0x00240004, 0x00250005, 0x00260006, 0x00270007,
-            0x00280008, 0x00290009, 0x002a000a, 0x002b000b,
-            0x002c000c, 0x002d000d, 0x002e000e, 0x002f000f);
-        __m512i fp4 = _mm512_permutex2var_epi16(
-            _mm512_castsi256_si512(low), interleave,
-            _mm512_castsi256_si512(high));
-
+        // One byte per dword. A shift by 12 places its high nibble
+        // at the low end of the second word. VPERMW uses only five bits
+        // per index and both halves of the 16-entry table are identical,
+        // so bit 4 of the first word need not be masked.
+        const auto x = _mm512_cvtepu8_epi32(bytes);
+        const auto fp4 = _mm512_or_si512(x, _mm512_slli_epi32(x, 12));
         return (__m512bh)_mm512_permutexvar_epi16(fp4, bf16Lookup);
     }
 
@@ -1953,8 +1943,7 @@ namespace fastllm {
     }
 
     template <int ROWS, bool useLookup, bool fullBlocks = false,
-              bool useScaleLookup = false,
-              bool allScalesFuseMagic = false>
+              bool useScaleLookup = false>
     static bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
@@ -1980,8 +1969,7 @@ namespace fastllm {
             for (int block = 0; block < blocks; block++) {
                 const uint8_t *blockStart = rowStart + block * 17;
                 const uint8_t scaleByte = blockStart[16];
-                const bool fuseMagicScale =
-                    allScalesFuseMagic || scaleByte <= 190;
+                const bool fuseMagicScale = scaleByte <= 190;
                 __m512 scaleVec;
                 if constexpr (useScaleLookup) {
                     scaleVec = _mm512_set1_ps(
@@ -2025,13 +2013,8 @@ namespace fastllm {
                     }
                     const __m512 sum = _mm512_dpbf16_ps(
                         _mm512_setzero_ps(), vi, vw);
-                    __m512 adjustedSum;
-                    if constexpr (allScalesFuseMagic) {
-                        adjustedSum = sum;
-                    } else {
-                        adjustedSum = fuseMagicScale ?
-                            sum : _mm512_mul_ps(sum, magicVec);
-                    }
+                    const __m512 adjustedSum = fuseMagicScale ?
+                        sum : _mm512_mul_ps(sum, magicVec);
                     scaledSums[row] = _mm512_fmadd_ps(
                         adjustedSum, scaleVec, scaledSums[row]);
                 }
@@ -2048,6 +2031,40 @@ namespace fastllm {
 #endif
     }
 
+    // Reuse each input vector across independent output columns. Keep each
+    // column's original K order, BF16 dot, FP32 FMA and horizontal reduction.
+    // Called only when all scales can use the precombined lookup table.
+    template <int Rows>
+    static int Block32Columns(const void *A, long lda, const void *B, long ldb,
+                              void *C, long ldc, int m, int st, int end) {
+#if defined(__AVX512BF16__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        // Limit simultaneous accumulators as row reuse increases.
+        constexpr int cols = Rows <= 3 ? 4 : 2;
+        const auto lookup = NVFP4BFloat16Lookup_AVX512BF16();
+        for (; st + cols <= end; st += cols) {
+            __m512 acc[cols][Rows] = {};
+            for (int b = 0; b < m / 32; ++b) {
+                __m512bh x[Rows];
+                for (int r = 0; r < Rows; ++r)
+                    x[r] = (__m512bh)_mm512_loadu_si512((const uint8_t *)A + size_t(r) * lda + size_t(b) * 64);
+                for (int c = 0; c < cols; ++c) {
+                    const auto *p = (const uint8_t *)B + size_t(st + c) * ldb + b * 17;
+                    const auto w = NVFP4ToBFloat16Linear_AVX512BF16<true>(p, lookup);
+                    const auto scale = _mm512_set1_ps(NVFP4_E8M0_COMBINED_SCALE_LOOKUP[p[16]]);
+                    for (int r = 0; r < Rows; ++r) {
+                        const auto partial = _mm512_dpbf16_ps(_mm512_setzero_ps(), x[r], w);
+                        acc[c][r] = _mm512_fmadd_ps(partial, scale, acc[c][r]);
+                    }
+                }
+            }
+            for (int c = 0; c < cols; ++c)
+                for (int r = 0; r < Rows; ++r)
+                    ((float *)((uint8_t *)C + size_t(r) * ldc))[st + c] = _mm512_reduce_add_ps(acc[c][r]);
+        }
+#endif
+        return st;
+    }
+
     bool FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
@@ -2058,15 +2075,12 @@ namespace fastllm {
         if ((m & 31) != 0) {
             return false;
         }
-        // Removing the per-block overflow guard helps the memory-bound
-        // single-row GEMV.  Multi-row kernels reuse each decoded weight and
-        // did not benefit consistently, so keep their smaller generic body.
-        if (n == 1 && useScaleLookup && allScalesFuseMagic) {
-            return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<
-                1, true, true, true, true>(
-                A, lda, B, ldb, C, ldc, m, st, end);
-        }
+        // Unaligned tails and weights without a scale bound use the general loop.
 #define FASTLLM_RUN_NVFP4_BLOCK32_FULL(ROWS) \
+        if (useScaleLookup && allScalesFuseMagic) { \
+            st = Block32Columns<ROWS>(A, lda, B, ldb, C, ldc, m, st, end); \
+            if (st == end) return true; \
+        } \
         if (useScaleLookup) { \
             return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run< \
                 ROWS, true, true, true>( \

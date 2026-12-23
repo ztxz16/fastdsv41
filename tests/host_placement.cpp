@@ -14,6 +14,11 @@ int main() {
 #if defined(_WIN32) || defined(DSV41_PORTABLE_HOST)
     assert(n==1 && t.nodes.front()==-1);
 #endif
+    const auto aliases = host::moeDeviceMap({{"host",2},{"numa",1},{"cpu",3},{"cuda:1",4},{"disk",1}});
+    assert(aliases.size()==3 && aliases.at("numa")==6 && aliases.at("cuda:1")==4 && aliases.at("disk")==1);
+    assert(host::moeDeviceMap(aliases)==aliases);
+    const host::Topology local{{-1},{{}}};
+    assert(local.shards(80)==1 && local.nodeForCpu(0)==-1);
     host::Topology mock{{3,6,8,9},{{2,6},{3},{8},{9}}};
     assert(mock.shards(3)==2 && mock.shards(6)==4 && mock.shards(8)==4);
     assert(mock.nodeForCpu(2)==3 && mock.nodeForCpu(3)==6 && mock.nodeForCpu(0)==-1);
