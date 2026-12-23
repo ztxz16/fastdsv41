@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include "gguf.h"
+#include "dsv41_io.h"
 #include "ggufdirectmerge.h"
 
 typedef uint16_t ggml_fp16_t;
@@ -826,26 +827,10 @@ namespace fastllm {
 
     void ReadGGUFTensorBytes(const std::string &fileName, uint64_t offset,
                              uint8_t *destination, uint64_t bytes) {
-        struct CloseFile { void operator()(FILE *file) const { fclose(file); } };
-        std::unique_ptr<FILE, CloseFile> file(fopen(fileName.c_str(), "rb"));
-        if (!file) throw std::runtime_error("Cannot open GGUF weight file: " + fileName);
-        if (offset > (uint64_t)std::numeric_limits<int64_t>::max())
-            throw std::runtime_error("GGUF weight offset is out of range: " + fileName);
-#if defined(_WIN32) || defined(_WIN64)
-        const int seekResult = _fseeki64(file.get(), (int64_t)offset, SEEK_SET);
-#else
-        if (offset > (uint64_t)std::numeric_limits<off_t>::max())
-            throw std::runtime_error("GGUF weight offset exceeds platform range: " + fileName);
-        const int seekResult = fseeko(file.get(), (off_t)offset, SEEK_SET);
-#endif
-        if (seekResult != 0) throw std::runtime_error("Cannot seek GGUF weight file: " + fileName);
-        while (bytes != 0) {
-            const size_t chunk = (size_t)std::min<uint64_t>(bytes, 1ULL << 30);
-            if (fread(destination, 1, chunk, file.get()) != chunk)
-                throw std::runtime_error("Truncated GGUF weight file: " + fileName);
-            destination += chunk;
-            bytes -= chunk;
-        }
+        // Small expert tensors already have one worker per job. Only split
+        // very large tables (e.g. Engram) into independent positioned reads.
+        if (bytes >= (1ull << 30)) dsv41::readRange(fileName, offset, destination, bytes);
+        else dsv41::readTensor(fileName, offset, destination, bytes);
     }
 
     // Resolve optional tensor-wide scales after collecting every shard. The

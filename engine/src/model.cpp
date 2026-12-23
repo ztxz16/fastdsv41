@@ -4554,7 +4554,7 @@ namespace fastllm {
                                     model->GetWeightLoadPriority(b, {});
                          });
 
-        int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
+        const int threadNum = std::clamp(dsv41::loadThreads, 1, 64);
         std::mutex locker;
         int cnt = 0;
         uint64_t completedLoadBytes = 0;
@@ -4615,6 +4615,17 @@ namespace fastllm {
             for (const auto &rule : group.rules) ++mergeOutputUses[rule.output];
 #ifdef USE_NUMAS
         const bool planHostImport = HostMoeServingImport(*model);
+        int numaShards = 0;
+        auto hostShards = [&](const std::string &name) {
+            const auto device = DirectHostMoeDevice(*model, name);
+            if (device.empty()) return -1;
+            if (device == "cpu") return 0;
+            if (!numaShards) {
+                HostMoePlacementScope bound(false);
+                numaShards = GetNumasMoeShardCount();
+            }
+            return numaShards;
+        };
         auto prepareGgufHostWeight = [](Data &weight, const std::string &type) {
             if (!weight.cpuData || weight.isFake || weight.isDiskWeight || weight.mapFile ||
                 weight.dims.size() != 2 || weight.dims[0] % GetNumasMoeShardCount() != 0 ||
@@ -4639,13 +4650,18 @@ namespace fastllm {
                 std::vector<int> dims;
                 uint64_t bytes = 0;
 #ifdef USE_NUMAS
-                bool registerHost = false;
+                int hostNodes = -1;
 #endif
             };
             std::unordered_map<std::string, size_t> positions;
             for (size_t i = 0; i < loadTensors.size(); ++i) positions.emplace(loadTensors[i], i);
             std::vector<bool> claimed(loadTensors.size(), false);
             std::vector<LoadJob> jobs;
+#ifdef USE_NUMAS
+            // Only exclusive gate/up pairs may transfer their input nodes
+            // out of the publication lock. Packed GGUF keeps its own merge.
+            std::map<std::string, int> hostGateUps;
+#endif
             for (size_t i = 0; i < loadTensors.size(); ++i) {
                 if (claimed[i]) continue;
                 LoadJob job;
@@ -4688,6 +4704,15 @@ namespace fastllm {
                             }
                             job.inputs.push_back(task->second);
                         }
+#ifdef USE_NUMAS
+                        if (eligible && planHostImport && rule.type == "linearSwiglu" &&
+                            job.inputs.size() == 2 && job.inputs[0]->tensor.type == GGML_TYPE_MXFP4 &&
+                            job.inputs[1]->tensor.type == GGML_TYPE_MXFP4 &&
+                            model->moeLinears.count(rule.inputs[0]) && model->moeLinears.count(rule.inputs[1])) {
+                            const int nodes = hostShards(rule.output);
+                            if (nodes >= 0) hostGateUps.emplace(rule.output, nodes);
+                        }
+#endif
                         if (eligible && GetGGUFDirectMergeLayout(job.inputs, job.dims, job.bytes)) {
                             job.merge = &rule;
                             for (const auto &name : rule.inputs) claimed[positions.at(name)] = true;
@@ -4703,10 +4728,9 @@ namespace fastllm {
                         job.merge->inputs.size() == 2 && model->moeLinears.count(job.merge->inputs[0]) &&
                         model->moeLinears.count(job.merge->inputs[1]) :
                         matches.empty() && !mergeOutputUses.count(name) && model->moeLinears.count(name);
-                    job.registerHost = routed && special != model->specialWeights.end() &&
-                        (job.merge || special->second == "linearColumn") &&
-                        DeviceNameMatchesType(DirectHostMoeDevice(*model, name), "numa") &&
-                        model->ShouldRegisterSpecialWeightForDeviceType(name, "numa");
+                    if (routed && special != model->specialWeights.end() &&
+                        (job.merge || special->second == "linearColumn"))
+                        job.hostNodes = hostShards(name);
                 }
 #endif
                 claimed[i] = true;
@@ -4817,7 +4841,7 @@ namespace fastllm {
                             merged.cpuData = mergedBuffer.release();
                             if (merged.dims.size() == 2) merged.CalcWeightSum();
 #ifdef USE_NUMAS
-                            if (job.registerHost) prepareGgufHostWeight(merged, job.merge->type);
+                            if (job.hostNodes > 0) prepareGgufHostWeight(merged, job.merge->type);
 #endif
                             std::lock_guard<std::mutex> weightGuard(locker);
                             auto inserted = model->weight.weight.insert(ready.extract(job.merge->output));
@@ -4830,9 +4854,12 @@ namespace fastllm {
                             finishMergedWeight(*job.merge, inserted.position->second);
                         } else {
 #ifdef USE_NUMAS
-                            if (job.registerHost) prepareGgufHostWeight(*loadWeights[i], "linearColumn");
+                            if (job.hostNodes >= 0 && loadWeights[i]->dataType == NVFP4)
+                                TryImportHostMoeBlock32(*loadWeights[i], *loadWeights[i], nullptr, job.hostNodes);
+                            else if (job.hostNodes > 0)
+                                prepareGgufHostWeight(*loadWeights[i], "linearColumn");
 #endif
-                            std::lock_guard<std::mutex> weightGuard(locker);
+                            std::unique_lock<std::mutex> weightGuard(locker);
                             allFinishNames.insert(weightName);
                             // 检查是否需要合并权重
                             bool needMerge = false;
@@ -4867,6 +4894,14 @@ namespace fastllm {
                                     if (allWeightNames.find(it.inputs[0]) == allWeightNames.end()) {
                                         continue;
                                     }
+#ifdef USE_NUMAS
+                                    auto gateUp = hostGateUps.find(it.output);
+                                    if (gateUp != hostGateUps.end() && TryImportHostGateUp(
+                                            model->weight, it, weightGuard, gateUp->second)) {
+                                        finishMergedWeight(it, model->weight[it.output]);
+                                        continue;
+                                    }
+#endif
                                     int dim0Len = 0;
                                     bool allBasalt = isBasalt;
                                     for (auto input : it.inputs) {
