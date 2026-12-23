@@ -7,19 +7,9 @@ namespace dsv41 {
 namespace {
 using BF=__nv_bfloat16;
 __device__ __forceinline__ float rounded(float f) { return __bfloat162float(__float2bfloat16_rn(f)); }
-__device__ __forceinline__ void store(uint8_t *row,int width,int col,float v) {
-    float a=fmaxf(1.e-4f,fabsf(v));
-#pragma unroll
-    for(int d=16;d;d>>=1)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,d));
-    const unsigned bits=__float_as_uint(a*(1.f/448.f));
-    const unsigned e=(bits>>23)+((bits&0x7fffff)!=0);
-    if(!(col&31))row[width+col/32]=uint8_t(e);
-    const float code=e<254?v*__uint_as_float((254u-e)<<23):v/__uint_as_float(e<<23);
-    row[col]=__nv_fp8_e4m3(code).__x;
-}
 __global__ void pack(const BF* input,uint8_t* output,int width) {
     int col=blockIdx.x*256+threadIdx.x;
-    if(col<width)store(output+size_t(blockIdx.y)*2*width,width,col,
+    if(col<width)storeMX(output+size_t(blockIdx.y)*2*width,width,col,
         __bfloat162float(input[size_t(blockIdx.y)*width+col]));
 }
 __device__ __forceinline__ unsigned unpack(uint16_t v) {
@@ -35,7 +25,7 @@ __device__ __forceinline__ void fragment(const uint8_t *row,int b,int lane,unsig
 }
 // The mailbox publishes resident and staged slots separately. Each pass
 // touches only its own active routes, including for a partially filled tile.
-template<bool Gate, int Splits>
+template<bool Gate, int Splits, int Tiles = 4>
 __global__ void project(const uint8_t *__restrict__ x, const uint8_t *__restrict__ records,
         const int32_t *__restrict__ slots,const int32_t *__restrict__ routes,
         const float *__restrict__ scores, void *__restrict__ y,int count,
@@ -59,7 +49,7 @@ __global__ void project(const uint8_t *__restrict__ x, const uint8_t *__restrict
     const int split=warp%Splits, tile=warp/Splits;
     const auto *matrix=records+size_t(slot)*stride+offset;
     const auto *scales=matrix+size_t(Gate?2*cols:cols)*(k/2);
-    const int col=blockIdx.x*(Gate?32:64)+tile*(Gate?8:16)+g;
+    const int col=blockIdx.x*(Gate?8:16)*Tiles+tile*(Gate?8:16)+g;
     const int delta=Gate?cols:8;
     const int route=routes[first+(g<len?g:0)];
     const auto *row=x+size_t(Gate?route/topk:route)*2*k;
@@ -91,22 +81,26 @@ __global__ void project(const uint8_t *__restrict__ x, const uint8_t *__restrict
             if(limit>0){a=fminf(a,limit);u=fmaxf(-limit,fminf(u,limit));}
             int idx=routes[first+r];
             float y0=rounded(__fmul_rn(__fmul_rn(FastllmCudaBFloat16Silu(a,silu),u),scores[idx]));
-            store(static_cast<uint8_t*>(y)+size_t(idx)*cols*2,cols,32*blockIdx.x+lane,y0);
+            storeMX(static_cast<uint8_t*>(y)+size_t(idx)*cols*2,cols,32*blockIdx.x+lane,y0);
         }
     } else {
-        __shared__ float block[Splits][8][68];
+        // Two tiles cut CTA size in half. Keep eight K splits and the
+        // original FP32 fold order; assign one warp per 32 output channels.
+        constexpr int width = Tiles * 16;
+        static_assert(width == 32 || width == 64);
+        __shared__ float block[Splits][8][width+4];
 #pragma unroll
         for(int t=0;t<2;t++) {
             block[split][part*2+t][tile*16+g]=acc[t];
             block[split][part*2+t][tile*16+g+8]=acc[t+2];
         }
         __syncthreads();
-        for(int r=warp;r<2*len;r+=4*Splits) {
+        for(int r=warp;r<(width/32)*len;r+=Tiles*Splits) {
             float a=0;
 #pragma unroll
-            for(int i=0;i<Splits;i++)a+=block[i][r/2][(r%2)*32+lane];
-            int idx=routes[first+r/2];
-            static_cast<float*>(y)[size_t(idx)*cols+blockIdx.x*64+(r%2)*32+lane]=rounded(a);
+            for(int i=0;i<Splits;i++)a+=block[i][r/(width/32)][(r%(width/32))*32+lane];
+            int idx=routes[first+r/(width/32)];
+            static_cast<float*>(y)[size_t(idx)*cols+blockIdx.x*width+(r%(width/32))*32+lane]=rounded(a);
         }
     }
 #endif
@@ -127,7 +121,7 @@ bool launchGrouped(const void *input,void *activation,const uint8_t *records,
         static_cast<const uint8_t*>(input),records,slots,routes,scores,activation,count,
         hidden,inter,topk,stride,0,limit,silu);
     if(cudaGetLastError()!=cudaSuccess)return false;
-    project<false,8><<<dim3(hidden/64,count),1024,0,cudaStreamPerThread>>>(
+    project<false,8,2><<<dim3(hidden/32,count),512,0,cudaStreamPerThread>>>(
         static_cast<const uint8_t*>(activation),records,slots,routes,nullptr,out,count,
         inter,hidden,topk,stride,down,0,nullptr);
     return cudaGetLastError()==cudaSuccess;

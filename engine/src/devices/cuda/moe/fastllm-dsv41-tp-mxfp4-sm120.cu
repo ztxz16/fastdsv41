@@ -154,7 +154,15 @@ __global__ void PackLaneMajor(uint8_t *data, int rows) {
 }
 
 __device__ inline void laneFragment(const uint8_t *matrix, int slot, int lane, unsigned (&pair)[2]) {
-    const unsigned word = reinterpret_cast<const unsigned *>(matrix)[slot * 32 + lane];
+    const unsigned *ptr = reinterpret_cast<const unsigned *>(matrix) + slot * 32 + lane;
+    // Each warp streams a full cache line of one-use weights. Keep L1 for
+    // the activation, scale and route data reused across output channels.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    unsigned word;
+    asm("ld.global.L1::no_allocate.u32 %0, [%1];" : "=r"(word) : "l"(ptr));
+#else
+    const unsigned word = *ptr;
+#endif
     pair[0] = unpack(word);
     pair[1] = unpack(word >> 16);
 }
@@ -335,7 +343,7 @@ __global__ void Down(const uint8_t *act, const uint8_t *packed, const int *ids,
         // both halves of m16n8k32 instead of duplicating the activations.
         // Preserve K order, per-row scales and the BF16 rounding point.
         constexpr int groups = Inter / 32;
-#pragma unroll 3
+#pragma unroll
         for (int k = 0; k < groups; ++k) {
             const int slot = (col / 8) * groups + k;
             const auto *a = reinterpret_cast<const unsigned *>(x + k * 32) + lane % 4;

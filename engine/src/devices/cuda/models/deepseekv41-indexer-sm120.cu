@@ -241,62 +241,78 @@ template<bool BlockMax>
 __global__ void V41PackedIndexScore(const V41DecodeIndexDescriptor *rows, const uint8_t *queries, int ratio) {
     const auto &row = rows[blockIdx.y];
     const int lane = threadIdx.x % 32, group = lane / 4, member = lane % 4;
-    const int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 16;
     const int visible = min(row.count, (row.position + 1) / ratio);
-    if constexpr (BlockMax) {
-        const int size = row.candidateBlockSize, block = first / size + lane;
-        if (lane < 16 / size && block < row.blocks && block * size >= visible)
-            row.blockScores[block] = -INFINITY;
-    }
-    if (first >= visible) return;
-    const int last = min(15, row.count - first - 1);
-    const auto *keys = reinterpret_cast<const unsigned *>(row.packedKeys) + size_t(first) * 17;
-    const auto *lower = keys + min(group, last) * 17;
-    const auto *upper = keys + min(group + 8, last) * 17;
-    unsigned keyFragment[2][4];
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int word = k * 8 + member;
-        keyFragment[k][0] = lower[word]; keyFragment[k][1] = upper[word];
-        keyFragment[k][2] = lower[word + 4]; keyFragment[k][3] = upper[word + 4];
-    }
-    const unsigned keyScales = (lane & 1) ? upper[16] : lower[16];
-    const auto *query = reinterpret_cast<const unsigned *>(queries) + size_t(blockIdx.y) * 32 * 20;
-    float lo = 0.f, hi = 0.f;
-#pragma unroll
-    for (int head = 0; head < 32; head += 8) {
-        const auto *q = query + (head + group) * 20;
-        const unsigned queryScales = q[16];
-        float dots[4]{};
+    auto tile = [&](int first) {
+        if constexpr (BlockMax) {
+            const int size = row.candidateBlockSize, block = first / size + lane;
+            if (lane < 16 / size && block < row.blocks && block * size >= visible)
+                row.blockScores[block] = -INFINITY;
+        }
+        if (first >= visible) return;
+        if constexpr (!BlockMax) {
+            if (row.useCandidates) {
+                // A whole warp owns one aligned tile. Masked keys are ignored by
+                // TopK, so avoid unpacking a tile with no selected block.
+                const int key = first + (lane & 15);
+                const bool selected = key < visible && row.candidates[key / row.candidateBlockSize];
+                if (!__any_sync(~0u, selected)) return;
+            }
+        }
+        const int last = min(15, row.count - first - 1);
+        const auto *keys = reinterpret_cast<const unsigned *>(row.packedKeys) + size_t(first) * 17;
+        const auto *lower = keys + min(group, last) * 17;
+        const auto *upper = keys + min(group + 8, last) * 17;
+        unsigned keyFragment[2][4];
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-            const unsigned b[2] = {q[k * 8 + member], q[k * 8 + member + 4]};
-            Dot64(dots, keyFragment[k], b, (keyScales >> (k * 16)) & 65535,
-                  (queryScales >> (k * 16)) & 65535);
+            const int word = k * 8 + member;
+            keyFragment[k][0] = lower[word]; keyFragment[k][1] = upper[word];
+            keyFragment[k][2] = lower[word + 4]; keyFragment[k][3] = upper[word + 4];
         }
-        const float w0 = row.weights[head + member * 2], w1 = row.weights[head + member * 2 + 1];
-        // Relay the two running sums through the four lanes in ascending head
-        // order, preserving the original FP32 FMA sequence through near ties.
+        const unsigned keyScales = (lane & 1) ? upper[16] : lower[16];
+        const auto *query = reinterpret_cast<const unsigned *>(queries) + size_t(blockIdx.y) * 32 * 20;
+        float lo = 0.f, hi = 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            lo = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[1], 0.f), w1, fmaf(fmaxf(dots[0], 0.f), w0, lo)), j, 4);
-            hi = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[3], 0.f), w1, fmaf(fmaxf(dots[2], 0.f), w0, hi)), j, 4);
+        for (int head = 0; head < 32; head += 8) {
+            const auto *q = query + (head + group) * 20;
+            const unsigned queryScales = q[16];
+            float dots[4]{};
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const unsigned b[2] = {q[k * 8 + member], q[k * 8 + member + 4]};
+                Dot64(dots, keyFragment[k], b, (keyScales >> (k * 16)) & 65535,
+                      (queryScales >> (k * 16)) & 65535);
+            }
+            const float w0 = row.weights[head + member * 2], w1 = row.weights[head + member * 2 + 1];
+            // Relay the two running sums through the four lanes in ascending head
+            // order, preserving the original FP32 FMA sequence through near ties.
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                lo = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[1], 0.f), w1, fmaf(fmaxf(dots[0], 0.f), w0, lo)), j, 4);
+                hi = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[3], 0.f), w1, fmaf(fmaxf(dots[2], 0.f), w0, hi)), j, 4);
+            }
         }
-    }
-    const float lowerSum = __shfl_sync(0xffffffff, lo, (lane % 8) * 4);
-    const float upperSum = __shfl_sync(0xffffffff, hi, (lane % 8) * 4);
-    if (lane >= 16) return;
-    const int key = first + lane;
-    const float score = lane < 8 ? lowerSum : upperSum;
-    if (key < visible) row.scores[key] = score;
-    if constexpr (BlockMax) {
-        const int size = row.candidateBlockSize;
-        float maximum = key < visible ? score : -INFINITY;
-        for (int offset = size / 2; offset; offset /= 2)
-            maximum = fmaxf(maximum, __shfl_down_sync(0xffff, maximum, offset, size));
-        if (lane % size == 0 && key < visible)
-            row.blockScores[key / size] = key / size == (visible - 1) / size ? INFINITY : maximum;
-    }
+        const float lowerSum = __shfl_sync(0xffffffff, lo, (lane % 8) * 4);
+        const float upperSum = __shfl_sync(0xffffffff, hi, (lane % 8) * 4);
+        if (lane >= 16) return;
+        const int key = first + lane;
+        const float score = lane < 8 ? lowerSum : upperSum;
+        if (key < visible) row.scores[key] = score;
+        if constexpr (BlockMax) {
+            const int size = row.candidateBlockSize;
+            float maximum = key < visible ? score : -INFINITY;
+            for (int offset = size / 2; offset; offset /= 2)
+                maximum = fmaxf(maximum, __shfl_down_sync(0xffff, maximum, offset, size));
+            if (lane % size == 0 && key < visible)
+                row.blockScores[key / size] = key / size == (visible - 1) / size ? INFINITY : maximum;
+        }
+    };
+    // Replay uses a fixed capacity. Avoid dispatching thousands of empty
+    // CTAs when only the beginning of a large context is live.
+    const int stride = gridDim.x * (blockDim.x / 32) * 16;
+    for (int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 16;
+         first < row.count; first += stride)
+        tile(first);
 }
 
 #include "deepseekv41-indexer-cluster.cuh"
@@ -319,7 +335,7 @@ void ClusterTopK(const V41DecodeIndexDescriptor *rows, int batch, int ratio, int
 void Fp4Verify(const V41DecodeIndexDescriptor *rows, const uint8_t *query, int batch, int capacity, int ratio,
                bool blockMax, bool packedKeys) {
     if (packedKeys) {
-        dim3 grid((capacity + 63) / 64, batch);
+        dim3 grid(min(256, (capacity + 63) / 64), batch);
         if (blockMax)
             V41PackedIndexScore<true><<<grid, 128, 0, cudaStreamPerThread>>>(rows, query, ratio);
         else
