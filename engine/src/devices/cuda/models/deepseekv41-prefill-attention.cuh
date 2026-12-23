@@ -76,7 +76,7 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
     const int64_t total = int64_t(ringRows) + rows + cap;
     const size_t keyBytes = size_t(total) * 512 * sizeof(__nv_bfloat16);
     const size_t indexBytes = size_t(rows) * width * sizeof(int32_t);
-    const size_t scratchBytes = keyBytes + indexBytes + sizeof(int);
+    const size_t scratchBytes = keyBytes + indexBytes + (size_t(rows) + 1) * sizeof(int);
     // Bound staging independently from the MMA packer. The full index
     // matrix alone can exceed 64 MiB. TryMalloc still permits fallback.
     if (!width || total > std::numeric_limits<int>::max() ||
@@ -114,5 +114,21 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
     FastllmCudaHybridCheck(cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
     FastllmCudaHybridCheck(cudaStreamSynchronize(cudaStreamPerThread));
     if (invalid) return false;
-    return FastllmCudaSm75PrefillAttention(q, latent, selected, scale, output, &sink);
+    // A single tiny, non-FP16 query must not force the preceding
+    // tiles (or every other token in the chunk) back to scalar math.
+    int *fallbackRows = unsafe + 1;
+    if (!FastllmCudaSm75PrefillAttention(q, latent, selected, scale, output, &sink, fallbackRows))
+        return false;
+    V41SparseAttentionKernel<__nv_bfloat16, kAttnHeadsPerBlock, true, 1, true>
+        <<<dim3(rows, heads / kAttnHeadsPerBlock), kAttnThreads, 0, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(q.cudaData), static_cast<const __nv_bfloat16 *>(chunk.cudaData),
+            ring && !ringPacked ? static_cast<const __nv_bfloat16 *>(ring->cudaData) : nullptr,
+            hasCompressed && !cmpPacked ? static_cast<const __nv_bfloat16 *>(compressed->cudaData) : nullptr,
+            ringPacked ? static_cast<const uint8_t *>(ring->cudaData) : nullptr,
+            cmpPacked ? static_cast<const uint8_t *>(compressed->cudaData) : nullptr,
+            hasCompressed ? static_cast<const int32_t *>(indices->cudaData) : nullptr,
+            static_cast<const float *>(sink.cudaData), rows, heads, 512, window, cap, top, start,
+            scale, static_cast<__nv_bfloat16 *>(output.cudaData), ringMode, ringPacked ? ring->dims[2] : 0,
+            cmpMode, cmpPacked ? compressed->dims[2] : 0, nullptr, fallbackRows);
+    return V41CheckLaunch("Sm75PrefillRows");
 }

@@ -3765,8 +3765,8 @@ namespace {
                              int ringMode, int ringRowBytes, int cmpMode, int cmpRowBytes,
                              const V41AttentionDescriptor *descriptors = nullptr,
                              const int *fallbackRows = nullptr) {
+        if (fallbackRows && !fallbackRows[blockIdx.x]) return;
         if constexpr (BATCHED) {
-            if (fallbackRows && !fallbackRows[blockIdx.x]) return;
             const auto &d = descriptors[blockIdx.x];
             q = d.q; chunkKV = d.chunkKV; ringKV = d.ringKV; compressedKV = d.compressedKV;
             ringKV8 = d.ringKV8; compressedKV8 = d.compressedKV8; cmpIdx = d.indices; out = d.output;

@@ -24,10 +24,10 @@ __device__ __forceinline__ uint32_t GlmHalfPair(half a, half b) {
     return uint32_t(__half_as_ushort(a)) | (uint32_t(__half_as_ushort(b)) << 16);
 }
 __global__ void GlmPackVectors(const __nv_bfloat16 *x, half *out, int *exponents, int *bad,
-                              const float *sink = nullptr, int heads = 0) {
+                              const float *sink = nullptr, int heads = 0, int *fallbackRows = nullptr) {
     const int v = blockIdx.x, tid = threadIdx.x;
     if (v == 0 && sink && tid < heads && !isfinite(sink[tid])) atomicExch(bad, 1);
-    __shared__ float maxima[128];
+    __shared__ float maxima[4];
     __shared__ int exponent;
     float m = 0;
     bool valid = true;
@@ -36,15 +36,14 @@ __global__ void GlmPackVectors(const __nv_bfloat16 *x, half *out, int *exponents
         m = fmaxf(m, fabsf(f));
         valid = valid && isfinite(f);
     }
-    maxima[tid] = m;
+    for (int step = 16; step; step >>= 1)
+        m = fmaxf(m, __shfl_down_sync(0xffffffff, m, step));
+    if ((tid & 31) == 0)
+        maxima[tid / 32] = m;
     __syncthreads();
-    for (int s = 64; s; s >>= 1) {
-        if (tid < s)
-            maxima[tid] = fmaxf(maxima[tid], maxima[tid + s]);
-        __syncthreads();
-    }
     if (tid == 0) {
-        int e = 14 - (maxima[0] > 0 ? ilogbf(maxima[0]) : 0);
+        float peak = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+        int e = 14 - (peak > 0 ? ilogbf(peak) : 0);
         exponent = max(0, min(32, e));
         exponents[v] = exponent;
     }
@@ -56,14 +55,15 @@ __global__ void GlmPackVectors(const __nv_bfloat16 *x, half *out, int *exponents
         valid = valid && isfinite(f) && __half2float(h) == f;
     }
     if (!valid)
-        atomicExch(bad, 1);
+        atomicExch(fallbackRows ? fallbackRows + v / heads : bad, 1);
 }
 constexpr int kGlmPrefillSharedBytes =
     (32 * 520 + 16 * 520 + 3 * 32 * 24) * 2 + (2 * 32 * 16 + 32 * 24 + 32 * 3) * 4 + 16 * 2 * 4;
 __global__ void __launch_bounds__(256)
     GlmPrefillAttention(const half *q, const half *kv, const int *qexp, const int *kexp, const int *indices,
                         int count, int cap, int heads, float scale, __nv_bfloat16 *out,
-                        const float *sink) {
+                        const float *sink, const int *fallbackRows) {
+    if (fallbackRows && fallbackRows[blockIdx.y]) return;
     extern __shared__ unsigned char bytes[];
     half *queries = reinterpret_cast<half *>(bytes);
     half *keys = queries + 32 * 520;
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(256)
 // late packing failure so the caller can recompute every row in fallback.
 bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::Data &latent,
                                     const fastllm::Data &indices, float scale, fastllm::Data &output,
-                                    const fastllm::Data *sink) {
+                                    const fastllm::Data *sink, int *fallbackRows) {
     if (FastllmCudaRuntimeArch() != 75 || query.dims[1] < 128 || !std::isfinite(scale) || scale <= 0 ||
         scale > 1)
         return false;
@@ -271,12 +271,18 @@ bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::
     }
     const int rows = query.dims[1], heads = query.dims[2];
     const int capacity = latent.dims[1], count = indices.dims[2];
-    constexpr int batch = 128;
-    const size_t bytes = (size_t(batch) * heads + capacity) * 1028 + sizeof(int);
-    if (bytes > 256ull * 1024 * 1024)
-        return false;
+    // Amortize the host-side exactness check on long prompts without
+    // increasing the scratch limit. Retry smaller tiles under pressure.
+    int batch = 1024;
     void *allocation = nullptr;
-    if (FastllmCudaTryMalloc(&allocation, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    for (; batch >= 128; batch /= 2) {
+        if (batch > rows) continue;
+        const size_t bytes = (size_t(batch) * heads + capacity) * 1028 + sizeof(int);
+        if (bytes <= 256ull * 1024 * 1024 &&
+            FastllmCudaTryMalloc(&allocation, bytes) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+            break;
+    }
+    if (batch < 128)
         return false;
     struct Scratch {
         void *ptr;
@@ -298,22 +304,29 @@ bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::
     output.Resize(query.dims);
     output.ToDevice(fastllm::DataDevice::CUDA, query.dataDeviceIds, false);
     output.Allocate(false);
+    if (fallbackRows)
+        FastllmCudaHybridCheck(cudaMemsetAsync(fallbackRows, 0, sizeof(int) * rows, stream));
     for (int first = 0; first < rows; first += batch) {
+        int *mask = fallbackRows ? fallbackRows + first : nullptr;
         const int n = std::min(batch, rows - first);
         GlmPackVectors<<<n * heads, 128, 0, stream>>>(static_cast<const __nv_bfloat16 *>(query.cudaData) +
                                                           size_t(first) * heads * 512,
-                                                      q, qe, unsafe);
-        int invalid = 0;
-        FastllmCudaHybridCheck(
-            cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
-        FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
-        if (invalid)
-            return false;
+                                                      q, qe, unsafe, nullptr, heads, mask);
+        // With a per-row fallback the shared KV and sink are the only
+        // global checks. Later query tiles stay entirely on the stream.
+        if (!mask || !first) {
+            int invalid = 0;
+            FastllmCudaHybridCheck(
+                cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
+            if (invalid)
+                return false;
+        }
         GlmPrefillAttention<<<dim3(heads / 32, n), 256, kGlmPrefillSharedBytes, stream>>>(
             q, kv, qe, ke, static_cast<const int *>(indices.cudaData) + size_t(first) * count, count,
             capacity, heads, scale,
             static_cast<__nv_bfloat16 *>(output.cudaData) + size_t(first) * heads * 512,
-            sink ? static_cast<const float *>(sink->cudaData) : nullptr);
+            sink ? static_cast<const float *>(sink->cudaData) : nullptr, mask);
         FastllmCudaHybridCheck(cudaGetLastError());
     }
     return true;

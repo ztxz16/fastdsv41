@@ -6688,6 +6688,100 @@ static __global__ void FastllmMxfp4BFloat16LinearSmall(
     }
 }
 
+// Turing has FP16 but no BF16 tensor cores. Both E2M1 weights and
+// block-scaled activations usually fit FP16 exactly. Shift activations
+// by seven bits (even 2^-31 is representable), undo it in the GEMM
+// epilogue, and keep one device-side exception flag per operand row.
+template<bool Weights>
+static __global__ void PackMxfp4Half(const void *src, half2 *dst, uint8_t *bad, int columns) {
+    const int row = blockIdx.x;
+    bool unsafe = false;
+    for (int i = threadIdx.x; i < columns / 2; i += blockDim.x) {
+        float2 v;
+        if constexpr (Weights) {
+            const auto *w = static_cast<const uint8_t *>(src) + size_t(row) * (columns / 32 * 17);
+            const uint8_t *block = w + (i >> 4) * 17;
+            v = fastllm::cuda::mxfp4::FP4Pair(block[i & 15], block[16]);
+        } else {
+            const unsigned pair = static_cast<const unsigned *>(src)[size_t(row) * (columns / 2) + i];
+            v = make_float2(__uint_as_float(pair << 16) * 128.f,
+                            __uint_as_float(pair & 0xffff0000u) * 128.f);
+        }
+        const half2 h = __float22half2_rn(v);
+        const float2 back = __half22float2(h);
+        unsafe |= !(isfinite(v.x) && isfinite(v.y) && v.x == back.x && v.y == back.y);
+        dst[size_t(row) * (columns / 2) + i] = h;
+    }
+    const int any = __syncthreads_or(unsafe);
+    if (threadIdx.x == 0) bad[row] = any;
+}
+
+// Recompute only exceptional cells with the original BF16 x MXFP4
+// dot product. No host flag readback or stream synchronization per expert.
+static __global__ void FinishMxfp4Half(const float *acc, __nv_bfloat16 *out,
+        const __nv_bfloat16 *x, const uint8_t *w, const uint8_t *badW, const uint8_t *badX,
+        int columns, int outputs) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t idx = size_t(row) * outputs + col;
+    const int lane = threadIdx.x & 31;
+    float value = col < outputs ? acc[idx] : 0.f;
+    // Dot uses both half-warps with the full shuffle mask.
+    unsigned mask = __ballot_sync(0xffffffff, col < outputs && (badX[row] || badW[col]));
+    while (mask) {
+        const int bit = __ffs(mask) - 1;
+        const int channel = col - lane + bit;
+        const float sum = fastllm::cuda::mxfp4::Dot(x + size_t(row) * columns,
+            w + size_t(channel) * (columns / 32 * 17), columns);
+        const float result = __shfl_sync(0xffffffff, sum, 0);
+        if (lane == bit) value = result;
+        mask &= mask - 1;
+    }
+    if (col < outputs) out[idx] = __float2bfloat16_rn(value);
+}
+
+static void Mxfp4HalfPrefill(const __nv_bfloat16 *x, const uint8_t *w, __nv_bfloat16 *out,
+                            int rows, int columns, int outputs) {
+    // Bound the activation and FP32 tiles, not the prompt length. Reuse
+    // the expanded weights across all tiles of the same expert.
+    const int capacity = std::min(rows, 4096);
+    const size_t pairs = columns / 2;
+    const size_t accBytes = size_t(capacity) * outputs * sizeof(float);
+    const size_t offset = (accBytes + 255) & ~size_t(255);
+    const size_t bytes = offset + (size_t(outputs) + capacity) * (pairs * sizeof(half2) + 1);
+    auto handle = getFastllmCublasHandle();
+    bool own = false;
+    auto *buf = static_cast<uint8_t *>(FastllmBorrowDequantScratch(bytes, nullptr, &own));
+    if (!buf) throw std::runtime_error("MXFP4 prefill workspace unavailable");
+    auto *acc = reinterpret_cast<float *>(buf);
+    auto *weights = reinterpret_cast<half2 *>(buf + offset);
+    auto *inputs = weights + outputs * pairs;
+    auto *bad = reinterpret_cast<uint8_t *>(inputs + capacity * pairs);
+    PackMxfp4Half<true><<<outputs, 256>>>(w, weights, bad, columns);
+    const float alpha = 1.f / 128.f, beta = 0.f;
+    for (int first = 0; first < rows; ) {
+        const int n = std::min(rows - first, capacity);
+        const auto *input = x + size_t(first) * columns;
+        auto *output = out + size_t(first) * outputs;
+        PackMxfp4Half<false><<<n, 256>>>(input, inputs, bad + outputs, columns);
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, outputs, n, columns,
+            &alpha, weights, CUDA_R_16F, columns, inputs, CUDA_R_16F, columns, &beta,
+            acc, CUDA_R_32F, outputs, CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            FinishMxfp4Half<<<dim3((outputs + 255) / 256, n), 256>>>(
+                acc, output, input, w, bad, bad + outputs, columns, outputs);
+        } else if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
+            FastllmMxfp4BFloat16LinearSmall<4><<<dim3((outputs + 7) / 8, (n + 3) / 4), 128>>>(
+                input, w, output, nullptr, n, columns, outputs, size_t(columns / 32) * 17);
+        } else {
+            FastllmReleaseDequantScratch(buf, own);
+            throw std::runtime_error("cublas error (Mxfp4HalfPrefill)");
+        }
+        first += n;
+    }
+    FastllmReleaseDequantScratch(buf, own);
+}
+
 #endif
 
 bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
@@ -6742,6 +6836,16 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
+
+#ifndef USE_ROCM
+    if (block32 && m % 32 == 0 && FastllmCudaRuntimeArch() == 75) {
+        Mxfp4HalfPrefill(cudaInput, static_cast<const uint8_t *>(weight.cudaData), cudaOutput, n, m, k);
+        if (cudaBiasData) FastllmCudaBiasKernel<<<n, 256>>>(cudaOutput, cudaBiasData, k);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
     bool ownScratch = false;
