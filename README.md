@@ -100,15 +100,42 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 |`--gpu --tp N --ep N --dp N`|GPU 专家，DP 需要全组 EP 且不与 KVMem 组合。DP 不是请求并发数|
 |`--threads 96 --load-threads 12`|主机推理线程数、HF 权重加载并发（默认混推 12，全 GPU 24）。主机分片自动选择|
 |`--cache 36 --layers 40`|混推每卡专家 GiB 预算和混推层数；可按设备传 `--cache 36,36`。完整草稿在其所在卡预算内扣除|
-|`--exchange auto`|交换模式；另有 off 和数值策略。以日志中 Block32 exchange 及 replacements 为准|
-|`--engram cpu`|也有 disk / cuda 接口；完整 1214 的表很大，默认 CPU|
+|`--exchange auto`|Block32 混推单请求：off 保留主存副本；auto 为主模型保留动态替换空间；正整数限制每卡每组独占槽数。以日志中的 released 为准，非启动峰值|
+|`--engram cpu`|默认 CPU 常驻；Linux 可用 mmap 加速迭代，另有 disk / cuda 接口|
 |`--kv fp4 --kvmem 4096`|KV 精度另有 fp8/bf16；驻留 token 数为 0 时关闭 KVMem，非零时分层存储|
 |`--chunk 4096 --context 98304 --batch 1`|预填充分块、单请求输入与输出总上限、最大并发。调大前重新核算显存|
 |`--dspark 5 --confidence auto`|0 关闭、1–7 指定草稿上限，阈值可给 0–1；实际采用的宽度取决于布局和图支持，并非所有组合都动态|
 |`--no-fast-prefill --no-graph`|分别关闭近似的有界 SWA 回放和 CUDA Graph；不是禁用所有量化|
 |`--history`|启用文本前缀缓存，默认关闭。已观察到冷热路径续写不完全一致|
 |`--host-mb 4096 --device-mb 3072`|预留 CPU arena 和每卡补充工作区的 MiB；封池后不自动扩容|
-|`--base DIR --draft GGUF --projector GGUF`|保留 GGUF 路径参数，未实测 GGUF；本轮验收权重为 HF 1214|
+|`--base DIR --draft GGUF --projector GGUF`|主模型传第一片 GGUF，外接草稿用 --draft；下例不含视觉塔|
+
+### GGUF 单卡混推
+
+验证组合：1214 UD-Q3_K_XL 主干、同版 MXFP8 Engram（已重排成 GGUF 分片）和 Q8_0 DSpark。下例传第一片路径，不是裸 HF Engram 目录。单张 72 GB SM120、双 NUMA 的离线测试起点：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 "$BIN" "$FIRST_GGUF" --draft "$DRAFT_GGUF" \
+  --load-threads 48 --threads 120 --cache 26 --layers 40 --exchange auto --engram cpu \
+  --kv fp4 --kvmem 4096 --context 98304 --chunk 32768 --batch 1 --dspark 5 --confidence auto \
+  --host-mb 16384 --device-mb 4096 --warm "$WARM" --suite "$SUITE"
+```
+
+外接草稿的专家为原生 Block32 时，单卡单请求会尝试在专家预算内全驻留；超过预算的三分之一则保留按比例分配。混合主干按已注册的分组做交换，只有可恢复的原生 Block32 记录能释放独占的 NUMA 副本。其他格式仍保留主机副本。检查日志中的 `Block32 exchange target` / `draft`，不要把 GPU 槽数当作释放量。交换在预热后生效，不能按节省量压缩启动内存。用 `--exchange off` 保留主机副本（不关闭草稿驻留）。长上下文回放为近似路径，部署前请验证实际任务输出。
+
+### EXL3 单卡混推
+
+1214 EXL3 2.9 bpw 仅含主模型和草稿时，启动前将 `FASTLLM_DSV41_ENGRAM_PATH` 指向同一版 1214 的完整原模型目录。不要混用旧版 Engram。双 NUMA、单张 72 GB SM120 的起点：
+
+```bash
+build/fastdsv41 "$EXL3" --threads 120 --load-threads 48 --layers 40 --engram cpu \
+  --kv fp4 --kvmem 4096 --context 98304 --batch 1 --dspark 5 --confidence auto \
+  --chunk 65536 --cache 36 --device-mb 7700 --host-mb 16384 --warm "$WARM" --suite "$SUITE"
+```
+
+- 优先解码可换成 `--chunk 16384 --cache 49 --device-mb 3200`，上下文上限不变，长提示 TTFT 增加。线程、显存预留须按机器实测，不是通用默认值。
+- 快速迭代可用 `--engram mmap`。表只读映射，按需缺页，文件必须保留且不得改写或截断。冷盘或内存紧张时可能拖慢首轮；映射失败退回常驻读取。正式部署优先使用 `cpu`。
+- 短窗口对支持的 mul1 格式直接读压缩权重，按 128 元素旋转，保持原有精度边界。其他位宽、非标准布局或受限线程池仍走原实现。
 
 ### 已知边界
 

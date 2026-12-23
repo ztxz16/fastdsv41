@@ -110,3 +110,50 @@ if(DSV41_CUDA AND BUILD_TESTING)
   target_link_libraries(moe_replay PRIVATE CUDA::cudart dl)
   add_dependencies(moe_replay moe_module)
 endif()
+
+if(DSV41_CUDA AND BUILD_TESTING)
+  # Reuse the exact engine objects without widening the service's symbol exports.
+  add_executable(exl3_replay EXCLUDE_FROM_ALL bench/exl3_replay.cpp $<TARGET_OBJECTS:dsv41_engine>)
+  target_include_directories(exl3_replay PRIVATE $<TARGET_PROPERTY:dsv41_engine,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_compile_definitions(exl3_replay PRIVATE $<TARGET_PROPERTY:dsv41_engine,INTERFACE_COMPILE_DEFINITIONS>)
+  target_compile_options(exl3_replay PRIVATE -march=native)
+  target_link_libraries(exl3_replay PRIVATE $<TARGET_PROPERTY:dsv41_engine,LINK_LIBRARIES>)
+  target_link_options(exl3_replay PRIVATE -Wl,--gc-sections)
+  foreach(name IN LISTS HOST_FENCE CUDA_FENCE)
+    target_link_options(exl3_replay PRIVATE "-Wl,--wrap=${name}")
+  endforeach()
+
+  # Only the lab replaces these symbols. Re-linking a running lab or engine is
+  # unnecessary: bind the four leaf calls in the module to their own definitions.
+  set(hot "fastllm-exl3-direct[.]cu|exl3_verify[.]cpp|verify_plan[.]cpp")
+  set(fixed "$<FILTER:$<TARGET_OBJECTS:dsv41_engine>,EXCLUDE,/(${hot})[.]o$>")
+  add_executable(exl3_lab EXCLUDE_FROM_ALL bench/exl3_lab.cpp app/main.cpp app/chat.cpp app/vision.cpp
+                 app/runtime.cpp app/guard.cpp app/external.cpp "${fixed}")
+  add_library(exl3_step MODULE EXCLUDE_FROM_ALL bench/exl3_step.cpp
+              engine/src/devices/cuda/linear/fastllm-exl3-direct.cu
+              engine/src/devices/numas/exl3_verify.cpp engine/src/devices/verify_plan.cpp engine/src/exl3.cpp)
+  set_target_properties(exl3_step PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Shared PREFIX "")
+  target_compile_options(exl3_step PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all;--generate-code=arch=compute_120f,code=sm_120f>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fvisibility=hidden;-ffunction-sections;-fdata-sections>"
+      "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fno-gnu-unique>")
+  target_link_options(exl3_step PRIVATE -Wl,--gc-sections -Wl,-Bsymbolic-functions)
+  target_compile_definitions(exl3_lab PRIVATE DSV41_LAB)
+  add_dependencies(exl3_lab exl3_step)
+  target_link_libraries(exl3_lab PRIVATE $<TARGET_PROPERTY:dsv41_engine,LINK_LIBRARIES>)
+  target_link_options(exl3_lab PRIVATE -Wl,--gc-sections)
+  foreach(target exl3_lab exl3_step)
+    target_include_directories(${target} PRIVATE app engine/src $<TARGET_PROPERTY:dsv41_engine,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:dsv41_engine,COMPILE_DEFINITIONS>)
+    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-pthread>")
+    foreach(name IN LISTS HOST_FENCE CUDA_FENCE)
+      target_link_options(${target} PRIVATE "-Wl,--wrap=${name}")
+    endforeach()
+  endforeach()
+  foreach(sym malloc calloc realloc aligned_alloc posix_memalign memalign free malloc_usable_size)
+    target_link_options(exl3_lab PRIVATE "-Wl,--export-dynamic-symbol=${sym}")
+  endforeach()
+  target_link_options(exl3_lab PRIVATE "-Wl,--export-dynamic-symbol=__wrap_*"
+      "-Wl,--export-dynamic-symbol=_Znwm*" "-Wl,--export-dynamic-symbol=_Znam*"
+      "-Wl,--export-dynamic-symbol=_ZdlPv*" "-Wl,--export-dynamic-symbol=_ZdaPv*")
+endif()
