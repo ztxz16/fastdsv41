@@ -178,7 +178,8 @@ namespace {
     template <typename ET, typename HT>
     __global__ void DsparkMarkovScoreKernel(const float *logits, const ET *embedWeight, const HT *headWeight,
                                             const int *tokens, int step, int vocab, int rank,
-                                            float *partialValue, int *partialIndex) {
+                                            float *partialValue, int *partialIndex, const float *confidence) {
+        if (confidence && confidence[step] == -FLT_MAX) return;
         __shared__ float e[kDsparkMarkovMaxRank];
         __shared__ DsBest reduce[kDsparkMarkovThreads];
 
@@ -259,7 +260,8 @@ namespace {
     template <typename ET>
     __global__ void DsparkMarkovGroupedScoreKernel(
         const float *logits, const ET *embed, const __nv_bfloat16 *head,
-        const int *tokens, int step, int vocab, float *partialValue, int *partialIndex) {
+        const int *tokens, int step, int vocab, float *partialValue, int *partialIndex, const float *confidence) {
+        if (confidence && confidence[step] == -FLT_MAX) return;
         const DsBest best = DsMarkovGroupedBest(logits, embed, head, tokens, step, vocab, 0, vocab);
         if (threadIdx.x == 0) {
             partialValue[blockIdx.x] = best.value;
@@ -297,7 +299,11 @@ namespace {
     template <typename WT>
     __global__ void DsparkMarkovReduceKernel(const float *partialValue, const int *partialIndex, int chunks,
                                              const WT *embedWeight, const int *tokens, int step, int rank,
-                                             int *outTokens, float *outEmbeds) {
+                                             int *outTokens, float *outEmbeds, const float *confidence) {
+        if (confidence && confidence[step] == -FLT_MAX) {
+            if (!threadIdx.x) outTokens[step + 1] = 0;
+            return;
+        }
         __shared__ DsBest reduce[kDsparkMarkovThreads];
         DsBest best;
         best.value = -FLT_MAX;
@@ -596,24 +602,68 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
+    // The confidence projection uses the *input* token of this step. Evaluate
+    // it before streaming the vocabulary. Match FP32 grouped GEMV: one FMA
+    // chain per lane, then an ascending pairwise reduction across 256 lanes.
+    template<typename ET>
+    __global__ void DsMarkovConfidence(const __nv_bfloat16 *hidden, const ET *embed,
+            const float *weight, const int *tokens, int step, int dim, int rank,
+            float *logits) {
+        const int tid = threadIdx.x, lane = tid & 31;
+        if (step && logits[step - 1] == -FLT_MAX) {
+            if (!tid) logits[step] = -FLT_MAX;
+            return;
+        }
+        const ET *row = embed + int64_t(tokens[step]) * rank;
+        float value = 0;
+        int i = tid;
+        for (; i < dim; i += 256) value += DsLoad(hidden + step * dim, i) * weight[i];
+        for (; i < dim + rank; i += 256) value += DsLoad(row, i - dim) * weight[i];
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset *= 2)
+            value += __shfl_down_sync(0xffffffff, value, offset);
+        __shared__ float sums[8];
+        if (!lane) sums[tid >> 5] = value;
+        __syncthreads();
+        if (tid < 32) {
+            value = lane < 8 ? sums[lane] : 0;
+            #pragma unroll
+            for (int offset = 1; offset < 8; offset *= 2)
+                value += __shfl_down_sync(0xffffffff, value, offset);
+            if (!lane) {
+                float survival = 1;
+                for (int j = 0; j <= step; ++j) {
+                    const float x = (j == step ? value : logits[j]);
+                    if (!isnan(x)) survival *= 1.f / (1.f + expf(-x));
+                }
+                // Near the boundary let the original host sigmoid decide.
+                // A skipped score always has zero survival on the host.
+                logits[step] = survival < 0.4999f ? -FLT_MAX : value;
+            }
+        }
+    }
+
     template <typename ET, typename HT>
     void DsLaunchChain(const float *logits, const Data &embedWeight, const Data &headWeight,
                        int block, int vocab, int rank, int *tokens,
-                       float *partialValue, int *partialIndex, float *outEmbeds) {
+                       float *partialValue, int *partialIndex, float *outEmbeds,
+                       const __nv_bfloat16 *hidden, int dim, const float *weight, float *confidence) {
         const ET *embedData = (const ET*)embedWeight.cudaData;
         const HT *headData = (const HT*)headWeight.cudaData;
         const bool grouped = DsGroupedScore(headWeight, vocab, rank);
         const int chunks = grouped ? kDsparkMarkovGroupedChunks : kDsparkMarkovChunks;
         for (int step = 0; step < block; step++) {
+            if (confidence) DsMarkovConfidence<ET><<<1, kDsparkMarkovThreads>>>(
+                hidden, embedData, weight, tokens, step, dim, rank, confidence);
             if (grouped) {
                 DsparkMarkovGroupedScoreKernel<ET><<<chunks, kDsparkMarkovThreads>>>(
                     logits, embedData, (const __nv_bfloat16*)headData,
-                    tokens, step, vocab, partialValue, partialIndex);
+                    tokens, step, vocab, partialValue, partialIndex, confidence);
             } else DsparkMarkovScoreKernel<ET, HT><<<kDsparkMarkovChunks, kDsparkMarkovThreads>>>(
-                logits, embedData, headData, tokens, step, vocab, rank, partialValue, partialIndex);
+                logits, embedData, headData, tokens, step, vocab, rank, partialValue, partialIndex, confidence);
             DsparkMarkovReduceKernel<ET><<<1, kDsparkMarkovThreads>>>(
                 partialValue, partialIndex, chunks, embedData, tokens, step, rank,
-                tokens, outEmbeds);
+                tokens, outEmbeds, confidence);
         }
     }
 }
@@ -755,6 +805,18 @@ extern "C" bool FastllmCudaDeepSeekV41MarkovChainDevice(const fastllm::Data &log
                                                   int block, fastllm::Data &tokenBuffer,
                                                   fastllm::Data &values, fastllm::Data &indices,
                                                   fastllm::Data &outEmbeds) {
+    return FastllmCudaDeepSeekV41AdaptiveMarkovChainDevice(logits, embedWeight, headWeight, block,
+        tokenBuffer, values, indices, outEmbeds, nullptr, nullptr, nullptr);
+}
+
+extern "C" bool FastllmCudaDeepSeekV41AdaptiveMarkovChainDevice(const fastllm::Data &logits,
+                                                  const fastllm::Data &embedWeight,
+                                                  const fastllm::Data &headWeight,
+                                                  int block, fastllm::Data &tokenBuffer,
+                                                  fastllm::Data &values, fastllm::Data &indices,
+                                                  fastllm::Data &outEmbeds,
+                                                  const fastllm::Data *hidden, const fastllm::Data *weight,
+                                                  fastllm::Data *confidence) {
     if (!DsOnCuda(logits) || !DsOnCuda(embedWeight) || !DsOnCuda(headWeight)) {
         return false;
     }
@@ -779,6 +841,16 @@ extern "C" bool FastllmCudaDeepSeekV41MarkovChainDevice(const fastllm::Data &log
         tokenBuffer.Count(0) < (uint64_t)block + 1) {
         return false;
     }
+    int dim = 0;
+    if (confidence) {
+        if (!hidden || !weight || !DsOnCuda(*hidden) || !DsOnCuda(*weight) ||
+            hidden->dataType != DataType::BFLOAT16 || weight->dataType != DataType::FLOAT32 ||
+            hidden->dims.empty() || weight->dims.size() != 2 || block < 2 || block > 8) return false;
+        dim = hidden->dims.back();
+        if (dim <= 0 || hidden->Count(0) != uint64_t(block) * dim ||
+            weight->dims[0] != 1 || weight->dims[1] != dim + rank ||
+            !DsPrepareOutput(*confidence, DataType::FLOAT32, {1, block, 1})) return false;
+    }
     if (!DsPrepareOutput(outEmbeds, DataType::FLOAT32, {1, block, rank})) {
         return false;
     }
@@ -796,7 +868,10 @@ extern "C" bool FastllmCudaDeepSeekV41MarkovChainDevice(const fastllm::Data &log
     DsDispatchMarkovWeights(embedWeight.dataType, headWeight.dataType, [&](auto et, auto ht) {
         DsLaunchChain<typename decltype(et)::Type, typename decltype(ht)::Type>(
             logitsData, embedWeight, headWeight, block, vocab, rank,
-            tokens, partialValue, partialIndex, embedsData);
+            tokens, partialValue, partialIndex, embedsData,
+            confidence ? (const __nv_bfloat16 *)hidden->cudaData : nullptr, dim,
+            confidence ? (const float *)weight->cudaData : nullptr,
+            confidence ? (float *)confidence->cudaData : nullptr);
         return true;
     });
 

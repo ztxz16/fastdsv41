@@ -74,6 +74,12 @@ bool FastllmCudaDeepSeekV41MarkovChainDevice(const fastllm::Data &logits,
     const fastllm::Data &embedWeight, const fastllm::Data &headWeight, int block,
     fastllm::Data &tokens, fastllm::Data &partialValue, fastllm::Data &partialIndex,
     fastllm::Data &outEmbeds);
+// Optional greedy confidence gate. Unsupported layouts return false before launch.
+bool FastllmCudaDeepSeekV41AdaptiveMarkovChainDevice(const fastllm::Data &logits,
+    const fastllm::Data &embedWeight, const fastllm::Data &headWeight, int block,
+    fastllm::Data &tokens, fastllm::Data &partialValue, fastllm::Data &partialIndex,
+    fastllm::Data &outEmbeds, const fastllm::Data *hidden, const fastllm::Data *weight,
+    fastllm::Data *confidence);
 // Full-support temperature sampling. Retains the actual normalized proposal q
 // for chain rejection. The caller supplies a valid anchor in tokens[0]; all
 // outputs stay on device. Scratch can be reused between sequential steps.

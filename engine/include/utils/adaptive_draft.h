@@ -11,7 +11,10 @@ namespace fastllm {
 // The caller supplies wall times in milliseconds. No device or sampler state
 // is owned here. A window counts proposals, excluding the mandatory target row.
 class AdaptiveDraftWindow {
-    static constexpr double fallbackSlope = 0.05;
+    // A hybrid verifier pays host expert work for additional rows.
+    // Only the cold start differs; steady-state costs use observed times.
+    bool hybridTP = false;
+    double InitialSlope() const { return hybridTP ? 0.10 : 0.05; }
     static constexpr double residualAgeDecay = 0.996;
     static constexpr int maxResidualAge = 512;
     static constexpr double continuationAgeDecay = 0.975;
@@ -132,7 +135,7 @@ class AdaptiveDraftWindow {
     }
 
     double VerifyCost(int width) const {
-        if (!(costBaseline > 0)) return 1 + fallbackSlope * (width - 1);
+        if (!(costBaseline > 0)) return 1 + InitialSlope() * (width - 1);
         return std::max(1e-3, costBaseline + costSlope * (width - 1) + EffectiveResidual(width));
     }
 
@@ -177,10 +180,11 @@ public:
     enum class Action { Discard, Finish, Continue };
 
     int Limit() const { return int(positions.size()); }
-    void Reset(int limit) {
+    void Reset(int limit, bool hostExperts = false) {
         limit = std::max(0, limit);
-        if (limit == Limit()) return;
+        if (limit == Limit() && hybridTP == hostExperts) return;
         *this = AdaptiveDraftWindow();
+        hybridTP = hostExperts;
         positions.resize(limit);
         verify.resize(limit + 1);
     }
@@ -193,13 +197,17 @@ public:
             entry.Record(elapsed, entry.fastest);
             if (!entry.Known()) return;
             if (!(costBaseline > 0)) {
-                costBaseline = std::max(1e-3, entry.fastest / (1 + fallbackSlope * (width - 1)));
-                costSlope = fallbackSlope * costBaseline;
+                costBaseline = std::max(1e-3, entry.fastest / (1 + InitialSlope() * (width - 1)));
+                costSlope = InitialSlope() * costBaseline;
             } else if (std::abs(entry.fastest - VerifyCost(width)) < 0.25 * costBaseline) {
                 UpdateSlope(width, entry.fastest);
             }
             entry.last = round;
             entry.residual = entry.fastest - (costBaseline + costSlope * (width - 1));
+            // Prevent the first cold-cache sample at a new width from
+            // creating a persistent local minimum that blocks longer runs.
+            if (hybridTP)
+                entry.residual = std::clamp(entry.residual, -0.05 * costBaseline, 0.05 * costBaseline);
             prevWidth = width;
             prevElapsed = entry.fastest;
             return;

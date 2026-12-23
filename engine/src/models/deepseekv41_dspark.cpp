@@ -1650,15 +1650,29 @@ namespace fastllm {
         }
         // 置信度：conditional survival 低于阈值处截断本轮校验的候选数
         int count = std::min((int)dspark.drafts.size(), v41DsparkTokens);
-        // DSpark produces the whole block at once. Only shorten verification;
+        // The backbone produces the whole block. Only shorten the proposal;
         // never resample the proposal or modify the target acceptance rule.
         if (UseAdaptiveDspark() && !v41CudaGraphWarmingUp &&
             (int)dspark.confidence.size() >= count) {
-            if (!dspark.adaptiveWindow) {
-                dspark.adaptiveWindow = std::make_shared<AdaptiveDraftWindow>();
-                dspark.adaptiveWindow->Reset(v41DsparkTokens);
+            const bool exl3 = !v41DsparkMoeWeights.empty() && v41DsparkMoeWeights.front().size() > 2 &&
+                v41DsparkMoeWeights.front()[2] && v41DsparkMoeWeights.front()[2]->dataType == EXL3;
+            const bool externalGguf = v41DsparkTpDevices.size() <= 1 && weight.dicts.count("dspark_external_gguf");
+            if (exl3 || externalGguf) {
+                // Hybrid verification of a rejected suffix still moves expert weights.
+                // Keep the longest prefix with at least even odds of surviving.
+                float survival = 1.0f;
+                for (int i = 0; i < count; ++i) {
+                    survival *= dspark.confidence[i];
+                    if (survival < 0.5f) { count = i; break; }
+                }
+            } else {
+                if (!dspark.adaptiveWindow) {
+                    dspark.adaptiveWindow = std::make_shared<AdaptiveDraftWindow>();
+                    dspark.adaptiveWindow->Reset(v41DsparkTokens,
+                        executionMode == ExecutionMode::Hybrid && v41DsparkTpDevices.size() == 2);
+                }
+                count = dspark.adaptiveWindow->BlockWidth(1, count, [&](int, int i) { return dspark.confidence[i]; });
             }
-            count = dspark.adaptiveWindow->BlockWidth(1, count, [&](int, int i) { return dspark.confidence[i]; });
         } else if (v41DsparkConfidenceThreshold > 0.0f && (int)dspark.confidence.size() >= count) {
             for (int i = 0; i < count; i++) {
                 if (dspark.confidence[i] < v41DsparkConfidenceThreshold) {
@@ -2944,11 +2958,22 @@ namespace fastllm {
         // On a short prompt, the growing history previously invalidated the
         // graph at each acceptance. Keep indices in compact order and mask the
         // unused suffix with -1 as in the regular multi-request gather.
+        // Hybrid draft graphs own mapped MoE mailboxes which cannot be
+        // recreated after warmup. Use the same -1 masked gather as batched
+        // requests, with one stable shape even while the history grows.
+        const bool fixedHybrid = graphEligible && hybridDraft && batch == 1;
+        // The single-GPU resident greedy path also masks missing history
+        // on SM8x. Reuse its graph as the prompt crosses tile boundaries.
+        const int draftArch = graphEligible && batch == 1 ? FastllmCudaRuntimeArch() : 0;
+        const bool tiledDraft = draftArch == 120 ||
+            (draftArch >= 80 && draftArch < 90 && residentDraft && v41DsparkTpDevices.empty() && !randomDraft);
         const bool fixedPartialHistory = graphEligible && batch == 1 && valid < window_size &&
             ((v41DsparkTpDevices.size() > 1 && !randomDraft && CudaV41DraftPadsPartialHistory(window_size, block)) ||
              ((v41DsparkTpDevices.size() > 1 || (residentDraft && UseAdaptiveDspark())) &&
-              FastllmCudaRuntimeArch() == 120 && !V41DraftEnvFlag("FASTLLM_DSV41_REFERENCE_MATH")));
-        if (fixedPartialHistory) {
+              tiledDraft && !V41DraftEnvFlag("FASTLLM_DSV41_REFERENCE_MATH")));
+        if (fixedHybrid) {
+            width = window_size + block - 1;
+        } else if (fixedPartialHistory) {
             // The self row occupies one lane in the 64-candidate MMA tile.
             // Pad only that tile, preserving its partial sums and tile count.
             const int tiledWidth = ((compactWidth + 1 + 63) / 64) * 64 - 1;
@@ -2956,7 +2981,7 @@ namespace fastllm {
         }
         if (graphEligible && randomDraft) prepareProposalProbs(FastllmCudaGetDevice(), vocab);
         const Data &embedding = weight["embed.weight"];
-        const bool deviceInputs = graphEligible && batch <= 65535 &&
+        const bool deviceInputs = graphEligible && !fixedHybrid && batch <= 65535 &&
             std::all_of(validRows.begin(), validRows.end(), [&](int n) { return n == window_size; }) &&
             embedding.dataType == DataType::BFLOAT16 &&
             embedding.dataDevice == DataDevice::CUDA && embedding.cudaData && !embedding.multiDeviceData &&
@@ -2982,7 +3007,7 @@ namespace fastllm {
             // few tiled shapes, never arbitrary widths or pending proposals.
             const bool tiled = residentDraft && v41DsparkTpDevices.empty() && confidenceWeight &&
                 !randomDraft && batch == 1 && UseAdaptiveDspark() && !v41CudaGraphWarmingUp &&
-                (fixedPartialHistory || valid == window_size) && FastllmCudaRuntimeArch() == 120 &&
+                (fixedPartialHistory || valid == window_size) && tiledDraft &&
                 !V41DraftEnvFlag("FASTLLM_DSV41_REFERENCE_MATH");
             const bool keep = tiled && (dspark.draftGraphs.size() < 3 || dspark.draftGraphs.count(width));
             if (keep) {
@@ -3505,13 +3530,25 @@ namespace fastllm {
 
 #ifdef USE_CUDA
             if (graphState && !v41DsparkTpDevices.empty() && !draftHead) graphState->disabled = true;
+            bool projected = false;
             if (graphState && !shardedMarkov) {
                 if (batch == 1) {
-                    const bool ok = randomDraft ? FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits,
+                    // Only the greedy external draft has a fixed survival rule.
+                    // Other adaptive policies and sampled proposals need the full chain.
+                    if (confidenceWeight && !randomDraft && UseAdaptiveDspark() && !v41CudaGraphWarmingUp &&
+                        v41DsparkTpDevices.empty() && weight.dicts.count("dspark_external_gguf") &&
+                        !V41DraftEnvFlag("FASTLLM_DSV41_REFERENCE_MATH")) {
+                        confidenceWeight->ToDevice(DataDevice::CUDA);
+                        projected = FastllmCudaDeepSeekV41AdaptiveMarkovChainDevice(logits,
+                            markovEmbedWeight, markovHeadWeight, block, graphState->markovTokens,
+                            graphState->markovValues, graphState->markovIndices, markovAll,
+                            &headHidden, confidenceWeight, &graphState->confidenceLogits);
+                    }
+                    const bool ok = projected || (randomDraft ? FastllmCudaDeepSeekV41MarkovFilteredSampleDevice(logits,
                         markovEmbedWeight, markovHeadWeight, block, config.temperature, config.top_k, config.top_p,
                         graphState->markovTokens, dspark.proposalProbs, markovAll, graphState->samplingWorkspace) :
                         FastllmCudaDeepSeekV41MarkovChainDevice(logits, markovEmbedWeight, markovHeadWeight,
-                        block, graphState->markovTokens, graphState->markovValues, graphState->markovIndices, markovAll);
+                        block, graphState->markovTokens, graphState->markovValues, graphState->markovIndices, markovAll));
                     AssertInFastLLM(ok, "DeepSeekV41 DSpark device Markov chain rejected input.");
                 } else if (randomDraft) {
                     AssertInFastLLM(FastllmCudaDeepSeekV41MarkovFilteredSampleBatchDevice(logits,
@@ -3538,7 +3575,7 @@ namespace fastllm {
                     }
                 }
             }
-            if (graphState && confidenceWeight && markovAll.dims.size() == 3)
+            if (!projected && graphState && confidenceWeight && markovAll.dims.size() == 3)
                 projectConfidence(graphState->confidenceLogits);
 #endif
         };
