@@ -24,9 +24,46 @@ namespace fastllm {
         return selected;
     }
 
+    // In a compressed window, the CPU pays once for worker dispatch and
+    // the GPU cannot process staged groups until the entire copy is done.
+    // Repeated routes pay for one upload. Only shift work to PCIe if the
+    // observed CPU completion time would drop enough to cover the transfer.
+    static int BatchMisses(const MoeDecodeOverlapScheduler &cost, int hits,
+                           int routes, const std::vector<int> &reuse, bool probe, bool perRoute) {
+        if (reuse.empty()) return 0;
+        if (!cost.cpuExpert.initialized) return 0;
+        if (!cost.copiedExpert.initialized || !cost.stagedExpert.initialized)
+            return 1;
+        const int initialRoutes = routes;
+        const double resident = cost.residentExpert.us * hits;
+        double best = std::max(resident, cost.DecodeCpuUs(routes));
+        int selected = 0;
+        const int limit = std::min(int(reuse.size()), MoeDecodeScheduler::maxExperts);
+        for (int i = 0; i < limit; ++i) {
+            routes -= reuse[i];
+            const double upload = (i + 1) * cost.copiedExpert.us;
+            const double process = (perRoute ? initialRoutes - routes : i + 1) * cost.stagedExpert.us;
+            const double finish = std::max(cost.DecodeCpuUs(routes), std::max(upload, resident) + process);
+            if (finish < 0.90 * best) {
+                selected = i + 1;
+                best = finish;
+            }
+        }
+        if (probe && !selected) return 1;
+        if (probe && selected == int(reuse.size())) return selected - 1;
+        return selected;
+    }
+
     bool PlanVerification(const MoeDecodeOverlapScheduler &cost, bool grouped, bool probe,
                           int experts, int routes, const int *ids, const int *resident, VerifyPlan &out) {
-        static thread_local std::vector<int> missed, reuse, position;
+        static thread_local VerifyScratch scratch;
+        return PlanWithScratch(cost, grouped, probe, experts, routes, ids, resident, out, scratch);
+    }
+
+    bool PlanWithScratch(const MoeDecodeOverlapScheduler &cost, bool grouped, bool probe,
+                         int experts, int routes, const int *ids, const int *resident,
+                         VerifyPlan &out, VerifyScratch &scratch) {
+        auto &[missed, reuse, position] = scratch;
         missed.clear();
         reuse.clear();
         position.assign(experts, -1);
@@ -49,7 +86,10 @@ namespace fastllm {
         }
         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
-        out.count = grouped ? cost.SelectGroupedMisses(missed.size(), out.hits, MoeDecodeScheduler::maxExperts, probe)
+        if (out.upload != VerifyPlan::Upload::Pipelined)
+            out.count = BatchMisses(cost, out.hits, activeRoutes - out.hits, reuse, probe,
+                                    out.upload == VerifyPlan::Upload::BatchRoutes);
+        else out.count = grouped ? cost.SelectGroupedMisses(missed.size(), out.hits, MoeDecodeScheduler::maxExperts, probe)
                            : std::min(MoeDecodeScheduler::maxExperts, cost.SelectMisses(missed.size(), out.hits, reuse.data(), probe));
         out.stagedRoutes = 0;
         for (int i = 0; i < out.count; ++i) {

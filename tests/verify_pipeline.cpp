@@ -78,6 +78,40 @@ static void routes() {
         assert(p.count == 0 && p.misses == 0 && p.stagedRoutes == 0 && p.hits == 1);
         assert(!PlanVerification(cost, grouped, false, 3, 8, ids, hit, p));
     }
+    // Lab workers retain scratch across module changes and rejected plans.
+    VerifyScratch scratch;
+    assert(!PlanWithScratch(cost, false, false, 3, 8, ids, hit, p, scratch));
+    assert(PlanWithScratch(cost, false, false, 4, 8, ids, hit, p, scratch));
+    assert(p.count == 1 && p.misses == 3 && p.stagedRoutes == 3 && experts[0] == 3);
+    assert(PlanWithScratch(cost, true, false, 4, 1, ids, hit, p, scratch));
+    assert(!p.count && !p.misses && !p.stagedRoutes && p.hits == 1);
+    // Batch uploads use measured dispatch cost and count each distinct
+    // transfer once. With a slow link, all nonresident work stays on CPU.
+    p.upload = VerifyPlan::Upload::BatchExperts;
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p) && !p.count);
+    cost.ObserveDecodeCpu(6, 360);
+    cost.ObserveDecodeCpu(3, 215);
+    cost.ObserveDecodeCpu(1, 145);
+    cost.residentExpert.Observe(60);
+    cost.copiedExpert.Observe(450);
+    cost.stagedExpert.Observe(30);
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p));
+    assert(!p.count && !p.stagedRoutes && gpu[2] == -1 && gpu[0] == 2);
+    assert(PlanVerification(cost, false, true, 4, 8, ids, hit, p) && p.count == 1);
+    cost.copiedExpert.Observe(115);
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p));
+    assert(p.count == 1 && p.stagedRoutes == 3 && experts[0] == 3);
+    assert(staged[2] == 0 && staged[4] == 0 && staged[6] == 0 && staged[3] == -1);
+    assert(PlanVerification(cost, false, true, 4, 1, ids, hit, p) && !p.count);
+
+    // Three routes can share a DMA, not necessarily the projection.
+    cost.stagedExpert = {80, true};
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p) && p.count == 1);
+    p.upload = VerifyPlan::Upload::BatchRoutes;
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p) && !p.count);
+    cost.stagedExpert = {30, true};
+    assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p));
+    assert(p.count == 1 && p.stagedRoutes == 3 && experts[0] == 3);
 }
 
 static void prefillBudget() {
