@@ -1342,71 +1342,6 @@ namespace fastllm {
         return value;
     }
 
-    // Optional routed-expert histogram for capacity planning (how skewed is
-    // the routing, and would pinning the hottest experts in VRAM pay off).
-    // Point FASTLLM_MOE_ROUTE_HISTOGRAM at a file to enable it; the counts are
-    // written there at process exit as "layer expert count" lines.  Disabled
-    // by default, in which case it costs one bool test per decode step.
-    struct NumasMoeRouteHistogram {
-        bool enabled = false;
-        std::string path;
-        std::mutex mutex;
-        std::map<int, std::vector<uint64_t>> counts;
-
-        NumasMoeRouteHistogram() {
-            const char *env = std::getenv("FASTLLM_MOE_ROUTE_HISTOGRAM");
-            if (env != nullptr && env[0] != '\0') {
-                path = env;
-                enabled = true;
-            }
-        }
-
-        ~NumasMoeRouteHistogram() {
-            Dump();
-        }
-
-        void Record(int layer, const int32_t *index, int rows, int topk,
-                    int experts) {
-            std::lock_guard<std::mutex> guard(mutex);
-            auto &row = counts[layer];
-            if ((int)row.size() < experts) {
-                row.resize(experts, 0);
-            }
-            for (int i = 0; i < rows * topk; i++) {
-                const int expert = index[i];
-                if (expert >= 0 && expert < experts) {
-                    row[expert]++;
-                }
-            }
-        }
-
-        void Dump() {
-            std::lock_guard<std::mutex> guard(mutex);
-            if (!enabled || counts.empty()) {
-                return;
-            }
-            std::ofstream out(path);
-            if (!out) {
-                return;
-            }
-            out << "# layer expert count\n";
-            for (const auto &entry : counts) {
-                for (size_t expert = 0; expert < entry.second.size(); expert++) {
-                    if (entry.second[expert] != 0) {
-                        out << entry.first << ' ' << expert << ' '
-                            << entry.second[expert] << '\n';
-                    }
-                }
-            }
-            counts.clear();
-        }
-    };
-
-    static NumasMoeRouteHistogram &GetNumasMoeRouteHistogram() {
-        static NumasMoeRouteHistogram instance;
-        return instance;
-    }
-
     static bool IsNumasGroupedNVFP4Weight(Data *weight) {
         if (weight == nullptr) return false;
         const DataType type = weight->GetDataType();
@@ -10184,14 +10119,6 @@ namespace fastllm {
             } else {
             int32_t *indexData = (int32_t*)index.cpuData;
             float *scoreData = (float*)score.cpuData;
-            {
-                auto &histogram = GetNumasMoeRouteHistogram();
-                if (histogram.enabled) {
-                    histogram.Record(layer, indexData, input.dims[0], topk,
-                                     weightsBatch / 2 - 1);
-                }
-            }
-
             {
                 auto *pool = GetHostMoePool();
 
