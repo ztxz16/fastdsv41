@@ -247,106 +247,6 @@ namespace fastllm {
             return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
         }
 
-        // ---------------- Engram 计时 ----------------
-        // FASTLLM_DSV41_ENGRAM_PROFILE=1 累计统计，=2 额外逐次打印。
-        // 分成：hash（算行号）、prep（准备输出 Data）、gather（读表 + FP8→BF16）、
-        // wkv（投影）、apply（门控写回）。
-        // wkv / apply 落在 GPU 上且是异步下发的，要拿到真实耗时必须同时设 FASTLLM_CUDA_SYNC=1，
-        // 否则这两项只反映 kernel launch 的时间。
-        // FASTLLM_DSV41_ENGRAM_PROFILE_EVERY=N 控制每累计 N 次打印一行（默认 64，0 表示只在退出时打印）。
-
-        double V41NowMs() {
-            return std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now().time_since_epoch()).count();
-        }
-
-        struct V41EngramStat {
-            uint64_t calls = 0;
-            uint64_t tokens = 0;
-            double hash = 0.0, prep = 0.0, gather = 0.0, wkv = 0.0, apply = 0.0, wait = 0.0;
-        };
-
-        struct V41EngramProfiler {
-            int level = 0;
-            uint64_t reportEvery = 64;
-            std::mutex mutex;
-            V41EngramStat decode, prefill;
-            uint64_t sinceReport = 0;
-
-            V41EngramProfiler() {
-                const char *v = std::getenv("FASTLLM_DSV41_ENGRAM_PROFILE");
-                if (v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0) {
-                    level = atoi(v);
-                    if (level <= 0) {
-                        level = 1;
-                    }
-                }
-                const char *e = std::getenv("FASTLLM_DSV41_ENGRAM_PROFILE_EVERY");
-                if (e != nullptr && e[0] != '\0') {
-                    long long n = atoll(e);
-                    reportEvery = n > 0 ? (uint64_t)n : 0;
-                }
-            }
-
-            ~V41EngramProfiler() {
-                if (level > 0) {
-                    Report("汇总");
-                }
-            }
-
-            void Add(int layer, int tokens, double hash, double prep, double gather, double wkv, double apply, double wait) {
-                std::lock_guard<std::mutex> guard(mutex);
-                V41EngramStat &s = tokens > 1 ? prefill : decode;
-                s.calls++;
-                s.tokens += (uint64_t)tokens;
-                s.hash += hash;
-                s.prep += prep;
-                s.gather += gather;
-                s.wkv += wkv;
-                s.apply += apply;
-                s.wait += wait;
-                if (level >= 2) {
-                    // 服务端的 stdout 是重定向到文件的块缓冲，不 flush 的话最后一批
-                    // 逐次记录会一直留在缓冲区里（进程被 kill 时直接丢掉）
-                    printf("[Engram] layer %d tokens %d | hash %.3f prep %.3f gather %.3f wkv %.3f apply %.3f wait %.3f ms\n",
-                           layer, tokens, hash, prep, gather, wkv, apply, wait);
-                    fflush(stdout);
-                }
-                if (reportEvery > 0 && ++sinceReport >= reportEvery) {
-                    sinceReport = 0;
-                    ReportLocked("进行中");
-                }
-            }
-
-            void Report(const char *tag) {
-                std::lock_guard<std::mutex> guard(mutex);
-                ReportLocked(tag);
-            }
-
-            void ReportLocked(const char *tag) {
-                Line(tag, "decode ", decode);
-                Line(tag, "prefill", prefill);
-                fflush(stdout);
-            }
-
-            static void Line(const char *tag, const char *name, const V41EngramStat &s) {
-                if (s.calls == 0) {
-                    return;
-                }
-                double n = (double)s.calls;
-                double sum = s.hash + s.prep + s.gather + s.wkv + s.apply;
-                printf("[Engram %s] %s %llu 次 / %llu token：每次 hash %.3f + prep %.3f + gather %.3f + wkv %.3f "
-                       "+ apply %.3f = %.3f ms（等待预取 %.3f，累计 %.1f ms）\n",
-                       tag, name, (unsigned long long)s.calls, (unsigned long long)s.tokens,
-                       s.hash / n, s.prep / n, s.gather / n, s.wkv / n, s.apply / n, sum / n, s.wait / n, sum);
-            }
-        };
-
-        V41EngramProfiler &V41Profiler() {
-            static V41EngramProfiler profiler;
-            return profiler;
-        }
-
         // ---------------- Engram 表的内存访问提示 ----------------
         // FASTLLM_DSV41_ENGRAM_MADVISE=random / hugepage / both（默认 off，行为不变）。
         //   random   ：对常驻表设置 MADV_RANDOM 提示。
@@ -2386,7 +2286,7 @@ namespace fastllm {
     }
 
     namespace {
-        // 自由函数版的哈希计算：预取线程不持有 model，只需要元数据与两个尺寸。
+        // 预取线程不持有 model，只需要元数据与两个尺寸。
         void V41ComputeEngramHashes(const DeepSeekV41EngramMeta &engramMeta, int engramLayerIndex,
                                     int maxNgram, int heads,
                                     const std::vector<int> &history, int startPos, int seqlen,
@@ -2423,16 +2323,7 @@ namespace fastllm {
             }
         }
         }
-    }
 
-    void DeepSeekV41Model::ComputeEngramHashes(int engramLayerIndex,
-                                               const std::vector<int> &history, int startPos, int seqlen,
-                                               std::vector<int64_t> &rows) const {
-        V41ComputeEngramHashes(engramMeta, engramLayerIndex, engram_max_ngram_size, engram_n_heads,
-                               history, startPos, seqlen, rows);
-    }
-
-    namespace {
         // 片段的历史窗口快照：预取线程不引用请求状态，只看这份副本，
         // 这样即使前向提前退出、请求被回收，后台线程也不会读到失效内存。
         struct V41EngramSegSnapshot {
@@ -2675,7 +2566,7 @@ namespace fastllm {
     };
 
     void DeepSeekV41Model::GatherEngramRows(int layer, const std::vector<int64_t> &rows, int tokens,
-                                           Data &output, double *prepMs) {
+                                           Data &output) {
         int engramLayerIndex = -1;
         for (size_t l = 0; l < engram_layer_ids.size(); l++) {
             if (engram_layer_ids[l] == layer) {
@@ -2688,7 +2579,6 @@ namespace fastllm {
         const int cols = (int)(rows.size() / std::max(1, tokens));
         const int dim = table.dim;
         const int scaleCols = dim / table.scaleBlock;
-        double prepStart = V41Profiler().level > 0 ? V41NowMs() : 0.0;
 #ifdef USE_CUDA
         if (table.gpuTable && rows.size() <= 1024 * 1024) {
             V41ResetMultiDevice(output);
@@ -2704,16 +2594,12 @@ namespace fastllm {
             });
             AssertInFastLLM(dispatched, "DeepSeekV41: GPU Engram dispatch failed.");
             V41SyncRootFromReplica(output, table.gpuDevices);
-            if (prepMs) *prepMs = 0;
             return;
         }
 #endif
         output.ToDevice(DataDevice::CPU);
         output = Data(DataType::BFLOAT16, {1, tokens, cols * dim});
         output.Allocate(false);
-        if (prepMs != nullptr) {
-            *prepMs = V41NowMs() - prepStart;
-        }
         uint16_t *dst = (uint16_t*)output.cpuData;
         if (table.ggufWeight) {
             V41GatherGgufEngramRows(table, rows, dst);
@@ -2911,14 +2797,10 @@ namespace fastllm {
     }
 
     void DeepSeekV41Model::RunEngram(int layer, int engramLayerIndex, const std::vector<DeepSeekV41Segment> &segments,
-                                     Data &hiddenStates, EngramPrefetch *prefetch, ForwardWorkspace &frame) {
+                                     Data &hiddenStates, EngramPrefetch *job, ForwardWorkspace &frame) {
         AssertInFastLLM(engramMeta.loaded,
                         "DeepSeekV41: engram meta is not loaded. Generate engram_meta.json with "
                         "`python -m ftllm.deepseek_v41_engram <model_dir>`.");
-        V41EngramProfiler &profiler = V41Profiler();
-        const bool profiling = profiler.level > 0;
-        double tHash = 0.0, tPrep = 0.0, tGather = 0.0, tWkv = 0.0, tApply = 0.0, tWait = 0.0, mark = 0.0;
-
         std::string pre = "layers." + std::to_string(layer) + ".engram";
         int total = 0;
         for (auto &seg : segments) {
@@ -2926,41 +2808,25 @@ namespace fastllm {
         }
 
         std::unique_ptr<Data> prefetchedGather;
-        std::vector<int64_t> rows;
         std::vector<float> maskValues;
         bool hasDead = false;
-        EngramPrefetch *job = prefetch;
         std::vector<int> rowMap;
 
-        bool tookPrefetched = false;
         if (job != nullptr && job->engramLayerIndex == engramLayerIndex) {
-            mark = profiling ? V41NowMs() : 0.0;
             job->Join();
             if (job->error) std::rethrow_exception(job->error);
-            if (profiling) {
-                tWait = V41NowMs() - mark;
-            }
             if (job->gathered && job->total == total && (int)job->maskValues.size() == total) {
                 prefetchedGather = std::move(job->gathered);
-                rows.swap(job->rows);
                 rowMap.swap(job->rowMap);
                 maskValues.swap(job->maskValues);
                 hasDead = job->hasDead;
-                tookPrefetched = true;
             }
             job->Reset();
-        }
-        if (!tookPrefetched) {
-            mark = profiling ? V41NowMs() : 0.0;
-            V41BuildEngramInputs(engramMeta, engramLayerIndex, engram_max_ngram_size, engram_n_heads,
-                                 V41SnapshotSegments(segments, engram_max_ngram_size),
-                                 total, rows, maskValues, hasDead);
-            if (profiling) tHash = V41NowMs() - mark;
         }
 
         // Reuse the forward's snapshots, skipping GPU tables and layers outside
         // this pipeline stage. Never replace a pending result for a later layer.
-        if (tookPrefetched) {
+        if (prefetchedGather) {
             for (size_t next = engramLayerIndex + 1;
                  next < engram_layer_ids.size() && next < engramTables.size(); ++next) {
                 if (engram_layer_ids[next] >= job->endLayer) break;
@@ -2976,7 +2842,7 @@ namespace fastllm {
         // the last Engram leaves too little lead time for cold disk rows.
         // One immutable future window per request bounds memory and workers;
         // live history and verification/rollback semantics remain unchanged.
-        if (tookPrefetched && job->lookahead && segments.size() == 1 && !segments[0].state->engramPrefetch) {
+        if (prefetchedGather && job->lookahead && segments.size() == 1 && !segments[0].state->engramPrefetch) {
             auto &state = *segments[0].state;
             const int nextStart = segments[0].startPos + segments[0].seqlen;
             const int nextTokens = std::min(std::max(1, GetChunkedPrefillSize()),
@@ -2997,23 +2863,23 @@ namespace fastllm {
             }
         }
 
-        // ---- 第二段：查表 + FP8→BF16 ----
-        mark = profiling ? V41NowMs() : 0.0;
+        // A miss and a fallback from compact rows need the same full lookup.
         Data localGather;
-        if (!prefetchedGather) {
-            GatherEngramRows(layer, rows, total, localGather, profiling ? &tPrep : nullptr);
-        }
-        if (profiling) {
-            tGather = V41NowMs() - mark - tPrep;
-        }
+        std::vector<int64_t> rows;
+        auto gatherFull = [&] {
+            V41BuildEngramInputs(engramMeta, engramLayerIndex, engram_max_ngram_size, engram_n_heads,
+                                 V41SnapshotSegments(segments, engram_max_ngram_size),
+                                 total, rows, maskValues, hasDead);
+            GatherEngramRows(layer, rows, total, localGather);
+        };
+        if (!prefetchedGather) gatherFull();
 
-        // ---- 第三段：wkv 投影与门控写回（GPU，异步）----
+        // WKV 投影与门控写回（GPU，异步）。
         // 张量并行：gathered / mask 是 CPU 查表产物，而 hiddenStates 是每卡一份的复制布局。
         // 必须先把它们广播成复制布局，wkv 投影才会逐卡各算一份、kv 也才是复制的；
         // 否则第二张卡上的 EngramApply 拿不到有效的 kv（读到未初始化显存 -> NaN，
         // 从 engram 层开始一路传播）。这与 CPU/NUMA MoE 输入、图像 token CPU 路由
         // 是同一类问题（CPU 产出的数据要喂给复制布局张量）。
-        mark = profiling ? V41NowMs() : 0.0;
         const std::vector<int> tpDevices = V41TpDevices(this->deviceMap);
         const bool tp = !tpDevices.empty();
         Data kv;
@@ -3038,7 +2904,7 @@ namespace fastllm {
             // WKV is replicated. Project and apply tiles locally instead of
             // all-gathering two full [tokens, (hc+1)*hidden] tensors per rank.
             // Only the gathered CPU rows cross PCIe; the gate stays token-local.
-            if (tpDevices.size() == 2 && !profiling && !hasDead && total >= 4096 &&
+            if (tpDevices.size() == 2 && !hasDead && total >= 4096 &&
                 executionMode == ExecutionMode::Hybrid && !std::getenv("FASTLLM_DSV41_DUMP_DIR") &&
                 !V41ReferenceMathEnabled() && !V41EnvFlag("FASTLLM_DSV41_DISABLE_FAKE_QUANT") &&
                 !FastllmCudaGraphIsCapturingFast() && gathered.dataDevice == CPU &&
@@ -3125,16 +2991,13 @@ namespace fastllm {
         };
         if (tp && tryPair(prefetchedGather ? *prefetchedGather : localGather)) return;
         if (!rowMap.empty()) {
-            // A different backend must never see the shortened input.
-            V41BuildEngramInputs(engramMeta, engramLayerIndex, engram_max_ngram_size, engram_n_heads,
-                V41SnapshotSegments(segments, engram_max_ngram_size), total, rows, maskValues, hasDead);
-            GatherEngramRows(layer, rows, total, localGather, nullptr);
+            gatherFull();
             prefetchedGather.reset();
         }
 #endif
         Data &gathered = prefetchedGather ? *prefetchedGather : localGather;
 #ifdef USE_CUDA
-        if (!profiling && TryOwnerEngram(frame, layer, gathered, hasDead ? &maskValues : nullptr)) {
+        if (TryOwnerEngram(frame, layer, gathered, hasDead ? &maskValues : nullptr)) {
             // TryOwnerEngram has completed all host-to-device reads.
             if (prefetchedGather && job->pool) job->pool->Put(std::move(prefetchedGather));
             return;
@@ -3159,10 +3022,6 @@ namespace fastllm {
         }
 #endif
         LinearWithActivationQuant(gathered, pre + ".wkv.weight", kv, tp);
-        if (profiling) {
-            tWkv = V41NowMs() - mark;
-            mark = V41NowMs();
-        }
         Data mask;
         if (hasDead) {
             mask.CopyFrom(Data(DataType::FLOAT32, {1, total}, maskValues));
@@ -3174,10 +3033,6 @@ namespace fastllm {
         }
         V41EngramApply(hiddenStates, kv, weight[pre + ".q_weight"], weight[pre + ".k_weight"],
                        hasDead ? &mask : nullptr, rms_norm_eps);
-        if (profiling) {
-            tApply = V41NowMs() - mark;
-            profiler.Add(layer, total, tHash, tPrep, tGather, tWkv, tApply, tWait);
-        }
     }
 
     // ==================== 请求状态 ====================
@@ -3186,11 +3041,6 @@ namespace fastllm {
         bool V41PrefixCacheDisabled() {
             static const bool disabled = V41EnvFlag("FASTLLM_DSV41_DISABLE_PREFIX_CACHE");
             return disabled;
-        }
-
-        bool V41PrefixCacheDebug() {
-            static const bool debug = V41EnvFlag("FASTLLM_DSV41_PREFIX_CACHE_DEBUG");
-            return debug;
         }
 
         int V41PrefixCacheMinTokens() {
@@ -3705,23 +3555,11 @@ namespace fastllm {
             }
         }
         auto memory = SnapshotState(*state, context->allTokens);
-        if (!memory) {
-            if (V41PrefixCacheDebug()) {
-                printf("[fastllm-dsv41-prefix-cache] skip record: total_len=%d all_tokens=%d\n",
-                       state->totalLen, (int)context->allTokens.size());
-                fflush(stdout);
-            }
-            return;
-        }
+        if (!memory) return;
         for (const auto &key : imageKeys) {
             if (key[0] < memory->totalLen) memory->imageKeys.push_back(key);
         }
         v41HistoryCache.Record(memory);
-        if (V41PrefixCacheDebug()) {
-            printf("[fastllm-dsv41-prefix-cache] record tokens=%d records=%d\n",
-                   memory->totalLen, (int)v41HistoryCache.memorys.size());
-            fflush(stdout);
-        }
     }
 
     bool DeepSeekV41Model::TryRestoreHistoryCache(std::vector<int> &inputTokens, int &cacheLen) {
@@ -3751,7 +3589,7 @@ namespace fastllm {
         }
         auto candidates = v41HistoryCache.GetCandidates(inputTokens, imageKeys);
         std::shared_ptr<DeepSeekV41HistoryMemory> memory;
-        int hitLen = 0, len = 0;
+        int len = 0;
         for (auto &candidate : candidates) {
             if (candidate.second < minTokens) {
                 break;
@@ -3763,20 +3601,11 @@ namespace fastllm {
             }
             if (cur >= minTokens && CanTruncateHistory(*candidate.first, cur)) {
                 memory = candidate.first;
-                hitLen = candidate.second;
                 len = cur;
                 break;
             }
         }
-        if (!memory) {
-            if (V41PrefixCacheDebug()) {
-                printf("[fastllm-dsv41-prefix-cache] miss input_tokens=%d candidates=%d best_lcp=%d\n",
-                       (int)inputTokens.size(), (int)candidates.size(),
-                       candidates.empty() ? 0 : candidates[0].second);
-                fflush(stdout);
-            }
-            return false;
-        }
+        if (!memory) return false;
         {
             std::lock_guard<std::mutex> guard(v41HistoryCache.locker);
             memory->flushTime = ++v41HistoryCache.flushTime;
@@ -3788,11 +3617,6 @@ namespace fastllm {
         }
         inputTokens.erase(inputTokens.begin(), inputTokens.begin() + len);
         cacheLen = len;
-        if (V41PrefixCacheDebug()) {
-            printf("[fastllm-dsv41-prefix-cache] hit len=%d (lcp=%d record=%d) remaining=%d\n",
-                   len, hitLen, memory->totalLen, (int)inputTokens.size());
-            fflush(stdout);
-        }
         return true;
     }
 
@@ -5559,10 +5383,7 @@ namespace fastllm {
         }
 
     }
-    void DeepSeekV41Model::PrepareHybridPrefill() {
-        PrepareForwardWeights();
-        V41Profiler();
-    }
+
     void DeepSeekV41Model::PrepareForwardWeights() {
         // MoE 权重表（首次构建）
         if (weights.empty()) {

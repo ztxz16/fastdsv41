@@ -279,7 +279,7 @@ struct DeepSeekV41Model::AttentionParallelFrame {
                          model.v41IsDsparkTarget[next];
         // A supported CPU Engram consumes each rank's residual in place.
         // Defer publication until it actually falls back to the global operator.
-        const bool publish = (!cacheEnd && !CanOwn(parent, next)) || tap || V41Profiler().level > 0;
+        const bool publish = (!cacheEnd && !CanOwn(parent, next)) || tap;
         const int m = rows.bucket;
         AssertInFastLLM(!parent.combineFfnPostDispatch && parent.ws->ffnOut.IsTensorParallelReplicated() &&
                         parent.ws->ffnOut.dataType == BFLOAT16, "Expected BF16 prefill FFN rows.");

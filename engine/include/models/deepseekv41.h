@@ -554,7 +554,6 @@ namespace fastllm {
         struct HybridPrefillStage;
         struct HybridDecodeStage;
         void PrepareForwardWeights();
-        void PrepareHybridPrefill();
         bool TryForwardHybridChunkedPrefill(const Data &inputIds, const Data &attentionMask,
             const Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
@@ -741,19 +740,12 @@ namespace fastllm {
         void LoadEngramMeta();
         void BuildEngramPrimes();
 
-        // 计算 [tokens, (maxNgram-1)*heads] 的哈希行号
-        void ComputeEngramHashes(int engramLayerIndex,
-                                 const std::vector<int> &history, int startPos, int seqlen,
-                                 std::vector<int64_t> &rows) const;
-
         // 从 FP8 表中取行，输出 BF16 [tokens, cols * headDim]
-        // prepMs 非空时回填"准备输出 Data"那一段的耗时（计时用，见 FASTLLM_DSV41_ENGRAM_PROFILE）
-        void GatherEngramRows(int layer, const std::vector<int64_t> &rows, int tokens, Data &output,
-                              double *prepMs = nullptr);
+        void GatherEngramRows(int layer, const std::vector<int64_t> &rows, int tokens, Data &output);
 
         // 对一批片段做 Engram：各片段分别算哈希行号，查表 / wkv / 门控按整批执行
         void RunEngram(int layer, int engramLayerIndex, const std::vector<DeepSeekV41Segment> &segments,
-                       Data &hiddenStates, EngramPrefetch *prefetch, ForwardWorkspace &frame);
+                       Data &hiddenStates, EngramPrefetch *job, ForwardWorkspace &frame);
 #ifdef USE_CUDA
         bool TryOwnerEngram(ForwardWorkspace &frame, int layer, Data &gathered, std::vector<float> *mask);
 #endif

@@ -1023,7 +1023,7 @@ bool DeepSeekV41Model::TryForwardHybridChunkedPrefill(
                     existing->restoredLen || existing->dspark)) return false;
     const int callerDevice = FastllmCudaGetDevice();
     struct RestoreDevice { int device; ~RestoreDevice() { FastllmCudaSetDevice(device); } } restore{callerDevice};
-    PrepareHybridPrefill();
+    PrepareForwardWeights();
     auto request = GetOrCreateState(pastKeyValues, true);
     std::vector<std::shared_ptr<DeepSeekV41RequestState>> states(stages.size());
     std::vector<HybridPrefillStage> contexts(stages.size());
