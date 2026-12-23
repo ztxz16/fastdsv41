@@ -43,11 +43,18 @@ __global__ void project(const uint8_t *__restrict__ x, const uint8_t *__restrict
 #if __CUDA_ARCH__ >= 1200
     const int first=blockIdx.y, slot=slots[first];
     if(slot<0) return;
-    // A repeated run can be longer than a tile. Tile boundaries are
-    // absolute so that even pathological inputs take bounded time.
-    if((first&7) && slots[first-1]==slot)return;
+    // Start each eight-row MMA at a run boundary, not at a fixed route
+    // index. Bound the search even for degenerate runs of one expert.
+    constexpr int window = 64;
+    const int begin = first / window * window;
+    if (first > begin && slots[first-1] == slot) {
+        int head = first-1;
+        while (head > begin && slots[head-1] == slot) --head;
+        if ((first-head) % 8) return;
+    }
+    const int end = min(count, begin+window);
     int len=1;
-    while(len<8-(first&7) && first+len<count && slots[first+len]==slot)++len;
+    while(len<8 && first+len<end && slots[first+len]==slot)++len;
     const int lane=threadIdx.x&31, warp=threadIdx.x>>5, g=lane>>2, part=lane&3;
     const int split=warp%Splits, tile=warp/Splits;
     const auto *matrix=records+size_t(slot)*stride+offset;

@@ -17,7 +17,7 @@ template<class T> T* alloc(size_t n){
     OK(cudaMallocManaged(&p,n*sizeof(T)));
     return p;
 }
-static void check(int hidden,int inter,int k,int rows,bool portable) {
+static void check(int hidden,int inter,int k,int rows,bool portable,bool longRun=false) {
     const int n=rows*k, experts=4;
     const size_t down=2*inter*hidden/32*17, stride=down+inter*hidden/32*17+64;
     auto *slots=alloc<int>(n),*routes=alloc<int>(n);
@@ -28,6 +28,9 @@ static void check(int hidden,int inter,int k,int rows,bool portable) {
     for(int i=0;i<rows*hidden;++i) x[i]=float(int(rng()%17)-8)/16;
     for(int i=0;i<n;++i) {
         slots[i]=i==n-1?-1:i<11?0:i<15?2:i%experts;
+        // Run starts off tile, repeats across the bounded search window
+        // and ends just before a missing route. Keep shuffled route IDs.
+        if (longRun) slots[i] = i < 5 ? 0 : (i == n-1 ? -1 : 1);
         scores[i]=float(i%4+1)/4;
         routes[i]=i;
     }
@@ -99,6 +102,7 @@ static void check(int hidden,int inter,int k,int rows,bool portable) {
 }
 int main(){
     check(128,96,3,1,true);
+    check(128,96,3,25,false,true);
     for (bool portable : {false, true}) {
         check(128,96,3,5,portable);
         check(320,256,6,6,portable);
