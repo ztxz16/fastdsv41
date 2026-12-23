@@ -8,6 +8,7 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "dsv41_io.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
@@ -1016,13 +1017,24 @@ fastllm::Data *FastllmCudaFP8RowShard(fastllm::Data &weight, int start, int coun
     shard->scales.assign(weight.scales.begin() + firstScale, weight.scales.begin() + firstScale + scaleCount);
     shard->dataDevice = DataDevice::CUDA;
     shard->dataDeviceIds = {device};
-    shard->Allocate(false);
-    if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(shard->cudaData,
-            (const uint8_t *)weight.cudaData + size_t(start) * weight.dims[1], shard->GetBytes()))
-        throw std::runtime_error("FP8 output-channel shard copy failed.");
-    // Publish only after the immutable copy is available to other streams.
-    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
-        throw std::runtime_error("FP8 output-channel shard synchronization failed.");
+    auto *source = static_cast<uint8_t *>(weight.cudaData) + size_t(start) * weight.dims[1];
+    // A contiguous output-channel view is byte-identical to the copied
+    // shard. The owner's registry retires slices before freeing the payload.
+    if (dsv41::loadOptions().exchangeBudget && weight.isModelWeight &&
+        !weight.cudaDataBorrowed && weight.expansionBytes >= weight.GetBytes() &&
+        weight.strides.size() == 2 && weight.strides[0] == size_t(weight.dims[1]) &&
+        weight.strides[1] == 1) {
+        shard->cudaData = source;
+        shard->cudaDataBorrowed = true;
+        shard->expansionSize = shard->Count(0);
+        shard->expansionBytes = shard->GetBytes();
+    } else {
+        shard->Allocate(false);
+        if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(shard->cudaData, source, shard->GetBytes()))
+            throw std::runtime_error("FP8 output-channel shard copy failed.");
+        if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+            throw std::runtime_error("FP8 output-channel shard synchronization failed.");
+    }
     Data *result;
     {
         std::lock_guard<std::mutex> lock(registry.mutex);

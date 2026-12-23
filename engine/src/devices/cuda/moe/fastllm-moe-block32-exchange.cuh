@@ -114,6 +114,17 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     for (const auto &view : shared.weights)
         if (view.rowBytes % (8 * 17) || view.sourceOffset || view.tileRows != 1 ||
             view.rowStride != view.rowBytes || view.tileStride != view.rowBytes) return;
+    // Explicit TP placement can run before the first forward. Construct
+    // each owner's cache using the normal budget and layout checks. This
+    // also handles a draft owned entirely by the first device.
+    if (dsv41::loadOptions().exchangeBudget && group->deviceCaches.empty()) {
+        std::set<int> devices(group->cacheDevices.begin(), group->cacheDevices.end());
+        if (devices.empty() || *devices.begin() < 0) return;
+        for (int device : devices) {
+            CudaDeviceScope scope(std::vector<int>{device});
+            if (!GetDeviceCache(*group)) return;
+        }
+    }
     std::lock_guard<std::mutex> guard(group->mutex);
     if (!group->block32Weights.empty() || group->tensorParallelRequested || group->exchange) return;
     const size_t bytes = group->layout.recordStride;
@@ -142,8 +153,10 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     // ownership *before* modifying any directory or releasing CPU memory.
     struct Plan {
         DeviceCache *cache;
+        int count;
         size_t reserve;
         std::vector<int> owners;
+        std::vector<int> fill;
         std::vector<void *> directory;
     };
     std::vector<Plan> plans;
@@ -168,18 +181,47 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         // Preserve flexibility for changing decode routes on each rank.
         const int budget = limit == INT_MAX && !cache.completeNative ? std::max(1, cache.slots / 16) : limit;
         const int count = std::min(budget, cache.slots - int(reserve));
-        plans.push_back({&cache, reserve, std::vector<int>(count), std::vector<void *>(group->numaPointers.size())});
+        plans.push_back({&cache, count, reserve, std::vector<int>(cache.slots), {},
+                         std::vector<void *>(group->numaPointers.size())});
         auto &plan = plans.back();
         checkCudaErrors("MoE exchange residency", cudaMemcpy(plan.owners.data(), cache.slotKeys,
-            count * sizeof(int), cudaMemcpyDeviceToHost));
-        for (int slot = 0; slot < count; ++slot) {
+            plan.owners.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        const int experts = group->layout.experts;
+        for (int slot = 0; slot < cache.slots; ++slot) {
             const int key = plan.owners[slot];
-            if (key < 0) { plan.owners.resize(slot); break; }
-            if (key >= int(group->totalRecords) || home[key / group->layout.experts] != cache.device ||
-                cache.hostKeyToSlot[key] != slot ||
-                (!cache.hostSlotOffsets.empty() && cache.hostSlotOffsets[slot] != size_t(slot) * bytes)) return;
+            if (!cache.hostSlotOffsets.empty() && cache.hostSlotOffsets[slot] != size_t(slot) * bytes) return;
+            if (key < 0) {
+                if (slot < plan.count) {
+                    if (limit == INT_MAX) plan.count = slot; // auto keeps its warm prefix
+                    else plan.fill.push_back(slot);
+                }
+                continue;
+            }
+            if (key >= int(group->totalRecords) || home[key / experts] != cache.device ||
+                cache.hostKeyToSlot[key] != slot) return;
         }
-        if (plan.owners.empty()) return;
+        if (!plan.count) return;
+        // Warmup can leave holes anywhere. Never evict a later resident,
+        // duplicate a key, or admit a layer belonging to a different rank.
+        if (!plan.fill.empty()) {
+            if (cache.completeNative) return;
+            std::vector<int> candidates;
+            for (int e = 0; e < experts; ++e) {
+                for (int l = 0; l < int(layers.size()); ++l) {
+                    const int key = l * experts + e;
+                    const auto span = cache.layerSlots[l];
+                    if (home[l] != cache.device) continue;
+                    if (span.begin != 0 || span.count != cache.slots) return;
+                    if (cache.hostKeyToSlot[key] < 0) candidates.push_back(key);
+                }
+            }
+            if (candidates.size() < plan.fill.size()) return;
+            if (cache.frequency)
+                std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+                    return cache.frequency->Score(a) > cache.frequency->Score(b);
+                });
+            for (size_t i = 0; i < plan.fill.size(); ++i) plan.owners[plan.fill[i]] = candidates[i];
+        }
         auto &scratch = cache.frequencyUpload;
         scratch.dataType = INT8;
         scratch.Resize({int(2 * bytes)});
@@ -189,6 +231,49 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
             plan.directory.size() * sizeof(void *), cudaMemcpyDeviceToHost));
     }
     if (plans.empty() || std::find(home.begin(), home.end(), -1) != home.end()) return;
+    // All ranks are validated. Publish only after the lossless planar upload;
+    // host homes remain valid until every rank has finished reading them.
+    for (auto &plan : plans) {
+        auto &cache = *plan.cache;
+        CudaDeviceScope scope(std::vector<int>{cache.device});
+        const int count = int(plan.fill.size());
+        if (count) {
+            // The mapped NUMA shards can be restored directly into final
+            // slots. Keep each refill inside the copy primitive's 32-bit
+            // byte range; publication still covers the whole admission.
+            const int batch = int(std::min<size_t>(32767, UINT32_MAX / bytes));
+            const int batches = (count + batch - 1) / batch;
+            std::vector<int32_t> changes(2 * count + batches);
+            for (int i = 0; i < count; ++i) {
+                changes[i] = plan.owners[plan.fill[i]];
+                changes[count + i] = plan.fill[i];
+            }
+            for (int i = 0; i < batches; ++i)
+                changes[2 * count + i] = std::min(batch, count - i * batch);
+            auto &metadata = cache.prefillChanges;
+            metadata.dataType = INT32;
+            metadata.Resize({int(changes.size())});
+            metadata.ToDevice(CUDA, {cache.device}, false);
+            metadata.Allocate(false);
+            auto *ids = static_cast<int32_t *>(metadata.cudaData);
+            checkCudaErrors("MoE exchange metadata", cudaMemcpyAsync(ids, changes.data(),
+                changes.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+            for (int i = 0; i < batches; ++i) {
+                const int at = i * batch;
+                AssertInFastLLM(cuda::CopySharedExpertRecords(shared, cache.numaPointers, nullptr,
+                    cache.records, ids + at, ids + count + at, ids + 2 * count + i,
+                    changes[2 * count + i], cache.copyLaunch, cudaStreamPerThread),
+                    "MoE exchange initial upload failed");
+            }
+            PublishCacheAdmissions<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step,
+                ids, count);
+            checkCudaErrors("MoE exchange publication", cudaStreamSynchronize(cudaStreamPerThread));
+            cache.uploadedExpertBytes += size_t(count) * bytes;
+            if (cache.frequency) cache.frequency->SetResidents(plan.owners.data());
+        }
+        plan.owners.resize(plan.count);
+    }
     // Device mailboxes and fills can address only owned layers. Remove all
     // foreign entries, not just today's exclusive keys: later swaps then
     // update one stable local directory and need no peer DMA or graph patch.

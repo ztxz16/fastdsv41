@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-inkling-window.h"
 #include "ernie55/dispatch.h"
+#include "dsv41_io.h"
 #include "utils/kernel_registry.h"
 #include "utils/qwen38_hybrid.h"
 #include "models/deepseekv41-indexer.cuh"
@@ -5223,11 +5224,14 @@ namespace fastllm {
         std::unique_ptr<void, decltype(&FastllmCudaFree)> routeOwner(nullptr, FastllmCudaFree);
         void *packed = nullptr;
         int *routes = nullptr;
+        const bool uploadLease = cachedPrefill && deepSeekV41Mode && prefillWorkspace &&
+            dsv41::loadOptions().exchangeBudget && weights[2] && weights[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
+            prefillWorkspace->Capacity() <= (512ull << 20);
         if (deferZero && firstExpert > 0 && n == batch &&
             topk >= 3 && int64_t(batch) * topk <= INT_MAX && cols > 0 && !(cols % 8) &&
             !(uintptr_t(floatOutput.cudaData) & 15) && routeCount >= 3ull * batch &&
             routeCount <= size_t(INT_MAX) / cols && !FastllmCudaGraphIsCapturingFast() &&
-            ((prefillWorkspace && (packed = AllocateCudaWorkspace(prefillWorkspace, partsBytes, false))) ||
+            ((prefillWorkspace && !uploadLease && (packed = AllocateCudaWorkspace(prefillWorkspace, partsBytes, false))) ||
              (FastllmCudaGetFreeSize() > int64_t(partsBytes + (1ull << 30)) &&
               FastllmCudaTryMalloc(&packed, partsBytes) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS))) {
             partsOwner.reset(packed);
@@ -5268,15 +5272,18 @@ namespace fastllm {
         // on small batches and memory-constrained devices.
         int depth = 1;
 #ifndef USE_ROCM
-        if (cachedPrefill && deepSeekV41Mode && firstExpert > 0 && batch >= 4096) {
+        if (cachedPrefill && deepSeekV41Mode && firstExpert > 0 && (batch >= 4096 || (uploadLease && batch >= 2048))) {
             const auto bytes = weights[2 * firstExpert]->GetBytes() + weights[2 * firstExpert + 1]->GetBytes();
             // A sealed runtime has already reserved its serving memory.
             // cudaMemGetInfo alone would throttle the pipeline after warmup.
             const size_t available = HasCudaReservation(curDeviceId)
                 ? CudaReservationAvailable(curDeviceId) : FastllmCudaGetFreeSize();
             const auto budget = std::min<size_t>(512ull << 20, available / 8);
-            if (bytes && budget > 0)
-                depth = std::clamp<int>(budget / (2 * bytes), 1, 12);
+            constexpr int limit = FastllmCudaMoePrefillCache::maxUploadDepth;
+            if (uploadLease && bytes && prefillWorkspace->Capacity() >= 3 * bytes)
+                depth = std::min<size_t>(limit, prefillWorkspace->Capacity() / bytes - 1);
+            else if (bytes && budget > 0)
+                depth = std::clamp<int>(budget / (2 * bytes), 1, limit);
         }
 #endif
         struct Upload {

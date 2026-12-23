@@ -1,9 +1,16 @@
 #include "runtime.h"
 #include "dsv41_memory.h"
 #include <sys/resource.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 extern "C" void DisableCudaMalloc();
 namespace ds {
 void freeze(Runtime& rt) {
+#ifdef __GLIBC__
+    // Loader and warmup arenas will not serve a sealed request.
+    if (rt.o.exchangeBudget) malloc_trim(0);
+#endif
     dsv41::reserveHost(size_t(rt.o.hostMB)<<20);
     for(int gpu=0;gpu<std::max(rt.o.tp,rt.o.pp);++gpu)
         dsv41::reserveDevice(gpu,size_t(rt.o.deviceMB)<<20);

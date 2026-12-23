@@ -62,8 +62,20 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         else if (type == NVFP4_BLOCK_32_E8M0) placement = Placement::Resident;
     }
     ds->SetDraftPlacement(placement);
-    if (!o.gpu && o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
-        (ggufDraft || !gguf)) {
+    // At parse time a safetensors directory may still be EXL3. Now all
+    // loader workers have joined; keep compact TP staging native-only.
+    const bool deferred = o.exchangeBudget != 0;
+    if (deferred && placement != Placement::Resident) {
+        o.exchangeBudget = 0;
+        dsv41::configureLoad(o);
+    }
+    if (o.exchangeBudget) {
+        // Exclusive replacement pays for both directions of the transfer.
+        MoeCacheConfig cache;
+        cache.replacementMargin = 4;
+        SetMoeCacheConfig(cache);
+    } else if (!o.gpu && o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
+               (ggufDraft || !gguf)) {
         // A verifier sees several consecutive tokens at once. Require a
         // margin before replacing a resident expert on a change of topic.
         MoeCacheConfig cache;
@@ -93,6 +105,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         cfg.prefillTokens=o.chunk;
         model->ConfigureKvMem(cfg);
     }
+    if (deferred) ds->Prepare(); // Always finish deferred Engram reads, including fallback.
     const double load=std::chrono::duration<double>(Clock::now()-start).count();
     fprintf(stderr,"WEIGHTS %.3fs\n",load);
     if(!o.gpu)

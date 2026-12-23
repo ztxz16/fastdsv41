@@ -9,6 +9,7 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "dsv41_io.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-output.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
@@ -404,6 +405,9 @@ const uint8_t *FastllmCudaBlockFp8Panels(const fastllm::Data &weight, int channe
         !weight.cudaData || weight.dims.size() != 2 || weight.dims[0] != channels ||
         weight.dims[1] != inner || !Mxfp8Dense(weight)) return nullptr;
     const int device = FastllmCudaGetDevice();
+    // Optional panel-major copy. Explicit Exchange prioritises record
+    // capacity; use the same MMA arithmetic with row-major weights.
+    if (dsv41::loadOptions().exchangeBudget) return nullptr;
     auto &registry = Mxfp8Registry(WeightLayout::BlockPanels);
     {
         std::lock_guard<std::mutex> lock(registry.mutex);

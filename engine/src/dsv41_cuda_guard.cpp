@@ -1,4 +1,5 @@
 #include "dsv41_memory.h"
+#include "dsv41_io.h"
 #include "cudaworkspace.h"
 #include <cuda_runtime_api.h>
 #include <cuda.h>
@@ -59,7 +60,7 @@ struct Transfers {
     std::mutex lock;
     uint8_t *base=nullptr;
     size_t capacity=0, count=0;
-    bool singleRank=false;
+    size_t compactSlack=0;
     std::array<bool,11> busy{};
     void start(size_t bytes,size_t slots) {
         if (!slots || slots>busy.size()) throw std::invalid_argument("invalid transfer slots");
@@ -136,11 +137,15 @@ namespace dsv41 {
 // routes) and one FP32 partial. Peer fallback needs one slot per
 // additional rank. Never depend on a separate multi-GiB host pin.
 void reserveTransfers(size_t outputBytes,int ranks) {
+    // Only fold the extra reserve into small-chunk exchange workspaces.
+    // Larger prefills can require multiple HC tensors simultaneously even
+    // when a shorter shape was the last one seen during warmup.
+    if (loadOptions().exchangeBudget && outputBytes <= regular / 2)
+        transfers.compactSlack = outputBytes > regular / 8 ? 2 * regular : regular;
     if(outputBytes<regular)return;
     if(outputBytes>(1ull<<31))throw std::invalid_argument("reduce --chunk: pinned transfer too large");
     size_t block=(outputBytes+2*tile-1)&~(tile-1);
     transfers.start(block,size_t(ranks+3));
-    transfers.singleRank=(ranks==1);
     fprintf(stderr,"TRANSFERS %zu MiB reserved before MoE warmup\n",(block*(ranks+3))>>20);
 }
 void *moeStaging(size_t n) {
@@ -189,9 +194,17 @@ void reserveDevice(int rank,size_t bytes) {
     // into the splittable serving arena. A later shape must be able to reuse
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
-    if (transfers.singleRank || transfers.capacity) {
+    if (transfers.compactSlack || transfers.capacity) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
-        bytes += recovered;
+        if (transfers.compactSlack) {
+            // Repack idle allocations into the serving arena instead of
+            // carrying both a fragmented cache and a second full reserve.
+            // A ragged prompt can span two additional activation buffers
+            // when the preceding request has left a fragmented free list.
+            bytes = std::max(bytes, recovered + transfers.compactSlack);
+        } else {
+            bytes += recovered;
+        }
     }
     size_t available=0,total=0;
     if(cudaMemGetInfo(&available,&total)!=cudaSuccess || available<bytes)

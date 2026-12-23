@@ -8,6 +8,7 @@ namespace dsv41 {
 // any load or inference workers; CLI parsing itself has no side effects.
 struct LoadOptions {
     int loadThreads = 0, ep = 1, dspark = 5;
+    uint64_t exchangeBudget = 0; // Bytes of resident Engram to defer until explicit TP placement.
     int exchangeLimit = INT_MAX; // auto; 0 disables exchange
     std::optional<float> confidence; // auto unless explicitly set (including zero)
     bool gpu = false, fast = true, mapEngram = false;

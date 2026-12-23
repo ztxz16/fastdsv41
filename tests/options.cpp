@@ -16,6 +16,20 @@ int main() {
                      "--exchange", "32", "--engram", "mmap", "--load-threads", "48"});
     assert(tp.mapEngram && tp.engram == "cpu" && tp.perRank.size() == 2);
     assert(tp.confidence == 0.0f && tp.exchangeLimit == 32);
+    assert(!tp.exchangeBudget && !defaults.exchangeBudget);
+    auto resident = parse({"run", "model", "--tp", "2", "--cache", "52,55", "--exchange", "100000"});
+    assert(resident.exchangeBudget == (107ull << 30));
+    assert(parse({"run", "model", "--tp", "2", "--cache", "41", "--exchange", "128"}).exchangeBudget ==
+           (82ull << 30));
+    for (const auto &args : std::vector<std::vector<std::string>>{
+             {"--batch", "2"}, {"--dspark", "0"}, {"--exchange", "auto"}, {"--exchange", "off"},
+             {"--engram", "disk"}, {"--engram", "cuda"}, {"--layers", "0"}, {"--cache", "0"},
+             {"--tp", "1"}, {"--tp", "4"}, {"--gpu"}}) {
+        std::vector<std::string> params{"run", "model", "--tp", "2", "--exchange", "100000"};
+        params.insert(params.end(), args.begin(), args.end());
+        assert(!parse(params).exchangeBudget);
+    }
+    assert(!parse({"run", "model.gguf", "--tp", "2", "--exchange", "100000"}).exchangeBudget);
     dsv41::configureLoad(tp);
     auto gpu = parse({"run", "model", "--gpu", "--tp", "8", "--ep", "8", "--exchange", "off",
                       "--confidence", "auto", "--dspark", "0", "--no-fast-prefill"});

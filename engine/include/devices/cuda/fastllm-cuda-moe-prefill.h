@@ -38,6 +38,8 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaGetMoeWorkspace(const fastllm
 // One instance spans one serialized layer invocation on the current GPU.
 class FastllmCudaMoePrefillCache {
 public:
+    // A ring needs one more slot than the number of uploads in flight.
+    static constexpr int maxUploadDepth = 12;
     FastllmCudaMoePrefillCache();
     ~FastllmCudaMoePrefillCache();
     FastllmCudaMoePrefillCache(const FastllmCudaMoePrefillCache &) = delete;

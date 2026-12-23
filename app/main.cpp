@@ -123,6 +123,13 @@ Options parse(int argc,char** argv) {
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
         (o.kv!="fp4" && o.kv!="fp8" && o.kv!="bf16"))
         throw std::invalid_argument("incompatible layout or memory options");
+    if (o.path.find(".gguf") == std::string::npos && !o.gpu && !o.mapEngram && o.engram == "cpu" && o.dspark &&
+        o.tp == 2 && o.batch == 1 && o.layers > 0 && o.exchangeLimit > 0 && o.exchangeLimit < INT_MAX) {
+        // Exchange is limited per rank. Defer no more than the requested
+        // cache footprint, preserving parallel I/O for the rest of Engram.
+        const int gib = o.perRank.empty() ? o.cache * o.tp : o.perRank[0] + o.perRank[1];
+        o.exchangeBudget = uint64_t(gib) << 30;
+    }
     // Hybrid workers also pack, place and register host experts. Extra
     // readers beyond saturation compete for the same memory-map lock.
     if (!o.loadThreads) o.loadThreads = o.gpu ? 24 : 12;

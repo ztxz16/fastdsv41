@@ -13,6 +13,7 @@
 #include <exception>
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-exchange.h"
@@ -45,25 +46,91 @@ namespace fastllm {
         return size_t(std::max(0, tokens)) * (4 * (size_t(hc_mult) * embed_dim + width) + 12ull * embed_dim);
     }
 
-    void DeepSeekV41Model::OnAutoWarmupFinished() {
-        if (!std::uncaught_exceptions()) PrepareServingMemory();
+    void DeepSeekV41Model::Prepare() {
+        if (deferredEngram.empty()) return;
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        if (!std::uncaught_exceptions() && executionMode == ExecutionMode::Hybrid && moeExpertCacheAttempted &&
-            V41DeviceMapUsesCuda(deviceMap) && NumasMoeGpuPrefillEnabled() &&
-            v41AttentionDP == 1 && GetCudaSharedExpert() && !V41ReferenceMathEnabled() &&
-            !std::getenv("FASTLLM_DSV41_DUMP_DIR") && dsv41::loadOptions().exchangeLimit > 0) {
-            // Batched eager verification may still require CPU fallback even
-            // for a cache hit. Do not retire those host copies.
-            if (maxBatch == 1) {
-                MountBlock32Exchange(weights, PrefillLoanBytes(GetChunkedPrefillSize()), false);
-                if (v41DsparkEnabled) MountBlock32Exchange(v41DsparkMoeWeights, 0, true);
-            } else {
-                fprintf(stderr, "[Fastllm] Block32 exchange requires max_batch=1; keeping host copies.\n");
-            }
+        if (dsv41::loadOptions().exchangeBudget && CanMountHybridExchange() &&
+            v41DsparkTpDevices.size() == 2 && FastllmCudaMoeCacheRequested()) {
+            ApplyDeviceMap(deviceMap, 1, block_cnt);
+            PrepareForwardWeights();
+            WarmupNumaMoeWeights();
+            HybridMoeDecodeStep step;
+            BeginHybridMoeStep(step, true, true, 1, false);
+            MountHybridExchange();
         }
 #endif
-        if (executionMode != ExecutionMode::Hybrid || std::uncaught_exceptions() ||
-            !GetMoeCpuCacheBytes()) return;
+        // Even if placement was unsupported, finish every read before
+        // warmup. There is no file-backed lookup or lazy I/O during serving.
+        for (const auto &read : deferredEngram) read();
+        deferredEngram.clear();
+        printf("[Fastllm] DeepSeek-V4.1: engram tables ready.\n");
+    }
+
+    bool DeepSeekV41Model::CanMountHybridExchange() const {
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        return executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 && maxBatch == 1 &&
+            dsv41::loadOptions().exchangeLimit > 0 && V41DeviceMapUsesCuda(deviceMap) &&
+            NumasMoeGpuPrefillEnabled() && GetCudaSharedExpert() && !V41ReferenceMathEnabled() &&
+            !std::getenv("FASTLLM_DSV41_DUMP_DIR");
+#else
+        return false;
+#endif
+    }
+
+    void DeepSeekV41Model::MountHybridExchange() {
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (!moeExpertCacheAttempted || !CanMountHybridExchange()) return;
+        // Match the registration order in BeginHybridMoeStep. Layers already
+        // resident on CUDA have no cache keys and no host homes to retire.
+        std::vector<std::vector<Data *>> host;
+        for (int layer = 0; layer < block_cnt; ++layer)
+            if (UsesHostMoe(SelectMoeDeviceForLayer(layer))) host.push_back(weights.at(layer));
+        const int tokens = GetChunkedPrefillSize();
+        // For small TP prompts only the upload ring borrows the existing tail.
+        const bool small = dsv41::loadOptions().exchangeBudget &&
+            size_t(tokens) * embed_dim * hc_mult * 2 < (1ull << 30);
+        MountBlock32Exchange(host, small ? 0 : PrefillLoanBytes(tokens), false);
+        if (v41DsparkEnabled) MountBlock32Exchange(v41DsparkMoeWeights, 0, true);
+#endif
+    }
+
+    void DeepSeekV41Model::ReleaseReplicatedSources() {
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (!dsv41::loadOptions().exchangeBudget || v41DsparkTpDevices.size() != 2 ||
+            !CanMountHybridExchange()) return;
+        // A sealed TP deployment has a fixed device map. Release the owned
+        // host source only after every rank has finished its independent copy.
+        CudaDeviceScope restore;
+        for (int device : v41DsparkTpDevices) FastllmCudaSyncDevice(device);
+        for (auto &entry : weight.weight) {
+            auto &w = entry.second;
+            if (!w.cpuData || w.cudaData || w.dims.size() != 2 || !w.multiDeviceData ||
+                !w.IsTensorParallelReplicated() || w.cudaDataBorrowed || w.isDiskWeight ||
+                entry.first.compare(0, 7, "layers.") || !w.isModelWeight || w.isFake ||
+                w.lockInCPU || w.isPinned || w.mapFile || w.IsRepacked || !w.numasData.empty() ||
+                (w.dataType != FP8_E4M3 && w.dataType != FLOAT32 && w.dataType != BFLOAT16) ||
+                w.multiDeviceDatas.size() != v41DsparkTpDevices.size()) continue;
+            bool complete = true;
+            for (int device : v41DsparkTpDevices) {
+                auto it = w.multiDeviceDatas.find(device);
+                const auto *shard = it == w.multiDeviceDatas.end() ? nullptr : it->second;
+                complete &= shard && shard->cudaData && !shard->isFake && !shard->cudaDataBorrowed &&
+                    shard->dims == w.dims && shard->dataType == w.dataType &&
+                    shard->expansionBytes >= w.GetBytes();
+            }
+            if (!complete) continue;
+            delete[] w.cpuData;
+            w.cpuData = nullptr;
+        }
+#endif
+    }
+
+    void DeepSeekV41Model::OnAutoWarmupFinished() {
+        if (std::uncaught_exceptions()) return;
+        PrepareServingMemory();
+        MountHybridExchange();
+        ReleaseReplicatedSources();
+        if (executionMode != ExecutionMode::Hybrid || !GetMoeCpuCacheBytes()) return;
         // Wait until temporary warmup tensors have been released before
         // filling RAM. Preloading during weight conversion raises its peak.
         const auto started = std::chrono::steady_clock::now();

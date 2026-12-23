@@ -4029,6 +4029,7 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
             span.first, slots, cache->slotKeys, cache->keyToSlot, cache->mappedKeyToSlot);
     }
     checkCudaErrors("MoE workspace invalidate", cudaStreamSynchronize(cudaStreamPerThread));
+    ResetEpResidency(*cache);
     cache->prefillWorkspace = workspace;
     if (!cache->prefillWorkspaceReported) {
         std::fprintf(stderr, "[Fastllm] MoE prefill workspace cuda:%d: borrowing %d/%d slots, %.3f GiB; decode capacity unchanged.\n",
@@ -4302,8 +4303,13 @@ bool FastllmCudaMoePrefillCache::BindUploadRing(const std::vector<int> &order, i
         }
     }
     const size_t stride = size[0] + size[1];
-    if (!stride || stride > (512ull << 20) / slots ||
-        FastllmCudaTryMalloc(&s.ring, slots * stride) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    if (!stride || stride > (512ull << 20) / slots) return false;
+    if (dsv41::loadOptions().exchangeBudget && !s.cache->exclusiveOwners.empty()) {
+        if (auto lease = s.cache->prefillWorkspace.lock())
+            s.ring = AllocateCudaWorkspace(lease, slots * stride, false);
+    }
+    if (!s.ring && FastllmCudaTryMalloc(&s.ring, slots * stride) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+        return false;
     // The pool may hand back a buffer still in use on the compute stream.
     FastllmCudaSyncCurrentThreadStream();
     for (size_t pos = 0; pos < order.size(); ++pos) {
@@ -5170,7 +5176,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     // CPU layouts during upload. Admission is separate from execution.
     // One decision per unique expert gives every row the same CPU/GPU owner.
     DecodeOverlapWorkspace *overlap = nullptr;
-    const int capacity = std::min(routes, (layout.experts + count - 1 - rank) / count);
+    // Under single-request Exchange, the extra lane streams cold experts
+    // while CPU evaluates other misses. A verification window can route
+    // rows * topk experts but need not hold every miss on the GPU at once.
+    const bool compact = dsv41::loadOptions().exchangeBudget && work.cache &&
+        !work.cache->exclusiveOwners.empty() && layout.planarMxfp4 && !batchGGUF;
+    const int capacity = std::min(compact ? topk : routes, (layout.experts + count - 1 - rank) / count);
     if (capacity > 0 && work.cache) {
         if (work.overlapAttempted < capacity) {
             work.overlapAttempted = capacity;
@@ -5225,7 +5236,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         }
         for (int owner = 0; owner < count; ++owner) {
             auto &other = *state.ranks[owner];
-            for (int i = 0; i < state.plans[owner].selected; ++i)
+            // Clamp before publishing ownership; unselected routes still
+            // have a valid CPU home and remain in the normal NUMA plan.
+            auto &selected = state.plans[owner].selected;
+            if (selected)
+                selected = other.overlap ? std::min(selected, int(other.overlap->expertReady.size())) : 0;
+            for (int i = 0; i < selected; ++i)
                 for (int r = 0; r < routes; ++r)
                     if (other.Indices()[r] == other.missedExperts[i]) other.stagedSlots[r] = i;
         }

@@ -279,6 +279,7 @@ namespace fastllm {
 
         void OnModelWeightsLoaded() override;
         void LoadTables(const std::string &dir, bool fromGGUF);
+        void Prepare() override;
 
         bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const override;
         bool SupportsPDMedia(const ResponseContext *context = nullptr) const override {
@@ -413,6 +414,10 @@ namespace fastllm {
         bool RunGpuMoe(DeepSeekV41MoeContext &);
         bool RunHybridMoe(DeepSeekV41MoeContext &, HybridMoeDecodeStep *);
         bool moeExpertCacheAttempted = false;
+        std::vector<std::function<void()>> deferredEngram;
+        bool CanMountHybridExchange() const;
+        void MountHybridExchange();
+        void ReleaseReplicatedSources();
         std::vector<int> hybridMoeDevices;
         bool hybridMoeStageOwned = false;
         int hybridMoeTpSplit = -1;

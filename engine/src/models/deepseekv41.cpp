@@ -29,7 +29,6 @@
 #include "devices/cuda/deepseekv41-graph-backend.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #endif
@@ -2214,6 +2213,7 @@ namespace fastllm {
     void DeepSeekV41Model::LoadTables(const std::string &dir, bool fromGGUF) {
         if (engram_layer_ids.empty()) return;
         V41EngramMadviseCfg madviseCfg = V41EngramMadvise();
+        deferredEngram.clear();
         engramTables.clear();
         for (size_t l = 0; l < engram_layer_ids.size(); l++) {
             int layer = engram_layer_ids[l];
@@ -2326,7 +2326,17 @@ namespace fastllm {
                         set.bind(scalePtr, scaleInfo.bytes, false, true);
                     }
                 }
-                dsv41::readRange(weightInfo.fileName, weightInfo.offset, dataPtr, weightInfo.bytes);
+                // Anonymous mappings commit on first touch. Read directly into
+                // the final NUMA layout, but leave enough pages untouched to
+                // accommodate the host homes that Exchange will retire.
+                uint64_t tail = 0;
+                if (anon && !fromGGUF && ngramDevice == "cpu")
+                    tail = std::min(weightInfo.bytes, dsv41::loadOptions().exchangeBudget / engram_layer_ids.size());
+                const uint64_t head = weightInfo.bytes - tail;
+                dsv41::readRange(weightInfo.fileName, weightInfo.offset, dataPtr, head);
+                if (tail) deferredEngram.emplace_back([weightInfo, dataPtr, head, tail] {
+                    dsv41::readRange(weightInfo.fileName, weightInfo.offset + head, dataPtr + head, tail);
+                });
                 dsv41::readRange(scaleInfo.fileName, scaleInfo.offset, scalePtr, scaleInfo.bytes);
                 table->data = dataPtr;
                 table->scale = scalePtr;
@@ -2354,7 +2364,7 @@ namespace fastllm {
 #endif
             engramTables.push_back(std::static_pointer_cast<void>(table));
         }
-        printf("[Fastllm] DeepSeek-V4.1: engram tables ready.\n");
+        if (deferredEngram.empty()) printf("[Fastllm] DeepSeek-V4.1: engram tables ready.\n");
         fflush(stdout);
     }
 
@@ -4795,6 +4805,9 @@ namespace fastllm {
         // The TP workers may still read this staging buffer after PrepareInputs
         // returns. Keep it until the dispatch scope has drained at frame teardown.
         Data inputEmbedding;
+        // Hold the replaceable cache tails for one serialized prompt.
+        // Destroy the tensors and drain the MoE readers before returning them.
+        std::vector<std::shared_ptr<CudaWorkspace>> uploadLeases;
         DeepSeekV41DecodeWorkspace localWorkspace;
         DeepSeekV41DecodeWorkspace *ws = &localWorkspace;
         bool graphActive = false;
@@ -5695,8 +5708,22 @@ namespace fastllm {
                 FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
                 auto &wq = weight["layers.0.attn.wq_b.weight"];
                 const int width = num_attention_heads * f.headDim;
-                if (devices == f.tpDevices && wq.dims.size() == 2 && wq.dims[0] == width &&
-                    size_t(seqlen) * dim * hc_mult * 2 >= (1ull << 30)) {
+                const bool large = size_t(seqlen) * dim * hc_mult * 2 >= (1ull << 30);
+                if (devices == f.tpDevices && dsv41::loadOptions().exchangeBudget && !large &&
+                    seqlen >= 2048 && weights[0][3] && weights[0][3]->dataType == NVFP4_BLOCK_32_E8M0) {
+                    // One upload queue per device. Never take an exclusive
+                    // slot: the loan helper also removes host-backed entries
+                    // from the policy and both residency maps before use.
+                    CudaDeviceScope restore;
+                    const size_t stride = weights[0][2]->GetBytes() + weights[0][3]->GetBytes();
+                    for (int device : devices) {
+                        FastllmCudaSetDevice(device);
+                        auto lease = FastllmCudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(),
+                            (FastllmCudaMoePrefillCache::maxUploadDepth + 1) * stride, devices.size());
+                        if (lease) f.uploadLeases.push_back(std::move(lease));
+                    }
+                }
+                if (devices == f.tpDevices && wq.dims.size() == 2 && wq.dims[0] == width && large) {
                     auto channels = BuildMultiCudaRowSplitScheme(wq, devices, ratios);
                     auto heads = channels;
                     std::map<int, std::shared_ptr<CudaWorkspace>> leases;
