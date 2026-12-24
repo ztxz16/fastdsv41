@@ -114,30 +114,62 @@ __global__ void FinishHybridBf16(const float *input, __nv_bfloat16 *output, cons
             __float2bfloat16_rn(ldexpf(input[i], -inputExponents[i / width] - weightExponents[i % width]));
     }
 }
-} // namespace
-
-bool FastllmCudaSetHybridPrefill(bool enabled) {
-    const bool previous = hybridPrefill;
-    hybridPrefill = enabled;
-    return previous;
+// Turing has no native BF16 tensor cores. A full-range fallback must also
+// work in capture, on strided output slices and when the FP16 packing
+// check fails after some panels have already been written.
+__global__ void Bf16FloatGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight,
+                              __nv_bfloat16 *output, int rows, int columns, int width,
+                              int inputStride, int outputStride) {
+    __shared__ float x[64][17], w[16][65];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int first = blockIdx.x * 64;
+    for (int base = blockIdx.y * 64; base < rows; base += gridDim.y * 64) {
+        float sum[4][4] = {};
+        for (int start = 0; start < columns; start += 16) {
+            const int k = start + tx;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = ty + i * 16;
+                x[r][tx] = base + r < rows && k < columns
+                    ? __bfloat162float(input[size_t(base + r) * inputStride + k]) : 0.f;
+                w[tx][r] = first + r < width && k < columns
+                    ? __bfloat162float(weight[size_t(first + r) * columns + k]) : 0.f;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sum[i][j] = __fmaf_rn(x[ty + i * 16][d], w[d][tx + j * 16], sum[i][j]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = base + ty + i * 16;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = first + tx + j * 16;
+                if (r < rows && c < width)
+                    output[size_t(r) * outputStride + c] = __float2bfloat16_rn(sum[i][j]);
+            }
+        }
+    }
 }
 
-bool FastllmCudaHybridBf16Gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv_bfloat16 *output,
-                               int rows, int columns, int width, int outputStride, void *rawHandle,
-                               int inputStride) {
-    const auto handle = static_cast<cublasHandle_t>(rawHandle);
-    if (!inputStride) inputStride = columns;
-    if (!hybridPrefill || rows < 1024 || columns < 128 || width < 128 || columns % 8 || width % 8 ||
-        outputStride < width || inputStride < columns || inputStride % 8 || !input || !weight || !output ||
+bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv_bfloat16 *output,
+                   int rows, int columns, int width, int outputStride, int inputStride,
+                   cublasHandle_t handle, cudaStream_t stream) {
+    if (rows < 128 || columns < 128 || width < 128 || columns % 8 || width % 8 || inputStride % 8 ||
         (reinterpret_cast<uintptr_t>(input) % alignof(uint4)) ||
-        (reinterpret_cast<uintptr_t>(weight) % alignof(uint4)) || FastllmCudaRuntimeArch() != 75)
+        (reinterpret_cast<uintptr_t>(weight) % alignof(uint4)))
         return false;
     cublasPointerMode_t pointerMode;
     if (cublasGetPointerMode(handle, &pointerMode) != CUBLAS_STATUS_SUCCESS ||
         pointerMode != CUBLAS_POINTER_MODE_HOST)
-        return false;
-    cudaStream_t stream;
-    if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS)
         return false;
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
@@ -190,6 +222,34 @@ bool FastllmCudaHybridBf16Gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *
             return false;
         FinishHybridBf16<<<(size_t(rows) * count + 255) / 256, 256, 0, stream>>>(y, output + first, xe, we,
                                                                                  rows, count, outputStride);
+        FastllmCudaHybridCheck(cudaGetLastError());
+    }
+    return true;
+}
+
+} // namespace
+
+bool FastllmCudaSetHybridPrefill(bool enabled) {
+    const bool previous = hybridPrefill;
+    hybridPrefill = enabled;
+    return previous;
+}
+
+bool FastllmCudaHybridBf16Gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv_bfloat16 *output,
+                               int rows, int columns, int width, int outputStride, void *rawHandle,
+                               int inputStride) {
+    const auto handle = static_cast<cublasHandle_t>(rawHandle);
+    if (!inputStride) inputStride = columns;
+    if (FastllmCudaRuntimeArch() != 75 || !input || !weight || !output || !handle ||
+        rows <= 0 || columns <= 0 || width <= 0 || outputStride < width || inputStride < columns)
+        return false;
+    cudaStream_t stream;
+    if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("SM75 BF16 GEMM: invalid cuBLAS stream");
+    if (!TryPackedGemm(input, weight, output, rows, columns, width, outputStride, inputStride, handle, stream)) {
+        dim3 grid((width + 63) / 64, std::min(65535, (rows + 63) / 64));
+        Bf16FloatGemm<<<grid, dim3(16, 16), 0, stream>>>(
+            input, weight, output, rows, columns, width, inputStride, outputStride);
         FastllmCudaHybridCheck(cudaGetLastError());
     }
     return true;

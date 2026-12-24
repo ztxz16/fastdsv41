@@ -502,6 +502,10 @@ static void DenseSoa32DequantGemm(
             const float alpha32 = 1.0f, beta32 = 0.0f;
             constexpr cudaDataType_t dataType = fp16 ? CUDA_R_16F : CUDA_R_16BF;
             const cudaDataType_t computeType = (fp16 && !prefillFp32Accum) ? CUDA_R_16F : CUDA_R_32F;
+            if constexpr (!fp16) {
+                if (FastllmCudaHybridBf16Gemm(input, dequantized, output + offset,
+                                              n, m, rows, k, handle)) continue;
+            }
             status = cublasGemmEx(
                 handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, m,
                 (fp16 && prefillFp32Accum) ? static_cast<const void *>(&alpha32) : &alpha,
