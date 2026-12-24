@@ -1,6 +1,7 @@
 #ifndef FASTLLM_CUDA_SAMPLING_H
 #define FASTLLM_CUDA_SAMPLING_H
 #include <cstddef>
+#include <fastllm_runtime/sampling/types.h>
 
 enum class FastllmCudaSamplingPolicy {
     TopKWithTies,
@@ -27,9 +28,9 @@ struct FastllmCudaSamplingResult { int token, error; };
 // has token=-1. A negative first token reports invalid/all-infinite logits.
 // Scaling uses the caller's FP32 reciprocal to preserve CPU sampling scores.
 // Only the physical work tile is bounded; logical batches are unrestricted.
-constexpr int FastllmCudaLogitsTopKCapacity = 64;
-struct FastllmCudaTopKRow { const float *logits; float inverseTemperature; };
-struct FastllmCudaTopKCandidate { float score; int token; };
+constexpr int FastllmCudaLogitsTopKCapacity = flrt::topk::Capacity;
+using FastllmCudaTopKRow = flrt::topk::Row;
+using FastllmCudaTopKCandidate = flrt::topk::Candidate;
 std::size_t FastllmCudaLogitsTopKWorkspaceBytes(int batch, int vocab);
 bool FastllmCudaLogitsTopK(const FastllmCudaTopKRow *rows, int batch, int vocab,
     FastllmCudaTopKCandidate *output, void *workspace, std::size_t workspaceBytes,
@@ -37,10 +38,7 @@ bool FastllmCudaLogitsTopK(const FastllmCudaTopKRow *rows, int batch, int vocab,
 
 // Each source row writes exact local candidates into its owner's peer-accessible
 // inbox. Keep original FP32 values for the owner's ordinary temperature/RNG path.
-struct alignas(8) FastllmCudaTopKShard {
-    FastllmCudaTopKCandidate candidates[FastllmCudaLogitsTopKCapacity];
-    int nanCount;
-};
+using FastllmCudaTopKShard = flrt::topk::Shard;
 #ifndef USE_ROCM
 bool FastllmCudaDispatchLogitsTopK(const FastllmCudaTopKRow *rows,
     FastllmCudaTopKShard *const *destinations, int batch, int vocab, int vocabStart,

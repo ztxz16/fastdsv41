@@ -29,6 +29,8 @@
 #include <sentencepiece_processor.h>
 #endif
 
+namespace flrt::kv { struct KvMemConfig; }
+
 namespace fastllm {
     struct RopeConfig;
     class Data;
@@ -39,9 +41,6 @@ namespace fastllm {
     public:
         FastllmEnv();
 
-        bool activateNuma = false;
-        int numaThreads = -1;
-        int numas = -1;
         bool cudaSync = false;
         bool printLogits = false;
         bool printProfile = false;
@@ -504,7 +503,7 @@ namespace fastllm {
     };
 
     class PagedCacheManager;
-    struct KvMemConfig;
+    using flrt::kv::KvMemConfig;
     class KvMemCache;
 
     class Data {

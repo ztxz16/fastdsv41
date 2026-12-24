@@ -390,6 +390,7 @@ namespace fastllm {
         void WarmUpGraphs();
         int FullGraphCount();
         void PrepareServingMemory();
+        void BindKvLoans();
         size_t PrefillLoanBytes(int tokens) const;
         bool HasFreeRequestStorage() const;
         std::shared_ptr<void> ReserveRequestStorage();

@@ -1,4 +1,5 @@
 #pragma once
+#include <cub/block/block_radix_sort.cuh>
 #include <math_constants.h>
 
 namespace fastllm_sharded_logits {

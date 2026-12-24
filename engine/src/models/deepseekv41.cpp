@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 #include "dsv41_graph_stats.h"
 #include "dsv41_io.h"
 //
@@ -4632,6 +4633,7 @@ namespace fastllm {
         std::vector<DeepSeekV41Segment> tailSegments;
         bool single = false;
         bool dsparkVerify = false;
+    bool pathCapture = false;
         int seqlen = 0;
         bool hasImageTokens = false;
         bool fp8KV = false;
@@ -4733,6 +4735,9 @@ namespace fastllm {
     bool DeepSeekV41Model::ForwardState::FullGraph(bool inputsPrepared) {
 #ifdef USE_CUDA
         const bool replayed = work->model.TryFullDecodeGraph(*work, inputsPrepared);
+    // A tentative launch before input preparation may decline. Count the final decision only.
+    if (work->dsparkVerify && (inputsPrepared || replayed))
+        flrt::paths::verification(work->seqlen, replayed, work->pathCapture);
         bool resolved = false;
         for (const auto &segment : work->inputSegments) {
             if (!segment.spec || !segment.spec->resolveDraftIds) continue;
@@ -5054,6 +5059,11 @@ namespace fastllm {
             AssertInFastLLM(seg.state && seg.seqlen > 0 && seg.offset == total && seg.state->totalLen == seg.startPos,
                             "DeepSeekV41Model::ForwardSegments: inconsistent segment.");
             total += seg.seqlen;
+#ifdef USE_CUDA
+            if (kvMemConfig.enabled && v41RequestStorage && seg.state->storageLease)
+                std::static_pointer_cast<V41RequestStorage>(v41RequestStorage)->ReserveTokens(
+                    seg.state->storageLease, size_t(seg.startPos) + seg.seqlen);
+#endif
             hasLongSegment |= seg.seqlen > window_size;
             if (seg.spec != nullptr && (seg.spec->wantAllTokens || seg.spec->deferWindow)) {
                 boundedPrefill = false; // verify 必须计算每个候选位置

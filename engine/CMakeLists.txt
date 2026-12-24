@@ -69,7 +69,6 @@ add_library(dsv41_engine SHARED
     src/devices/cuda/fastllm-gguf-t8-extended.cu
     src/devices/cuda/fastllm-gguf-t8-tiled.cu
     src/devices/cuda/fastllm-hybrid-output.cu
-    src/devices/cuda/fastllm-kvmem-sparse.cu
     src/devices/cuda/fastllm-kvmem.cu
     src/devices/cuda/fastllm-norm.cu
     src/devices/cuda/fastllm-router.cu
@@ -181,7 +180,6 @@ add_library(dsv41_engine SHARED
     src/exl3.cpp
     src/fastllm.cpp
     src/graph.cpp
-    src/kvmem.cpp
     src/model.cpp
     src/models/basellm.cpp
     src/models/basellmkvmem.cpp
@@ -240,7 +238,7 @@ target_compile_definitions(dsv41_engine PUBLIC USE_CUDA USE_NUMAS PRIVATE
 target_compile_options(dsv41_engine PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-pthread;-ffunction-sections;-fdata-sections>"
     "$<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>")
-target_link_libraries(dsv41_engine PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl dl pthread)
+target_link_libraries(dsv41_engine PUBLIC fastllm::host PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl dl pthread)
 target_link_options(dsv41_engine PRIVATE -Wl,--gc-sections -Wl,--no-undefined)
 set_target_properties(dsv41_engine PROPERTIES CUDA_ARCHITECTURES OFF CUDA_RUNTIME_LIBRARY Shared LINKER_LANGUAGE CXX)
 set(blackwell "--generate-code=arch=compute_120f,code=[compute_120f,sm_120f]")
@@ -265,6 +263,7 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERS
     set_property(SOURCE third_party/maya_exl3/src/exl3.cu
                  src/devices/cuda/moe/fastllm-moe-cache.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=8")
 endif()
+fastllm_runtime_kernels(dsv41_engine block16 kv_sparse topk)
 get_target_property(all dsv41_engine SOURCES)
 foreach(src IN LISTS all)
     if(src MATCHES "[.]cu$")

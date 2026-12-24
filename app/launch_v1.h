@@ -1,4 +1,4 @@
-// FastHub Launch v1. Vendored from spec/launch_v1.h. No CUDA context, weight
+// FastLLM Hub Launch v1. Vendored from spec/launch_v1.h. No CUDA context, weight
 // reads or allocator changes during planning. Each engine supplies its own policy.
 #pragma once
 #include <algorithm>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#ifdef FASTHUB_RAPIDJSON
+#ifdef FASTLLM_HUB_RAPIDJSON
 #include <rapidjson/document.h>
 #else
 #include "json11.hpp"
@@ -32,7 +32,7 @@ constexpr int architecture(const char *s) {
 inline void require(bool b, const string &why) {
     if (!b) throw std::invalid_argument(why);
 }
-#ifdef FASTHUB_RAPIDJSON
+#ifdef FASTLLM_HUB_RAPIDJSON
 using Json = rapidjson::Value;
 using Document = rapidjson::Document;
 inline Document parse(const string &s) {
@@ -113,7 +113,7 @@ inline Size mib(Size n) { return (n + 1048575) / 1048576; }
 struct Weights {
     Size fixed = 0, experts = 0, table = 0, vision = 0, draft = 0;
     int maxContext = 0, draftLimit = 0;
-    bool packed = false;
+    string quantMethod;
     void scan(const Path &dir, const string &index) {
         // The index provides the file list. Tensor shapes and offsets come
         // exclusively from the bounded, length-prefixed safetensors headers.

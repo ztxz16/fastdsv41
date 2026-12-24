@@ -2473,6 +2473,7 @@ bool DeepSeekV41Model::TryFullDecodeGraph(ForwardWorkspace &f, bool inputsPrepar
     }
     if (f.dsparkVerify && !f.graphState->fullVerifyAttempted) {
         f.graphState->fullVerifyAttempted = true;
+        f.pathCapture = true;
         BuildFullDecodeGraph(f.seqlen, f.inputSegments,
             f.pipeline ? f.pipeline->firstLayer : -1, f.pipeline ? f.pipeline->endLayer : -1);
     }

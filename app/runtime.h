@@ -14,6 +14,7 @@ using Ids = std::vector<int>;
 using Clock = std::chrono::steady_clock;
 using Stream = std::function<void(const std::string&)>;
 struct Options : dsv41::LoadOptions {
+    bool pathStats = false;
     std::string path, prompt, suite, warm, kv = "fp4", engram = "cpu";
     std::string capture, base, draft, projector;
     int tp=1, pp=1, dp=1, threads=96, cache=36, layers=40, batch=1, chunk=4096;

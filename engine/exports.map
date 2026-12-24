@@ -1,5 +1,5 @@
 {
-  global:
+  global: flrt_paths_*;
     DisableCudaMalloc;
     _ZN5dsv41*;
     _ZN6json11*;

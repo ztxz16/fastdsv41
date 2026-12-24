@@ -385,7 +385,7 @@ namespace fastllm {
     static FastllmEnv fastllmEnv;
 #ifdef USE_NUMAS
     // Read defaults after environment initialization, before creating the pool.
-    static int threads = host::defaultWorkers(fastllmEnv.numaThreads);
+    static int threads = host::defaultWorkers();
 #else
     static int threads = 4;
 #endif
@@ -399,26 +399,6 @@ namespace fastllm {
     };
 
     FastllmEnv::FastllmEnv() {
-        const char *activateNumaEnv = std::getenv("FASTLLM_ACTIVATE_NUMA");
-        std::string activateNumaValue = activateNumaEnv ? activateNumaEnv : "";
-        this->activateNuma = !activateNumaValue.empty() && activateNumaValue != "OFF";
-
-        const char *numaThreadsEnv = std::getenv("FASTLLM_NUMA_THREADS");
-        if (numaThreadsEnv != nullptr) {
-            int value = atoi(numaThreadsEnv);
-            if (value > 0) {
-                this->numaThreads = value;
-            }
-        }
-
-        const char *numasEnv = std::getenv("FASTLLM_NUMAS");
-        if (numasEnv != nullptr) {
-            int value = atoi(numasEnv);
-            if (value > 0) {
-                this->numas = value;
-            }
-        }
-
         const char *cudaSyncEnv = std::getenv("FASTLLM_CUDA_SYNC");
         this->cudaSync = cudaSyncEnv != nullptr && std::strcmp(cudaSyncEnv, "1") == 0;
 

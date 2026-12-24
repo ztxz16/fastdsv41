@@ -1,91 +1,10 @@
 #include "numas.h"
-#include <fstream>
-#include <map>
 #include <string>
 #include <vector>
 #include <mutex>
 #include <unordered_map>
 
 namespace fastllm {
-    static bool ReadSysfsInt(const std::string &path, int &value) {
-        std::ifstream input(path);
-        input >> value;
-        return !input.fail();
-    }
-
-    static std::vector<int> SpreadCpusAcrossLastLevelCaches(
-            const std::vector<int> &cpuIds) {
-        struct CoreGroup {
-            std::vector<int> cpuIds;
-        };
-        struct CacheGroup {
-            std::vector<CoreGroup> cores;
-            std::map<int, int> coreToIndex;
-        };
-
-        std::vector<CacheGroup> caches;
-        std::map<int, int> cacheToIndex;
-        for (int cpuId : cpuIds) {
-            const std::string cpuPath =
-                "/sys/devices/system/cpu/cpu" + std::to_string(cpuId);
-            int cacheId = -1;
-            int coreId = -1;
-            if (!ReadSysfsInt(cpuPath + "/cache/index3/id", cacheId) ||
-                !ReadSysfsInt(cpuPath + "/topology/core_id", coreId)) {
-                return cpuIds;
-            }
-
-            auto cacheIt = cacheToIndex.find(cacheId);
-            if (cacheIt == cacheToIndex.end()) {
-                int cacheIndex = (int)caches.size();
-                cacheToIndex[cacheId] = cacheIndex;
-                caches.emplace_back();
-                cacheIt = cacheToIndex.find(cacheId);
-            }
-            CacheGroup &cache = caches[cacheIt->second];
-            auto coreIt = cache.coreToIndex.find(coreId);
-            if (coreIt == cache.coreToIndex.end()) {
-                int coreIndex = (int)cache.cores.size();
-                cache.coreToIndex[coreId] = coreIndex;
-                cache.cores.emplace_back();
-                coreIt = cache.coreToIndex.find(coreId);
-            }
-            cache.cores[coreIt->second].cpuIds.push_back(cpuId);
-        }
-
-        if (caches.size() <= 1) {
-            return cpuIds;
-        }
-
-        size_t maxCores = 0;
-        size_t maxThreadsPerCore = 0;
-        for (const CacheGroup &cache : caches) {
-            maxCores = std::max(maxCores, cache.cores.size());
-            for (const CoreGroup &core : cache.cores) {
-                maxThreadsPerCore =
-                    std::max(maxThreadsPerCore, core.cpuIds.size());
-            }
-        }
-
-        std::vector<int> spreadCpuIds;
-        spreadCpuIds.reserve(cpuIds.size());
-        // Select one physical core from every LLC before taking the next core
-        // from an already-used LLC.  SMT siblings are considered only after
-        // every physical core has been selected.
-        for (size_t sibling = 0; sibling < maxThreadsPerCore; sibling++) {
-            for (size_t core = 0; core < maxCores; core++) {
-                for (const CacheGroup &cache : caches) {
-                    if (core < cache.cores.size() &&
-                        sibling < cache.cores[core].cpuIds.size()) {
-                        spreadCpuIds.push_back(
-                            cache.cores[core].cpuIds[sibling]);
-                    }
-                }
-            }
-        }
-        return spreadCpuIds.size() == cpuIds.size() ? spreadCpuIds : cpuIds;
-    }
-
     int GetNumasPhysicalNode(int logicalNode) {
         return host::topology().nodes.at(logicalNode);
     }
@@ -153,7 +72,6 @@ namespace fastllm {
             std::fprintf(stderr, "HOST workers=%d shards=%d placement=%s\n",
                          threads, numaCnt, numaCnt > 1 ? "numa" : "local");
 
-        const bool spread = numaCnt > 1 && !std::getenv("FASTLLM_NUMAS_DISABLE_LLC_SPREAD");
         numaToCpuDict.resize(numaCnt);
         threadIdToNumaDict.reserve(threads);
         std::vector<BindCPUOp> bindings;
@@ -163,7 +81,7 @@ namespace fastllm {
             team.reserve(per);
             std::vector<int> cpus;
             if (numaCnt > 1)
-                cpus = spread ? SpreadCpusAcrossLastLevelCaches(topology.cpus[node]) : topology.cpus[node];
+                cpus = topology.cpus[node];
             for (int i = 0; i < per; ++i) {
                 const int cpu = cpus.empty() ? -1 : cpus[i % cpus.size()];
                 team.emplace_back(node * per + i, cpu);

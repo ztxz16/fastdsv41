@@ -1,3 +1,4 @@
+#include <fastllm_runtime/memory/arena.h>
 #include "dsv41_memory.h"
 #include "fastllm.h"
 #include "dsv41_io.h"
@@ -13,40 +14,15 @@
 #include <mutex>
 extern "C" size_t FastllmCudaReleaseIdleCachedBuffers(int device);
 namespace {
-struct Pinned {
-    size_t bytes=0;
-    uint8_t* memory=nullptr;
-    std::mutex lock;
-    std::array<void*,64> bins{};
-    size_t next=0;
+struct Pinned : flrt::memory::PinnedArena {
     void start(size_t budget) {
-        bytes=budget;
-        if(cudaHostAlloc(reinterpret_cast<void**>(&memory),bytes,cudaHostAllocPortable|cudaHostAllocMapped)!=cudaSuccess)
+        void *p = nullptr;
+        if (bound() || cudaHostAlloc(&p, budget, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess)
             throw std::runtime_error("cannot reserve pinned arena");
-    }
-    void *acquire(size_t n) {
-        if(!bytes || n>bytes) return nullptr;
-        size_t shift=64-__builtin_clzll(n+255);
-        size_t count=size_t(1)<<shift;
-        std::lock_guard<std::mutex> g(lock);
-        if (bins[shift]) {
-            auto *p=static_cast<void**>(bins[shift]);
-            bins[shift]=*p;
-            return p;
+        if (!bind(p, budget)) {
+            cudaFreeHost(p);
+            throw std::runtime_error("invalid pinned arena alignment");
         }
-        if(next+count>bytes)return nullptr;
-        auto *p=memory+next;
-        next+=count;
-        *p=uint8_t(shift);
-        return p+256;
-    }
-    bool release(void *p) {
-        if (uintptr_t(p)-uintptr_t(memory)>=bytes) return false;
-        auto shift=*(static_cast<uint8_t*>(p)-256);
-        std::lock_guard<std::mutex> g(lock);
-        *static_cast<void**>(p)=bins[shift];
-        bins[shift]=p;
-        return true;
     }
 };
 constexpr size_t regular=256ull<<20;

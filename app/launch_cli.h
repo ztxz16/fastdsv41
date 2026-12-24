@@ -1,4 +1,4 @@
-// FastHub CLI v1. Include from launch_v1.h, after the request and policy search.
+// FastLLM Hub CLI v1. Include from launch_v1.h, after the request and policy search.
 // Only the standalone CLI probes hardware. Hub --config uses its verified budget.
 #pragma once
 #include <cctype>

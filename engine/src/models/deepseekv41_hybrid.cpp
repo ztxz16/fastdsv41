@@ -129,6 +129,7 @@ namespace fastllm {
         if (std::uncaught_exceptions()) return;
         PrepareServingMemory();
         MountHybridExchange();
+        BindKvLoans();
         ReleaseReplicatedSources();
         if (executionMode != ExecutionMode::Hybrid || !GetMoeCpuCacheBytes()) return;
         // Wait until temporary warmup tensors have been released before

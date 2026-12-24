@@ -13,6 +13,8 @@ struct V41RequestStorage : std::enable_shared_from_this<V41RequestStorage> {
     std::vector<int> devices, writers;
     bool replicated = false;
     std::vector<std::shared_ptr<void>> mappings;
+    std::vector<cuda::TieredMapping> lenders;
+    std::weak_ptr<cuda::ExpertLoan> loan;
     std::vector<bool> used;
     std::mutex mutex;
     struct Lease {
@@ -26,6 +28,15 @@ struct V41RequestStorage : std::enable_shared_from_this<V41RequestStorage> {
             owner->used[slot] = false;
         }
     };
+    void ReserveTokens(const std::shared_ptr<void> &reservation, size_t tokens) {
+        if (!reservation) return;
+        if (auto current = loan.lock()) {
+            const auto lease = std::static_pointer_cast<Lease>(reservation);
+            if (lease->owner.get() != this) throw std::logic_error("KV loan owner mismatch");
+            // The same margin as the compressed allocation covers speculative writes.
+            current->reserve(lease->slot, tokens + 256);
+        }
+    }
     explicit V41RequestStorage(int device, int slots) : device(device), devices{device}, used(slots, false) {}
     void Add(int layer, int part, int rows, int width, DataType type) {
         entries.push_back({layer, part, rows, width, type, slotBytes});
@@ -64,6 +75,7 @@ struct V41RequestStorage : std::enable_shared_from_this<V41RequestStorage> {
         auto lease = std::static_pointer_cast<Lease>(reservation);
         if (lease->owner.get() != this) throw std::logic_error("DeepSeekV41 request storage owner mismatch");
         const int slot = lease->slot;
+        ReserveTokens(reservation, state->totalLen);
         ++state->storageRevision;
         state->storageLease = std::move(reservation);
         const size_t copies = replicated ? devices.size() : 1;
@@ -325,6 +337,8 @@ void DeepSeekV41Model::ConfigureKvMem(const KvMemConfig &config) {
     pool->devices = devices;
     pool->replicated = tp;
     pool->writers = writers;
+    const bool lend = !tp && devices.size() == 1 && maxBatch == 1 &&
+        executionMode == ExecutionMode::Hybrid && FastllmCudaMoeCacheRequested() && !GetMoeCpuCacheBytes();
     const bool fp4 = kvCacheDataType == FP4_E2M1;
     const bool packed = fp4 || kvCacheDataType == FP8_E4M3;
     const int width = fp4 ? head_dim_full / 2 + head_dim_full / 16 :
@@ -347,7 +361,14 @@ void DeepSeekV41Model::ConfigureKvMem(const KvMemConfig &config) {
                 if (!writers.empty() && writers[l] != device) continue;
                 FastllmCudaSetDevice(device);
                 size_t local = 0, remote = 0;
-                auto data = cuda::TieredBuffer(device, resident * stride, rows * stride, local, remote);
+                cuda::TieredMapping lender;
+                auto data = cuda::TieredBuffer(device, resident * stride, rows * stride, local, remote,
+                                               lend ? &lender : nullptr);
+                if (lender.owner) {
+                    lender.stride = stride;
+                    lender.ratio = ratio;
+                    pool->lenders.emplace_back(std::move(lender));
+                }
                 if (!data) throw std::runtime_error("DeepSeekV41 KVMem: CUDA host NUMA VMM mapping failed on cuda:" +
                                                     std::to_string(device));
                 auto &u = usage[device];
@@ -361,6 +382,8 @@ void DeepSeekV41Model::ConfigureKvMem(const KvMemConfig &config) {
         }
     }
     if (pool->entries.empty()) throw std::invalid_argument("DeepSeekV41 KVMem: no compressed KV writers");
+    // Reserve address space for aliases only. Do not grow the physical cache.
+    if (!pool->lenders.empty()) SetMoeCudaCacheReserve(devices.front(), UINT64_MAX);
     kvMemConfig = config;
     kvMemConfig.hostBytes = host;
     v41RequestStorage = pool;
@@ -395,6 +418,15 @@ bool DeepSeekV41Model::TryAdmitResponseContext(ResponseContext *context) {
     }
 #endif
     return true;
+}
+
+void DeepSeekV41Model::BindKvLoans() {
+#ifdef USE_CUDA
+    if (!kvMemConfig.enabled || !v41RequestStorage) return;
+    auto pool = std::static_pointer_cast<V41RequestStorage>(v41RequestStorage);
+    if (!pool->lenders.empty())
+        pool->loan = cuda::BindExpertLoan(weights, pool->device, pool->lenders, pool->used.size());
+#endif
 }
 
 void DeepSeekV41Model::PrepareServingMemory() {

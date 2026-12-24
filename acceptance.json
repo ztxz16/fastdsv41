@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "engine": "fastdsv41",
+  "family": "deepseek_v41",
+  "models": [
+    "DeepSeek V4.1 Flash 1214",
+    "DeepSeek V4.1 Flash 1017 (compatible)"
+  ],
+  "windows": "host components only",
+  "sm_key": "DSV41_EXTRA_CUDA_ARCHITECTURES",
+  "primary": 120,
+  "library": "engine/libdsv41_engine.so",
+  "targets": {
+    "75": "gguf",
+    "80": "gguf",
+    "86": "gguf",
+    "89": "gguf",
+    "120": "native"
+  },
+  "profiles": {
+    "gguf": "Optional single GPU GGUF hybrid, no Hub planning. Specialized Blackwell kernels excluded",
+    "native": "MXFP8/MXFP4, GGUF, EXL3, TP/PP; EP/DP constraints apply"
+  },
+  "features": {
+    "host": "cpu-experts",
+    "hybrid": "host or disk experts; Engram mmap/CPU",
+    "kv": "FP4/FP8/BF16 and tiered",
+    "draft": "DSpark, variable confidence",
+    "parallel": "TP/PP, GPU-only EP/DP",
+    "loading": "host sharding, staged CUDA transfers, mapped Engram"
+  },
+  "kernels": {
+    "hc": "V41HcMixKernel",
+    "moe_hc": "V41MoeHcPostKernel",
+    "topk": "V41TopKKernel",
+    "gguf": "v41_gguf_cache"
+  },
+  "tests": {
+    "host": "host_placement",
+    "verify": "verify_pipeline",
+    "loading": "staging",
+    "memory": "pool",
+    "hybrid": "hybrid_bf16",
+    "grouped": "grouped",
+    "woa": "woa",
+    "iq": "iq_tiles",
+    "io": "core"
+  },
+  "required": [
+    "host",
+    "verify",
+    "loading",
+    "memory",
+    "hybrid",
+    "io"
+  ],
+  "extra": {
+    "native": [
+      "grouped",
+      "woa"
+    ]
+  },
+  "release": [
+    "iq"
+  ],
+  "smoke": [
+    "--cache",
+    "36",
+    "--engram",
+    "mmap",
+    "--kvmem",
+    "2048",
+    "--context",
+    "4096",
+    "--chunk",
+    "2048",
+    "--batch",
+    "1",
+    "--temperature",
+    "0",
+    "--max-tokens",
+    "16",
+    "--prompt",
+    "List the integers 1 through 30 in order, separated by a comma and a space. Do not add a title."
+  ],
+  "metrics": {
+    "load_s": "READY load=([0-9.]+)",
+    "decode_tps": "\"tps\" *: *([0-9.]+)",
+    "tokens": "\"out\" *: *([0-9]+)",
+    "ttft_s": "\"ttft\" *: *([0-9.]+)"
+  },
+  "proof": [
+    "RESULT [{]",
+    "HOST workers=",
+    "\"out\" *: *16",
+    "\"verify_graphs\" *: *[1-9]"
+  ],
+  "trace": {
+    "test": "grouped_test",
+    "profiles": [
+      "native"
+    ],
+    "symbols": {
+      "grouped": "dsv41_cache::GateMmaBatch"
+    }
+  },
+  "specialized": {
+    "native": {
+      "grouped": "GateMmaBatch"
+    }
+  }
+}

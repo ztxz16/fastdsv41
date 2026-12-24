@@ -805,7 +805,7 @@ namespace fastllm {
     }
 
     bool basellm::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
-        if (!GetFastllmEnv().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
+        if (this->specialWeights.find(weightName) == this->specialWeights.end()) {
             return false;
         }
         if (this->ShouldDelaySpecialWeightNumaRegistration(weightName)) {
@@ -818,7 +818,7 @@ namespace fastllm {
         }
         std::string selectedDevice = GetSpecialWeightSelectedDevice(this, weightName);
         if (selectedDevice.empty()) {
-            return true;
+            return false; // Only register a weight with an explicit placement.
         }
         for (auto &deviceType : deviceTypes) {
             if (DeviceNameMatchesType(selectedDevice, deviceType)) {

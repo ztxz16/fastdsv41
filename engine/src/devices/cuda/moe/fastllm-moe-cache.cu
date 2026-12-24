@@ -1,3 +1,7 @@
+#include <fastllm_runtime/paths.h>
+#include <fastllm_runtime/memory/budget.h>
+#include <fastllm_runtime/moe/transfer.cuh>
+#include <fastllm_runtime/moe/loans.h>
 #include "dsv41_io.h"
 #include "dsv41_grouped.h"
 #include "devices/cuda/fastllm-kernel-benchmark.cuh"
@@ -80,6 +84,7 @@
 #include <cuda.h>
 #include <mma.h>
 #include "devices/cuda/fastllm-fp4-unpack.cuh"
+#include <fastllm_runtime/moe/exchange_gemm.cuh>
 #endif
 #include "fastllm-moe-deepseekv41-cache.cuh"
 #include "fastllm-moe-mxfp4-batch.cuh"
@@ -118,9 +123,6 @@ using fastllm::cuda::moe_admission::PublishCacheAdmissions;
 constexpr int kMaxTopK = fastllm::MoeDecodeScheduler::maxExperts;
 constexpr int kPureBatchRows = 8;
 constexpr int kPureBatchRoutes = kPureBatchRows * kMaxTopK;
-constexpr size_t kMinDeviceMemoryReserveBytes = 256ULL << 20;
-constexpr size_t kMaxDeviceMemoryReserveBytes = 2ULL << 30;
-constexpr size_t kDeviceMemoryReserveDivisor = 16;
 
 bool Dsv41GpuCacheRequested() {
     const char *mode = std::getenv("FASTLLM_DSV41_MOE_CACHE_MODE");
@@ -412,13 +414,15 @@ struct DeviceCache {
     int metadataSlots = 0;
     int PointerStride() const { return metadataSlots ? metadataSlots : slots; }
     uint64_t *slotOffsets = nullptr;
+    std::shared_ptr<fastllm::cuda::ExpertLoan> loan;
+    int loanSlots = 0, liveSlots = 0;
+    int *liveSpan = nullptr;
     std::vector<fastllm::cuda::CacheSlotSpan> layerSlots;
     std::vector<uint64_t> hostSlotOffsets;
     std::unique_ptr<fastllm::MoeFrequencyPolicy> frequency;
     OffloadGroup *frequencyGroup = nullptr;
-    fastllm::Data frequencyChanges, frequencyUpload;
-    int32_t *frequencyHostChanges = nullptr;
-    size_t frequencyChangeCapacity = 0;
+    fastllm::Data frequencyUpload;
+    flrt::moe::AdmissionBuffer changes;
     cudaEvent_t frequencyReadersDone = nullptr;
     cudaStream_t admissionStream = nullptr;
     cudaEvent_t admissionDone = nullptr;
@@ -434,8 +438,7 @@ struct DeviceCache {
     bool prefillWorkspaceReported = false;
     // EP plans from a CPU-owned snapshot while cache admissions run. Pending
     // slots are unavailable until their payload-completion event succeeds.
-    std::vector<int32_t> epKeySlots, epSlotKeys;
-    std::vector<fastllm::MoeFrequencyPolicy::Admission> epPending;
+    flrt::moe::Residency ep;
     int prefillOwnerRank = 0, prefillOwnerCount = 1;
     uint64_t uploadedExpertBytes = 0;
     fastllm::Data prefillChanges;
@@ -1304,24 +1307,8 @@ uint64_t DeviceCacheBudgetBytes(int device) {
     return bytes;
 }
 
-size_t RequestedSlots(size_t recordStride, size_t totalRecords,
-                      uint64_t bytes = fastllm::GetMoeCudaCacheBytes()) {
-    if (bytes == 0 || recordStride == 0) {
-        return 0;
-    }
-    const uint64_t slots = bytes / recordStride;
-    return slots >= totalRecords
-        ? totalRecords : static_cast<size_t>(slots);
-}
-
-size_t DeviceMemoryReserveBytes(size_t totalBytes) {
-    // Keep enough room for activations, CUDA Graph pools, and allocator
-    // bookkeeping without imposing a fixed multi-GiB penalty on small GPUs.
-    return std::min(
-        kMaxDeviceMemoryReserveBytes,
-        std::max(kMinDeviceMemoryReserveBytes,
-                 totalBytes / kDeviceMemoryReserveDivisor));
-}
+using flrt::memory::DeviceBudget;
+using flrt::memory::recordCount;
 
 void ReleaseDeviceCache(DeviceCache &cache) {
     fastllm::AssertInFastLLM(cache.prefillWorkspace.expired(), "releasing an active MoE workspace owner");
@@ -1335,6 +1322,8 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     cache.batchHybrid.reset();
     cache.decode.reset();
     cache.pageableSource.reset();
+    cache.loan.reset();
+    cudaFree(cache.liveSpan);
     if (cache.storage) cache.storage.reset();
     else if (!cache.borrowedRecords) cudaFree(cache.records);
     cudaFree(cache.slotOffsets);
@@ -1356,7 +1345,7 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     if (cache.frequencyUploadBegin) cudaEventDestroy(cache.frequencyUploadBegin);
     if (cache.frequencyUploadEnd) cudaEventDestroy(cache.frequencyUploadEnd);
     if (cache.frequencyReadersDone) cudaEventDestroy(cache.frequencyReadersDone);
-    FastllmCudaHostFree(cache.frequencyHostChanges);
+    cache.changes.release();
     if (cache.admissionStream) cudaStreamDestroy(cache.admissionStream);
     cache = DeviceCache();
 }
@@ -1450,31 +1439,16 @@ std::unique_ptr<DecodeOverlapWorkspace> MakeDecodeOverlap(const OffloadGroup &gr
     return work;
 }
 
-void ResetEpResidency(DeviceCache &cache) {
-    cache.epKeySlots.clear(); cache.epSlotKeys.clear(); cache.epPending.clear();
-}
+void ResetEpResidency(DeviceCache &cache) { cache.ep.reset(); }
 
 void FinishEpAdmissions(DeviceCache &cache, bool wait = false) {
-    if (cache.epPending.empty()) return;
-    const auto status = wait ? cudaEventSynchronize(cache.admissionDone) : cudaEventQuery(cache.admissionDone);
-    if (!wait && status == cudaErrorNotReady) { (void)cudaGetLastError(); return; }
-    checkCudaErrors("EP admission snapshot", status);
-    for (const auto &a : cache.epPending) {
-        cache.epKeySlots[a.key] = a.slot;
-        cache.epSlotKeys[a.slot] = a.key;
-    }
-    cache.epPending.clear();
+    checkCudaErrors("EP admission snapshot", cache.ep.finish(cache.admissionDone, wait));
 }
 
 void PrepareEpResidency(OffloadGroup &group, DeviceCache &cache) {
-    if (cache.epKeySlots.empty()) {
+    if (cache.ep.keys.empty()) {
         checkCudaErrors("EP initial residency", cudaEventSynchronize(cache.admissionDone));
-        cache.epKeySlots.assign(cache.hostKeyToSlot, cache.hostKeyToSlot + group.totalRecords);
-        cache.epSlotKeys.assign(cache.slots, -1);
-        for (int key = 0; key < int(cache.epKeySlots.size()); ++key) {
-            const int slot = cache.epKeySlots[key];
-            if (slot >= 0) cache.epSlotKeys[slot] = key;
-        }
+        cache.ep.attach(cache.hostKeyToSlot, group.totalRecords, cache.PointerStride());
     } else FinishEpAdmissions(cache);
 }
 
@@ -1641,7 +1615,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         (smallHybridCache || (group.layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT &&
           group.sharedLayout.shards == 0) || (group.layout.glm5 && NativeSharedRecords(group)));
     if (budgetBytes == 0 && !streamOnly) return nullptr;
-    size_t slots = RequestedSlots(
+    size_t slots = recordCount(
         group.layout.recordStride, group.totalRecords, budgetBytes);
     // A layer owner also sends absent routes to CPU/staging. Plan any
     // resident records that fit, then retain streaming when none fit.
@@ -1662,9 +1636,9 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     }
     // Compact Qwen4 uses a bounded refill workspace and a single shared
     // cache. Leave headroom for graph capture even with a small GPU budget.
-    const size_t reserveBytes = std::min(freeBytes, group.compactHostWeights.empty()
-        ? DeviceMemoryReserveBytes(totalBytes)
-        : std::min(DeviceMemoryReserveBytes(totalBytes), size_t(512) << 20));
+    const size_t reserveBytes = std::min<uint64_t>(freeBytes,
+        DeviceBudget::expertReserve(totalBytes, !group.compactHostWeights.empty()));
+    const DeviceBudget physical{freeBytes, reserveBytes};
     if (group.layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT) {
         // Allocate before capture; heterogeneous layers share the largest workspace.
         for (const auto &layout : group.layerLayouts) {
@@ -1673,20 +1647,18 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         }
     }
     const size_t metadataBytes =
+        flrt::moe::AdmissionBuffer::bytes(group.totalRecords) +
         group.totalRecords * sizeof(int32_t) +
         group.numaPointers.size() * sizeof(void *) +
         group.totalRecords * (sizeof(int32_t) + sizeof(unsigned long long) + sizeof(uint64_t) +
             Fp8PointerTableCount(group.layout.weightType) * sizeof(void *)) + 4096 +
         cache.ggufWorkspaceBytes;
-    size_t usableBytes = freeBytes > reserveBytes
-        ? freeBytes - reserveBytes : 0;
-    usableBytes = usableBytes > metadataBytes
-        ? usableBytes - metadataBytes : 0;
+    size_t usableBytes = physical.after(metadataBytes);
 #ifndef USE_ROCM
     if (group.exchange && group.exchange->load) {
         auto &load = *group.exchange->load;
         if (load.stride != group.layout.recordStride || load.downOffset != group.layout.downOffset ||
-            slots != size_t(load.slots) || freeBytes < reserveBytes + metadataBytes) return nullptr;
+            slots != size_t(load.slots) || !physical.fits(metadataBytes)) return nullptr;
         // The final cache allocation is already reflected in cudaMemGetInfo.
         usableBytes += load.stride * slots;
         cache.records = load.records;
@@ -1742,7 +1714,8 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     // Exchange stores the only copy of some experts on the GPU. Its home
     // directory cannot be resized as an ordinary host-backed cache.
     if (slots && slots < group.totalRecords && !group.exchange &&
-        !cache.borrowedRecords && !group.fullyResident && group.budgetFraction == 1.0 &&
+        !cache.borrowedRecords && !group.fullyResident &&
+        (group.budgetFraction == 1.0 || (smallHybridCache && group.tableKeys.size() > 1)) &&
         fastllm::GetMoeCudaCacheReserve(device, cache.reserveBytes)) {
         auto storage = std::make_unique<fastllm::cuda::MoeCacheStorage>();
         cache.records = storage->Init(device, cache.recordBytes, group.totalRecords * group.layout.recordStride);
@@ -1752,8 +1725,23 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         }
     }
     const size_t metadataSlots = cache.PointerStride();
+    // Capture a stable pointer. A later loan changes only its end bound.
+    if (cache.storage && smallHybridCache && group.tableKeys.size() > 1 &&
+        std::all_of(cache.layerSlots.begin(), cache.layerSlots.end(), [&](auto span) {
+            return !span.count || (span.begin == 0 && span.count == cache.slots);
+        })) {
+        const int bounds[2] = {0, cache.slots};
+        if (cudaMalloc(&cache.liveSpan, sizeof(bounds)) != cudaSuccess ||
+            cudaMemcpy(cache.liveSpan, bounds, sizeof(bounds), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(cache.liveSpan);
+            cudaGetLastError();
+            cache.liveSpan = nullptr;
+        }
+        cache.liveSlots = cache.slots;
+    }
     const int cacheRoutes = group.layout.deepSeekV41 ? kPureBatchRoutes : kMaxTopK;
     bool initialized =
+        cache.changes.init(metadataSlots) &&
         (cache.ggufWorkspaceBytes == 0 ||
             AllocateOne(&cache.ggufWorkspace, cache.ggufWorkspaceBytes)) &&
         (streamOnly || cache.records || AllocateOne(reinterpret_cast<void **>(&cache.records),
@@ -1901,42 +1889,7 @@ OffloadGroup *FindHybridGroup(fastllm::Data **weights, int weightsBatch,
 #endif
 }
 
-template <typename T>
-struct ActivationTraits;
-
-template <>
-struct ActivationTraits<float> {
-    __device__ static float ToFloat(float value) { return value; }
-    __device__ static float FromFloat(float value) { return value; }
-    __device__ static float E4M3ToFloat(uint8_t value) {
-        return __half2float(__ushort_as_half(
-            ((value & 0x80) << 8) | ((value & 0x7f) << 7))) *
-            exp2f(8.0f);
-    }
-};
-
-template <>
-struct ActivationTraits<half> : ActivationTraits<float> {
-    __device__ static float ToFloat(half value) { return __half2float(value); }
-    __device__ static half FromFloat(float value) { return __float2half(value); }
-};
-
-template <>
-struct ActivationTraits<__nv_bfloat16> {
-    __device__ static float ToFloat(__nv_bfloat16 value) {
-        return __bfloat162float(value);
-    }
-    __device__ static __nv_bfloat16 FromFloat(float value) {
-        return __float2bfloat16_rn(value);
-    }
-    __device__ static float E4M3ToFloat(uint8_t value) {
-        const uint16_t bits =
-            ((value & 0x80) << 8) | ((value & 0x7f) << 4);
-        return __bfloat162float(
-            *reinterpret_cast<const __nv_bfloat16 *>(&bits)) *
-            exp2f(120.0f);
-    }
-};
+using flrt::moe::ActivationTraits;
 
 __device__ __forceinline__ float NVFP4PseudoToFloat(uint8_t value) {
     const uint32_t bits =
@@ -2543,11 +2496,12 @@ void FastllmCudaGrowMoeCache(const std::vector<std::vector<fastllm::Data *>> &we
         auto it = group->deviceCaches.find(device);
         if (it == group->deviceCaches.end() || !it->second || !it->second->storage) continue;
         auto &cache = *it->second;
-        if (!cache.ready || !group->block32Weights.empty() || cache.frequencyActive || !cache.prefillWorkspace.expired()) return;
+        if (!cache.ready || cache.liveSpan || !group->block32Weights.empty() || cache.frequencyActive || !cache.prefillWorkspace.expired()) return;
         size_t free = 0, total = 0;
-        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free <= cache.reserveBytes ||
-            free - cache.reserveBytes <= headroom) return;
-        const uint64_t limit = cache.storage->Limit(std::min(extraBytes, free - cache.reserveBytes - headroom));
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) return;
+        const auto room = DeviceBudget{free, cache.reserveBytes}.after(headroom);
+        if (!room) return;
+        const uint64_t limit = cache.storage->Limit(std::min(extraBytes, room));
         if (limit <= cache.recordBytes) return;
 
         auto plan = PlanExpertSlots(*group, cache, device, limit, kMaxTopK);
@@ -2823,8 +2777,8 @@ static bool PrepareMoeCacheImpl(
     if (group->totalRecords > SIZE_MAX / layout.recordStride) {
         return false;
     }
-    const size_t requestedSlots = RequestedSlots(
-        layout.recordStride, group->totalRecords);
+    const size_t requestedSlots = recordCount(
+        layout.recordStride, group->totalRecords, fastllm::GetMoeCudaCacheBytes());
     // V4.1 has registered host experts and separate staging for misses.
     // Admit its small hybrid budgets; each device still validates the actual
     // minimum for its execution mode before allocating resident records.
@@ -3289,8 +3243,9 @@ bool FastllmCudaGetMoePrefillResidents(fastllm::Data **weights, int experts,
     view.sharedWeights = nativeFp16 || SharedMoePrefillSupported(*group);
     view.nativeGlm = layout.glm5 && view.nativeWeights;
     view.nativeGGUF = view.nativeGlm || NativeStandardGGUFRecords(*group);
-    const auto span = cache.layerSlots.empty() ?
+    auto span = cache.layerSlots.empty() ?
         fastllm::cuda::CacheSlotSpan{0, cache.slots} : cache.layerSlots[table];
+    if (cache.loan && span.count) span.count = cache.liveSlots;
     for (int e = 0; e < experts; ++e) {
         const int slot = cache.hostKeyToSlot[table*layout.experts+e];
         if (slot < span.begin || slot >= span.begin+span.count) continue;
@@ -3660,8 +3615,8 @@ bool EnsureCachedExperts(OffloadGroup *group, DeviceCache *cache, int tableId,
     if (topk < 1 || span.count < topk) return false;
     const fastllm::cuda::ExpertCacheView metadata{
         cache->keyToSlot, cache->slotKeys, cache->lastUsed, cache->step,
-        cache->hitCount, cache->totalMissCount, cache->slots, cache->mappedKeyToSlot,
-        span.begin, span.count, int(cache->exclusiveOwners.size())};
+        cache->hitCount, cache->totalMissCount, cache->PointerStride(), cache->mappedKeyToSlot,
+        span.begin, span.count, int(cache->exclusiveOwners.size()), cache->liveSpan};
     if (!fastllm::cuda::EnsureExpertCache<MaxQueries>(
             metadata, indices, tableId * layout.experts, layout.experts, topk,
             cache->routeSlots, cache->missExperts, cache->missSlots, cache->missCount,
@@ -3870,7 +3825,8 @@ double HybridNowUs() {
 } // namespace
 
 static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
-    const int managedSlots = group->exchange ? group->exchange->view.exclusive : cache->slots;
+    const int managedSlots = group->exchange ? group->exchange->view.exclusive :
+        cache->loanSlots ? cache->loanSlots : cache->slots;
     if (!cache->frequency) {
         std::vector<int> keys(group->totalRecords), slots(managedSlots);
         std::vector<uint64_t> recordBytes(group->totalRecords);
@@ -3878,6 +3834,7 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
         for (int layer = 0; layer < int(group->tableKeys.size()); ++layer) {
             auto span = cache->layerSlots.empty() ?
                 fastllm::cuda::CacheSlotSpan{0, managedSlots} : cache->layerSlots[layer];
+            if (cache->loanSlots && span.count) span.count = managedSlots;
             if (group->exchange && span.begin + span.count > managedSlots) {
                 span.count = std::max(0, managedSlots - span.begin);
             }
@@ -3891,6 +3848,7 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
         cache->frequency = std::make_unique<fastllm::MoeFrequencyPolicy>(
             std::move(keys), std::move(slots), group->tableKeys.size(), config, std::move(recordBytes));
         if (!cache->exclusiveOwners.empty()) cache->frequency->SetExclusivePrefix(int(cache->exclusiveOwners.size()));
+        if (cache->loanSlots) cache->frequency->SetAvailableRange(cache->loanSlots, cache->liveSlots);
         cache->frequencyGroup = group;
         for (int layer = 0; layer < int(cache->layerSlots.size()); ++layer)
             if (cache->layerSlots[layer].count == 0)
@@ -3924,17 +3882,108 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
 
 
 namespace {
-__global__ void InvalidateWorkspaceSlots(int first, int count, int *slotKeys,
-        int *keyToSlot, int *hostKeyToSlot) {
-    int slot = first + blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= first + count) return;
-    int key = slotKeys[slot];
-    if (key >= 0) {
-        if (keyToSlot[key] == slot) keyToSlot[key] = -1;
-        if (hostKeyToSlot[key] == slot) hostKeyToSlot[key] = -1;
+struct CompressedLoan final : fastllm::cuda::ExpertLoan {
+    OffloadGroup &group;
+    DeviceCache &cache;
+    flrt::moe::TailLoans<fastllm::cuda::MoeCacheStorage> loan;
+
+    CompressedLoan(OffloadGroup &g, DeviceCache &c) : group(g), cache(c) {}
+
+    void reserve(size_t lane, size_t tokens) override {
+        // A prefix restore may write the same physical pages as a verification
+        // graph. Keep the speculative boundary in KV until the request ends.
+        std::lock_guard<std::mutex> lock(group.mutex);
+        loan.reserve(lane, tokens, [&](size_t rounds) {
+            auto &storage = *cache.storage;
+            const size_t limit = flrt::memory::KvLoan::mappedLimit(cache.recordBytes,
+                storage.Committed(), storage.Mapped(), rounds, loan.roundBytes);
+            const int end = int(flrt::memory::recordCount(group.layout.recordStride,
+                cache.loanSlots, limit));
+            const int old = cache.liveSlots;
+            if (end == old) return;
+            fastllm::AssertInFastLLM(end >= cache.slots && !cache.frequencyActive &&
+                cache.prefillWorkspace.expired(), "KV and expert transfers overlap");
+            fastllm::CudaDeviceScope restore;
+            if (FastllmCudaGetDevice() != cache.device) FastllmCudaSetDevice(cache.device);
+            checkCudaErrors("KV loan readers", cudaDeviceSynchronize());
+            ResetEpResidency(cache);
+            if (end < old) {
+                flrt::moe::InvalidateWorkspaceSlots<<<(old - end + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                    end, old - end, cache.slotKeys, cache.keyToSlot, cache.mappedKeyToSlot, cache.lastUsed);
+                checkCudaErrors("KV loan invalidate", cudaGetLastError());
+            }
+            if (cache.frequency) cache.frequency->SetAvailableRange(old, end);
+            checkCudaErrors("KV loan publish", cudaMemcpyAsync(cache.liveSpan + 1, &end, sizeof(end),
+                cudaMemcpyHostToDevice, cudaStreamPerThread));
+            checkCudaErrors("KV loan reclaim", cudaStreamSynchronize(cudaStreamPerThread));
+            cache.liveSlots = end;
+            flrt::paths::loan(uint64_t(old) * group.layout.recordStride, uint64_t(end) * group.layout.recordStride);
+        });
     }
-    slotKeys[slot] = -1;
+};
 }
+
+std::weak_ptr<fastllm::cuda::ExpertLoan> fastllm::cuda::BindExpertLoan(
+        const std::vector<std::vector<fastllm::Data *>> &weights, int device,
+        const std::vector<TieredMapping> &mappings, size_t lanes) {
+    for (const auto &table : weights) {
+        auto *group = FindGroup(table.data(), int(table.size()));
+        if (!group) continue;
+        std::lock_guard<std::mutex> lock(group->mutex);
+        auto it = group->deviceCaches.find(device);
+        if (it == group->deviceCaches.end() || !it->second) continue;
+        auto &cache = *it->second;
+        if (!cache.ready || !cache.liveSpan || !cache.hostKeyToSlot || cache.loan ||
+            cache.frequencyActive || !cache.prefillWorkspace.expired() || cache.prefillOwnerCount != 1 ||
+            group->tensorParallelRequested || !group->expertDevices.empty() || group->exchange ||
+            !group->layout.deepSeekV41 || !group->cpuDecodeReady || Dsv41GpuCacheRequested()) continue;
+        // The cache was already captured. Extend only a uniform partition,
+        // leaving all fixed slot IDs, offsets and exclusive homes unchanged.
+        const size_t stride = group->layout.recordStride;
+        if (!stride || cache.recordBytes != stride * cache.slots ||
+            cache.hostSlotOffsets.size() != size_t(cache.slots)) continue;
+        int local = 0;
+        bool uniform = true;
+        for (int i = 0; i < int(cache.layerSlots.size()); ++i) {
+            auto span = cache.layerSlots[i];
+            if (!span.count) continue;
+            uniform &= span.begin == 0 && span.count == cache.slots &&
+                       group->LayerLayout(i).recordStride == stride;
+            local += group->layout.experts;
+        }
+        for (int i = 0; i < cache.slots; ++i)
+            uniform &= cache.hostSlotOffsets[i] == size_t(i) * stride;
+        if (!uniform || local <= cache.slots || local > cache.metadataSlots) continue;
+        auto state = std::make_shared<CompressedLoan>(*group, cache);
+        for (const auto &m : mappings) {
+            if (m.device != device || !m.owner || !m.blocks) continue;
+            const auto &source = *static_cast<const MoeCacheStorage *>(m.owner.get());
+            state->loan.pools.push_back({source, m.blocks, source.BlockBytes(), m.stride, m.ratio});
+        }
+        fastllm::CudaDeviceScope restore;
+        FastllmCudaSetDevice(device);
+        checkCudaErrors("KV loan setup", cudaDeviceSynchronize());
+        if (!state->loan.bind(*cache.storage, cache.recordBytes, stride, local - cache.slots, lanes)) continue;
+        const auto maxSlots = std::min(size_t(local), cache.storage->Mapped() / stride);
+        cache.hostSlotOffsets.reserve(maxSlots);
+        for (size_t i = cache.slots; i < maxSlots; ++i) cache.hostSlotOffsets.push_back(i * stride);
+        if (cache.slotOffsets) checkCudaErrors("KV loan offsets", cudaMemcpy(cache.slotOffsets,
+            cache.hostSlotOffsets.data(), maxSlots * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        cache.loanSlots = int(maxSlots);
+        cache.loan = state;
+        cache.frequency.reset();
+        cache.frequencyResidencyDirty = true;
+        PrepareFrequencyPolicy(group, &cache);
+        ResetEpResidency(cache);
+        std::fprintf(stderr, "[DeepSeekV41] cuda:%d KV loan: %d..%d expert slots across %zu writers.\n",
+                     device, cache.slots, cache.loanSlots, state->loan.pools.size());
+        return state;
+    }
+    return {};
+}
+
+namespace {
+using flrt::moe::InvalidateWorkspaceSlots;
 }
 
 std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaGetMoeWorkspace(const fastllm::Data *gate) {
@@ -3965,50 +4014,14 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
     if (int(group->deviceCaches.size()) > serializedRanks || cache->frequencyActive ||
         !cache->prefillWorkspace.expired() || cache->prefillOwnerCount != 1 ||
         cache->slots < 2 * kMaxTopK || !cache->mappedKeyToSlot) return {};
-    bytes = (bytes + 255) / 256 * 256;
-    // Prefer a contiguous tail from the largest format partition. Splitting a
-    // small loan proportionally can leave no region large enough for an MMQ
-    // ring even when total free bytes suffice. Spill into further partitions
-    // only when necessary; every partition retains its minimum cache.
-    struct Extent { int begin, end; size_t endOffset, available; };
-    std::map<int, Extent> extents;
-    size_t totalAvailable = 0;
-    for (auto span : cache->layerSlots) {
-        const int keep = std::max(kMaxTopK, int(cache->exclusiveOwners.size()) - span.begin);
-        if (span.count <= keep || extents.count(span.begin)) continue;
-        const int end = span.begin + span.count;
-        const size_t endOffset = (end == cache->slots ? cache->recordBytes : cache->hostSlotOffsets[end]) / 256 * 256;
-        const size_t startOffset = (cache->hostSlotOffsets[span.begin + keep] + 255) / 256 * 256;
-        if (endOffset <= startOffset) continue;
-        extents.emplace(span.begin, Extent{span.begin + keep, end, endOffset, endOffset - startOffset});
-        totalAvailable += endOffset - startOffset;
-    }
-    if (totalAvailable < bytes) return {};
+    auto lease = flrt::moe::PlanWorkspace(cache->layerSlots, cache->hostSlotOffsets,
+        cache->recordBytes, bytes, kMaxTopK, int(cache->exclusiveOwners.size()));
+    if (!lease.bytes) return {};
     std::vector<fastllm::CudaWorkspace::Region> regions;
-    std::vector<std::pair<int, int>> leased;
-    size_t capacity = 0;
-    int count = 0;
-    std::vector<Extent> ordered;
-    for (const auto &entry : extents) ordered.push_back(entry.second);
-    std::sort(ordered.begin(), ordered.end(), [](const Extent &a, const Extent &b) {
-        return a.available != b.available ? a.available > b.available : a.begin < b.begin;
-    });
-    for (const auto &extent : ordered) {
-        if (capacity >= bytes) break;
-        const size_t wanted = std::min(bytes - capacity, extent.available);
-        int first = extent.end;
-        size_t offset = 0, available = 0;
-        while (first > extent.begin && available < wanted) {
-            --first;
-            offset = (cache->hostSlotOffsets[first] + 255) / 256 * 256;
-            available = extent.endOffset - offset;
-        }
-        if (!available) continue;
-        regions.push_back({cache->records + offset, available});
-        leased.emplace_back(first, extent.end);
-        capacity += available; count += extent.end - first;
-    }
-    if (capacity < bytes) return {};
+    for (auto r : lease.regions) regions.push_back({cache->records + r.offset, r.bytes});
+    auto &leased = lease.ranges;
+    const size_t capacity = lease.bytes;
+    const int count = lease.slots;
     if (cache->admissionDone) checkCudaErrors("MoE workspace upload fence", cudaEventSynchronize(cache->admissionDone));
     checkCudaErrors("MoE workspace reader fence", cudaStreamSynchronize(cudaStreamPerThread));
     PrepareFrequencyPolicy(group, cache);
@@ -4996,7 +5009,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     const bool overlapAdmissions = packedRoutes && !scoredBatch;
     work.cache = work.ready ? GetDeviceCache(*work.group, !overlapAdmissions) : nullptr;
     if (work.cache && overlapAdmissions && (!work.cache->hostKeyToSlot ||
-            work.cache->frequencyResidencyDirty || work.cache->epKeySlots.empty()))
+            work.cache->frequencyResidencyDirty || work.cache->ep.keys.empty()))
         WaitCacheAdmission(*work.cache);
     if (work.cache) {
         if (work.cache->prefillOwnerRank != rank || work.cache->prefillOwnerCount != count) {
@@ -5047,7 +5060,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         // Prefill/ordinary-cache mutations clear the snapshot, retaining the
         // original full-stream fence before its first reconstruction.
         const bool cpuSnapshot = overlapAdmissions && work.cache->frequency &&
-            !work.cache->frequencyResidencyDirty && !work.cache->epKeySlots.empty();
+            !work.cache->frequencyResidencyDirty && !work.cache->ep.keys.empty();
         if (!cpuSnapshot)
             checkCudaErrors("EP host residency", cudaStreamSynchronize(cudaStreamPerThread));
     }
@@ -5130,7 +5143,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             const int32_t *residency = work.cache->hostKeyToSlot;
             if (overlapAdmissions && frequency) {
                 PrepareEpResidency(*work.group, *work.cache);
-                residency = work.cache->epKeySlots.data();
+                residency = work.cache->ep.keys.data();
             }
             for (int r = 0; r < routes; ++r) {
                 const int expert = work.Selected()[r];
@@ -5852,33 +5865,12 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
             4*largest*budget->uploadUsPerByte);
         budget->maxBytes=uint64_t(cache.frequencyCreditUs/budget->uploadUsPerByte);
     }
-    auto admissions = cache.frequency->EndStep(budget);
+    auto &admissions = cache.frequency->EndStep(budget);
     if (admissions.empty()) return 0;
-    // Publish all actual ownership changes first. Mirrored admissions
-    // remain asynchronous and need not delay the next CPU decode step.
-    int exchanged = 0;
-    if (!cache.exclusiveOwners.empty()) {
-        const int limit = int(cache.exclusiveOwners.size());
-        exchanged = int(std::partition(admissions.begin(), admissions.end(),
-            [limit](const auto &a) { return a.slot < limit; }) - admissions.begin());
-    }
+    const int exchanged = flrt::moe::TransferBatch::exclusiveFirst(admissions, int(cache.exclusiveOwners.size()));
     int previousDevice = -1;
     checkCudaErrors("MoE admission device", cudaGetDevice(&previousDevice));
     checkCudaErrors("MoE admission device", cudaSetDevice(cache.device));
-    // Payload readers are ordered below; metadata and upload scratch also
-    // need the preceding admission batch to finish before host-side reuse.
-    if (!cache.epPending.empty()) FinishEpAdmissions(cache, true);
-    else checkCudaErrors("MoE previous admission", cudaEventSynchronize(cache.admissionDone));
-    if (!cache.epKeySlots.empty()) {
-        // Remove every eviction before the upload can overwrite its slot.
-        // Other resident slots remain safe to read during the transfer.
-        for (const auto &a : admissions) {
-            const int old = cache.epSlotKeys[a.slot];
-            if (old >= 0) cache.epKeySlots[old] = -1;
-            cache.epSlotKeys[a.slot] = -1;
-        }
-        cache.epPending = admissions;
-    }
     if (!cache.admissionStream)
         checkCudaErrors("MoE admission stream", cudaStreamCreateWithFlags(
             &cache.admissionStream, cudaStreamNonBlocking));
@@ -5886,16 +5878,15 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         checkCudaErrors("MoE admission readers", cudaEventCreateWithFlags(
             &cache.frequencyReadersDone, cudaEventDisableTiming));
     const int count = admissions.size();
-    if (cache.frequencyChangeCapacity < size_t(count)) {
-        FastllmCudaHostFree(cache.frequencyHostChanges);
-        cache.frequencyHostChanges = static_cast<int32_t *>(
-            FastllmCudaHostMalloc((2 * count + 1) * sizeof(int32_t)));
-        cache.frequencyChangeCapacity = count;
-        cache.frequencyChanges.dataType = fastllm::INT32;
-        cache.frequencyChanges.Resize({2 * count + 1});
-        cache.frequencyChanges.ToDevice(fastllm::CUDA, {cache.device}, false);
-        cache.frequencyChanges.Allocate(false);
-    }
+    if (admissions.size() > cache.changes.capacity)
+        throw std::logic_error("MoE admission exceeds reserved slots");
+    const bool concurrent = CanOverlapNativeAdmissions(group, cache);
+    const auto stream = cache.admissionStream;
+    auto *changes = cache.changes.device;
+    flrt::moe::TransferBatch transfer{cache.changes, count, exchanged, concurrent, stream,
+        cache.frequencyReadersDone, cache.admissionDone, cache.keyToSlot, cache.slotKeys,
+        cache.mappedKeyToSlot, cache.lastUsed, cache.step, cache.ep};
+    checkCudaErrors("MoE previous admission", transfer.drain());
     const bool requestedDma = group.qwen38FlashNext && group.ggufSources.empty();
     const bool stagedShared = group.sharedLayout.shards &&
         (!group.mappedWeights || (group.layout.deepSeekV41 && group.layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0 &&
@@ -5924,29 +5915,11 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         if(!cache.frequencyUploadBegin) checkCudaErrors("MoE upload timing",cudaEventCreate(&cache.frequencyUploadBegin));
         if(!cache.frequencyUploadEnd) checkCudaErrors("MoE upload timing",cudaEventCreate(&cache.frequencyUploadEnd));
     }
-    const bool concurrent = CanOverlapNativeAdmissions(group, cache);
-    auto *changes = static_cast<int32_t *>(cache.frequencyChanges.cudaData);
-    for (int i = 0; i < count; ++i) {
-        cache.frequencyHostChanges[i] = admissions[i].key;
-        cache.frequencyHostChanges[count + i] = admissions[i].slot;
-    }
-    const auto stream = cache.admissionStream;
-    if (concurrent) {
-        checkCudaErrors("MoE eviction metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
-            2 * count * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
-        InvalidateCacheAdmissions<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-            cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, changes, count);
-        checkCudaErrors("MoE eviction", cudaGetLastError());
-    }
-    checkCudaErrors("MoE admission readers", cudaEventRecord(cache.frequencyReadersDone, cudaStreamPerThread));
-    checkCudaErrors("MoE admission readers", cudaStreamWaitEvent(stream, cache.frequencyReadersDone, 0));
+    checkCudaErrors("MoE admission transfer", transfer.begin(admissions));
     if(budget) checkCudaErrors("MoE upload begin",cudaEventRecord(cache.frequencyUploadBegin,stream));
 #ifndef USE_ROCM
     if (group.exchange) {
         const auto &l = group.layout;
-        cache.frequencyHostChanges[2 * count] = count;
-        checkCudaErrors("MoE exchange admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
-            (2 * count + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
             cache.pageableSource->compact.deviceTable, cache.records,
             changes, changes + count, changes + 2 * count,
@@ -5968,13 +5941,7 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         if (i < exchanged) {
             fastllm::SwapBlock32Home(group, cache, a.key, a.slot, destination, stream);
             if (i + 1 == exchanged && concurrent) {
-                PublishCacheAdmissions<<<(exchanged + 255) / 256, 256, 0, stream>>>(
-                    cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step,
-                    changes, count, true, 0, exchanged);
-                checkCudaErrors("MoE exchange publish", cudaGetLastError());
-                // The admission stream has already consumed the reader
-                // fence; reuse it for the short return trip to the host.
-                checkCudaErrors("MoE exchange fence", cudaEventRecord(cache.frequencyReadersDone, stream));
+                checkCudaErrors("MoE exchange publish", transfer.finishExclusive());
             }
         } else
 #endif
@@ -6022,38 +5989,13 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         cache.uploadedExpertBytes += layout.gateBytes + layout.downBytes;
         if(budget) cache.frequencyUploadBytes += layout.recordStride;
     }
-    if (!concurrent && !group.exchange) checkCudaErrors("MoE admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
-        2 * count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    const int first = concurrent ? exchanged : 0;
-    if (first < count) {
-        PublishCacheAdmissions<<<(count - first + 255) / 256, 256, 0, stream>>>(
-            cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step,
-            changes, count, concurrent, first);
-        checkCudaErrors("MoE global admission publish", cudaGetLastError());
-    }
+    checkCudaErrors("MoE global admission publish", transfer.commit());
     if(budget) {
         checkCudaErrors("MoE upload end",cudaEventRecord(cache.frequencyUploadEnd,stream));
         cache.frequencyCreditUs=std::max(0.0,cache.frequencyCreditUs-
             cache.frequencyUploadBytes*budget->uploadUsPerByte);
     }
-    // GetDeviceCache also installs this dependency in captured cache users.
-    checkCudaErrors("MoE global admission fence", cudaEventRecord(cache.admissionDone, stream));
-    // CPU workers can dereference a reassigned home on the next step.
-    // A device stream wait alone does not order those host reads.
-    if (exchanged) {
-        checkCudaErrors("MoE host exchange visibility", cudaEventSynchronize(
-            concurrent ? cache.frequencyReadersDone : cache.admissionDone));
-        // The eager EP snapshot may be queried before the mirrored tail
-        // completes. A GPU-only expert must never appear there as a miss.
-        if (!cache.epPending.empty()) {
-            for (int i = 0; i < exchanged; ++i) {
-                const auto &a = admissions[i];
-                cache.epKeySlots[a.key] = a.slot;
-                cache.epSlotKeys[a.slot] = a.key;
-            }
-            cache.epPending.erase(cache.epPending.begin(), cache.epPending.begin() + exchanged);
-        }
-    }
+    checkCudaErrors("MoE admission fence", transfer.fence());
     checkCudaErrors("MoE admission restore device", cudaSetDevice(previousDevice));
     return count;
 }
@@ -7270,7 +7212,7 @@ extern "C" bool fastllm_moe_cuda_cache_stats(int device, uint64_t *values, bool 
         ok &= cudaMemcpy(counts + 1, cache.totalMissCount, sizeof(counts[1]), cudaMemcpyDeviceToHost) == cudaSuccess;
         values[0] += counts[0]; values[1] += counts[1];
         values[2] += cache.recordBytes;
-        values[3] += cache.slots; values[4] += group->totalRecords;
+        values[3] += cache.loan ? cache.liveSlots : cache.slots; values[4] += group->totalRecords;
         if (reset) {
             ok &= cudaMemset(cache.hitCount, 0, sizeof(counts[0])) == cudaSuccess;
             ok &= cudaMemset(cache.totalMissCount, 0, sizeof(counts[1])) == cudaSuccess;

@@ -1,5 +1,6 @@
 #include "runtime.h"
 #ifndef DSV41_LAB
+#include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
 #endif
 #include "dsv41_capture.h"
@@ -19,7 +20,7 @@ Options parse(int argc,char** argv) {
              "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
-             "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
+             "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill --path-stats\n"
              "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
         exit(0);
     }
@@ -87,6 +88,7 @@ Options parse(int argc,char** argv) {
         else if(key=="--warm") o.warm=arg();
         else if(key=="--prompt") o.prompt=arg();
         else if(key=="--think") o.think=true;
+        else if(key=="--path-stats") o.pathStats=true;
         else if(key=="--raw") o.raw=true;
         else if(key=="--no-graph") o.graph=false;
         else if(key=="--no-fast-prefill") o.fast=false;
@@ -156,6 +158,8 @@ Options parse(int argc,char** argv) {
 namespace ds {
 static void run(int argc,char** argv) {
     auto o=parse(argc,argv);
+    if (o.pathStats && o.port) throw std::invalid_argument("--path-stats requires CLI inference");
+    if (o.pathStats) flrt_paths_configure(flrt::paths::Verification | flrt::paths::Loan);
     Runtime rt(o);
     std::vector<Request> work;
     if(!o.suite.empty()) work=suite(rt,o.suite);
@@ -166,7 +170,9 @@ static void run(int argc,char** argv) {
     if(!o.capture.empty()) dsv41::endCapture();
     if (!o.port) freeze(rt);
     auto execute=[&](const Request& q) {
+        if (o.pathStats) flrt_paths_begin();
         auto r=rt.generate(q);
+        if (o.pathStats) flrt_paths_end();
         printf("\nRESULT %s\n",r.report(q).dump().c_str());
         fflush(stdout);
         memoryReport();

@@ -5,6 +5,14 @@ DeepSeek-V4.1 Flash 1214 专用推理项目，Linux x86-64 + glibc + SM120。**�
 - 主程序 `fastdsv41` 和同目录下的 `engine/libdsv41_engine.so` 一起使用。指定一个 HF 模型目录，不需要配置模型名。模型工厂只认 `deepseek_v41` / `deepseek_v41_text`。
 - 示例中的显存和线程数需要按设备资源调整。
 
+## 公共运行时与验收
+
+构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+
+用 `--threads` 限制 CPU 线程数。引擎只按系统许可的 CPU 和内存节点自动选取布局。`--engram cpu` 选择存储介质，和主机专家的绑定策略相互独立。
+
+[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+
 ## 1. 编译与测试
 
 需要 CMake ≥3.25、Ninja、GCC、CUDA 13（实测 13.5，包括 nvcc、cuBLAS、CUDA 驱动开发库）和 NCCL 开发包。不再依赖 libnuma。完整推理服务仅支持 glibc，实测 Ubuntu 24.04 / glibc 2.39；不要与第三方堆替换器混用。使用本机 CPU 指令集，实测 AMD EPYC，含 AVX512 BF16。默认构建指定 SM120f/120a，不能把二进制直接用于 SM90、SM100 或 SM103。Windows 可编译和运行主机模块测试，不能构建完整服务。
@@ -31,7 +39,7 @@ ctest --test-dir build-host -C Release --output-on-failure
 
 ## 2. 快速推理
 
-混推不需要选择 CPU 或 NUMA。启动日志中 `HOST workers=96 shards=2 placement=numa` 表示跨节点分片；`shards=1 placement=local` 表示普通主机内存，不强制绑核。可选的 `FT_NUMAS` 仅限制可用节点数，`FT_NUMAS=1` 可用于对照。
+混推不需要选择 CPU 或 NUMA。启动日志中 `HOST workers=96 shards=2 placement=numa` 表示跨节点分片；`shards=1 placement=local` 表示普通主机内存，不强制绑核。
 
 ```bash
 M=/data/models/DeepSeek-V4.1-Flash-1214
@@ -88,7 +96,8 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
   -d '{"model":"fastdsv41","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-- FastHub Engine API v1 提供 `GET /v1/capabilities` 查询当前实例、协议、上下文与并发上限。`GET /metrics` 返回 Metrics v1 JSON，包括活跃请求、累计用量、逻辑 KV、推测解码与最近一次耗时。按 `instance` 区分重启，未采集字段为 `null`。DSpark 计数扣除热身。逻辑 KV 读取已提交的调度进度，调度锁忙时为空。
+- FastLLM Hub Engine API v1 提供 `GET /v1/capabilities` 查询当前实例、协议、上下文与并发上限。`GET /metrics` 返回 Metrics v1 JSON，包括活跃请求、累计用量、逻辑 KV、推测解码与最近一次耗时。按 `instance` 区分重启，未采集字段为 `null`。DSpark 计数扣除热身。逻辑 KV 读取已提交的调度进度，调度锁忙时为空。
+- 在 FastLLM Hub 节点设置可执行文件路径 `FASTLLM_HUB_FASTDSV41` 和本地权重目录 `FASTLLM_HUB_FASTDSV41_DIR`，均使用绝对路径。用 `fastllm-hub run deepseek-v41 --dry-run` 预览启动方案。独立运行可用 `fastdsv41 --hub-help` 查看统一参数。
 - 只监听回环地址，不带认证与 TLS。HTTP/1.1，单次连接一个请求，POST 用 Content-Length，正文不超过 8 MiB。不支持 chunked 请求体。另有 `GET /v1/models`、`POST /tokenize` 和 `POST /v1/completions`（prompt 为原文或 token 数组）。一个进程只加载一个模型。
 - 常用参数：`max_tokens` / `max_completion_tokens`、`min_tokens`、`temperature`、`top_p`、`top_k`、`repetition_penalty`、`last_n`、`stop_token_ids`、`stop`。默认贪心。HTTP 生成接口对非零 `frequency_penalty`、`presence_penalty` 返回 400，乘法重复惩罚请用 `repetition_penalty`。离线套件保留原有别名。字符串停止按解码字节跨批匹配；用量和 ids 计最后一次已取出的整批（可包含停止串及其后本批 token），返回文本不含停止串。
 - 消息支持 system / user / assistant / tool、文本块、`thinking`、`enable_thinking`、`reasoning_effort`（none/low/high/max 或 1–100）、`chat_template_kwargs.enable_thinking`。思考内容在聊天 API 单列为 `reasoning_content`；CLI 保留完整解码文本。

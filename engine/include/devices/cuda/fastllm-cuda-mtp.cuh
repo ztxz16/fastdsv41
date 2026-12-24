@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <fastllm_runtime/sampling/types.h>
 
 namespace fastllm { class Data; }
 
@@ -64,7 +65,7 @@ struct FastllmMtpProposalView {
     const int *tokens;
 };
 
-struct FastllmCudaTopKCandidate;
+using FastllmCudaTopKCandidate = flrt::topk::Candidate;
 struct FastllmMtpVerifyShard {
     const FastllmCudaTopKCandidate *top;
     const float *mass;

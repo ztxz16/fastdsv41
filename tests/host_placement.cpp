@@ -11,7 +11,7 @@ int main() {
     const int n=t.shards(96);
     assert(n>0 && t.nodes.size()==t.cpus.size() && n<=int(t.nodes.size()));
     assert(t.shards(1)==1);
-#if defined(_WIN32) || defined(DSV41_PORTABLE_HOST)
+#if defined(FLRT_PORTABLE_HOST)
     assert(n==1 && t.nodes.front()==-1);
 #endif
     const auto aliases = host::moeDeviceMap({{"host",2},{"numa",1},{"cpu",3},{"cuda:1",4},{"disk",1}});
@@ -36,7 +36,10 @@ int main() {
         auto *dst=base+stride*i;
         if (n>1) {
             host::NodeSet one;
-            assert(one.add(t.nodes[i]) && one.bind(dst,page+37));
+            assert(one.add(t.nodes[i]));
+#if defined(__linux__)
+            assert(one.bind(dst,page+37));
+#endif
         }
         threads.emplace_back([=] {
             uint8_t data[33],scales[]={114,128,135};

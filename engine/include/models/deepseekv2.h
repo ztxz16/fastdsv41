@@ -17,7 +17,7 @@ namespace fastllm {
     public:
         DeepSeekV2Model (); // 构造函数
 
-        bool SupportsDirectHostMoeImport(bool unbound) const override { return !unbound && GetFastllmEnv().activateNuma; }
+        bool SupportsDirectHostMoeImport(bool unbound) const override { return !unbound; }
         virtual void InitParams(); // 初始化参数信息
 
         // 推理

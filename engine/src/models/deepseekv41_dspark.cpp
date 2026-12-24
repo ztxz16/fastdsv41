@@ -719,7 +719,7 @@ namespace fastllm {
         // It cannot be lazily read as native FP4 directly from the GGUF file.
         if (name.compare(0, 4, "mtp.") == 0 && weight.dicts.count("dspark_external_gguf") &&
             (device == "disk" || device.compare(0, 5, "disk:") == 0)) {
-            return GetFastllmEnv().activateNuma ? "numa" : "cpu";
+            return "numa"; // Internal host MoE operator. Placement is automatic.
         }
         return device;
     }
