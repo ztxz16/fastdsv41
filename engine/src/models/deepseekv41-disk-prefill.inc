@@ -201,6 +201,10 @@ bool DeepSeekV41Model::TryDiskLayerPrefill(const Data &inputIds, int chunk, int 
                 part.frame->BeginHybridStep();
                 shared.preMixSeqlen = 0;
                 part.frame->PrepareInputs();
+                // Repeat already materialized hiddenStates on this stream. Unlike TP,
+                // disk prefill has no broadcast readers; do not retain an embedding
+                // per chunk until the last layer.
+                ReleaseForwardPrefill(f, {&f.inputEmbedding});
             }
             auto &frame = *part.frame;
             auto &f = *frame.work;
