@@ -8594,8 +8594,10 @@ namespace fastllm {
                     // Adaptive block proposals have at least one draft. Keep the
                     // anchor-only transient and all exact draft widths (no padding).
                     if (UseAdaptiveDspark())
-                        for (int rows = v41DsparkTokens; rows >= 1; --rows)
+                        for (int rows = v41DsparkTokens; rows >= 1; --rows) {
+                            if (GetMoeCpuCacheBytes() && rows > 3) continue;
                             verifyShapes.emplace_back(1, rows);
+                        }
                     // A request without a draft verifies just its anchor. Warm this
                     // transient shape last so the first request uses the quantized FFN too.
                     // Fixed-width verification also needs the tail graph for a

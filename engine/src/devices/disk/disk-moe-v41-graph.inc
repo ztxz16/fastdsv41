@@ -64,12 +64,20 @@ static bool DiskGraphNativePair(const Data &gate, const Data &down) {
 struct DiskMoeV41Graph::Impl {
     struct Layer {
         std::vector<Data *> weights;
+        std::vector<DiskExpertEntry *> entries;
         std::unique_ptr<FastllmCudaDiskV41Graph> gpu;
         int rows, hidden, topk, device;
         float limit;
-        const Data *candidate = nullptr;
+        DiskExpertEntry *candidateEntry = nullptr;
+        int candidateExpert = -1;
+        bool candidateWasCold = false;
     };
     std::vector<Layer> layers;
+    std::unordered_multimap<DiskExpertEntry *, std::pair<size_t, size_t>> recordSlots;
+    uint64_t snapshotGeneration = std::numeric_limits<uint64_t>::max();
+    uint64_t eraseGeneration = std::numeric_limits<uint64_t>::max();
+    bool hasNvfp4Layer = false;
+    std::shared_ptr<DiskReadWakeup> readWakeup = std::make_shared<DiskReadWakeup>();
     std::thread worker;
     std::mutex mutex;
     std::condition_variable wake, changed;
@@ -89,38 +97,59 @@ struct DiskMoeV41Graph::Impl {
     }
     void Compute(Layer &l, DiskExpertCache &cache) {
         auto request = l.gpu->Request();
-        auto &steps = cache.entries.at(l.weights[2]).canonicalDecodeSteps;
+        auto &steps = l.entries[0]->canonicalDecodeSteps;
         steps = l.rows == 1 ? std::min(32u, steps + 1) : 0;
         struct Work {
             int expert;
-            std::vector<int> routes;
+            DiskExpertEntry *entry;
+            int first, end;
             std::unique_ptr<DiskCachedExpert> loaded;
             std::future<std::unique_ptr<DiskCachedExpert>> read;
+            bool wasCold = false;
         };
-        std::map<int, std::vector<int>> grouped;
-        for (int r = 0; r < l.rows * l.topk; ++r) {
-            AssertInFastLLM(request.ids[r] >= 0 && request.ids[r] < int(l.weights.size() / 2 - 1),
+        const int totalRoutes = l.rows * l.topk;
+        const int numExperts = int(l.weights.size() / 2 - 1);
+        std::vector<std::pair<int, int>> routePairs;
+        routePairs.reserve(totalRoutes);
+        for (int r = 0; r < totalRoutes; ++r) {
+            AssertInFastLLM(request.ids[r] >= 0 && request.ids[r] < numExperts,
                             "Disk graph invalid route");
-            grouped[request.ids[r]].push_back(r);
+            routePairs.emplace_back(request.ids[r], r);
         }
+        std::sort(routePairs.begin(), routePairs.end());
+        auto *history = l.entries[0]->history.get();
+        auto *profile = (history && history->current &&
+                         history->current->hits.size() == size_t(numExperts) &&
+                         history->current->steps < 65535)
+                            ? history->current
+                            : nullptr;
         std::vector<Work> todo;
-        for (auto &g : grouped) {
-            auto &entry = cache.entries.at(l.weights[2 + 2 * g.first]);
-            cache.Touch(entry, g.second.size(), l.rows);
-            if (request.resident[g.second.front()] >= 0) {
-                cache.stats.cudaHits += g.second.size();
+        todo.reserve(totalRoutes);
+        for (int i = 0; i < totalRoutes; ) {
+            const int expert = routePairs[i].first;
+            int j = i + 1;
+            while (j < totalRoutes && routePairs[j].first == expert) ++j;
+            const int count = j - i;
+            if (profile) ++profile->hits[expert];
+            auto &entry = *l.entries[expert];
+            cache.Touch(entry, count, l.rows);
+            if (request.resident[routePairs[i].second] >= 0) {
+                cache.stats.cudaHits += count;
+                i = j;
                 continue;
             }
             if (entry.cpu)
-                cache.stats.cpuHits += g.second.size();
+                cache.stats.cpuHits += count;
             else {
-                cache.stats.misses += g.second.size();
-                for (int i : {2 + 2 * g.first, 3 + 2 * g.first})
-                    for (const auto &part : l.weights[i]->diskWeightParts)
+                cache.stats.misses += count;
+                for (int widx : {2 + 2 * expert, 3 + 2 * expert})
+                    for (const auto &part : l.weights[widx]->diskWeightParts)
                         cache.stats.diskBytes += part.bytes;
             }
-            todo.push_back({g.first, std::move(g.second), {}, {}});
+            todo.push_back({expert, &entry, i, j, {}, {}, !entry.cpu});
+            i = j;
         }
+        if (profile) ++profile->steps;
         // Futures are joined even if a later allocation or computation throws.
         struct Drain {
             std::vector<Work> &items;
@@ -130,6 +159,16 @@ struct DiskMoeV41Graph::Impl {
                         x.read.wait();
             }
         } drain{todo};
+        // Keep the original row stride in the GGUF verifier. A token routed to
+        // several CPU experts needs only one BF16 round and Q8 pack per wave.
+        const bool routed = l.rows > 1 && l.weights[2]->dataType == DATA_GGUF_FORMAT;
+        const size_t routes = routed ? totalRoutes : 0;
+        std::vector<int32_t> mapped(routes), owners(routes);
+        // The mapped destination is indexed by original route. GGUF
+        // workers write disjoint slots and the CUDA graph waits for
+        // Complete() before consuming any of them.
+        std::vector<float> output;
+        bool inputPrepared = false;
         while (!todo.empty()) {
             uint64_t inflight = 0;
             int reads = 0;
@@ -140,26 +179,28 @@ struct DiskMoeV41Graph::Impl {
                     ++reads;
                 }
             for (auto &w : todo) {
-                auto &entry = cache.entries.at(l.weights[2 + 2 * w.expert]);
+                auto &entry = *w.entry;
                 const uint64_t bytes =
                     l.weights[2 + 2 * w.expert]->GetBytes() + l.weights[3 + 2 * w.expert]->GetBytes();
                 if (entry.cpu || w.read.valid() || w.loaded)
                     continue;
                 if (reads >= 8 || (reads && inflight + bytes > (128ULL << 20)))
                     break;
-                w.read =
-                    cache.prefetch.Read(l.weights[2 + 2 * w.expert], l.weights[3 + 2 * w.expert], false, 2);
+                w.read = cache.prefetch.Read(l.weights[2 + 2 * w.expert], l.weights[3 + 2 * w.expert],
+                                             false, 12, true, readWakeup, true);
                 inflight += bytes;
                 ++reads;
             }
+            const uint32_t seenCompleted = readWakeup->Snapshot();
             std::vector<Data *> table{nullptr, nullptr};
             std::vector<const uint8_t *> upPtrs;
             std::vector<int32_t> ids;
             std::vector<float> scores, input;
             std::vector<int> destinations, selected;
+            std::fill(owners.begin(), owners.end(), 0);
             for (size_t i = 0; i < todo.size(); ++i) {
                 auto &w = todo[i];
-                auto &entry = cache.entries.at(l.weights[2 + 2 * w.expert]);
+                auto &entry = *w.entry;
                 auto *host = entry.cpu.get();
                 if (!host) {
                     if (!w.loaded && w.read.valid() &&
@@ -174,45 +215,64 @@ struct DiskMoeV41Graph::Impl {
                 table.push_back(host->down.get());
                 upPtrs.push_back(host->upData);
                 selected.push_back(i);
-                for (int r : w.routes) {
+                for (int k = w.first; k < w.end; ++k) {
+                    const int r = routePairs[k].second;
+                    if (routed) {
+                        mapped[r] = local;
+                        owners[r] = -1;
+                        continue;
+                    }
+                    destinations.push_back(r);
                     ids.push_back(local);
                     scores.push_back(request.scores[r]);
-                    destinations.push_back(r);
                     const float *x = request.input + size_t(r / l.topk) * l.hidden;
                     if (l.rows > 1 || input.empty())
                         input.insert(input.end(), x, x + l.hidden);
                 }
             }
             if (selected.empty()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                readWakeup->Wait(seenCompleted);
                 continue;
             }
-            std::vector<float> output(size_t(ids.size()) * l.hidden);
+            if (!routed) output.resize(size_t(ids.size()) * l.hidden);
             const bool native = l.weights[2]->dataType == NVFP4 || l.weights[2]->dataType == FP8_E4M3;
             if (native)
                 DiskGraphNativeCpu(input, output, table, ids, scores, l.hidden, l.rows == 1, l.limit,
                                    l.weights[2]->dataType == NVFP4);
             const bool ok =
+                routed ? HostMoeCanonicalV41Batch(request.input, request.output, l.rows, table.data(),
+                                                   table.size(), mapped.data(), request.scores,
+                                                   l.limit, l.topk, owners.data(), inputPrepared,
+                                                   upPtrs.data()) :
                 native ||
                 (l.rows == 1
                      ? HostMoeCanonicalV41Decode(input.data(), output.data(), table.data(), table.size(),
-                                                 ids.data(), scores.data(), ids.size(), l.limit, upPtrs.data())
+                                                 ids.data(), scores.data(), ids.size(), l.limit,
+                                                 upPtrs.data())
                      : HostMoeCanonicalV41Batch(input.data(), output.data(), ids.size(), table.data(),
                                                 table.size(), ids.data(), scores.data(), l.limit,
                                                 1, nullptr, false, upPtrs.data()));
             AssertInFastLLM(ok, "Disk graph canonical V4.1 CPU computation rejected");
+            if (routed) inputPrepared = true;
             for (size_t i = 0; i < destinations.size(); ++i)
                 memcpy(request.output + size_t(destinations[i]) * l.hidden, output.data() + i * l.hidden,
                        l.hidden * 4);
             for (auto it = selected.rbegin(); it != selected.rend(); ++it) {
                 auto &w = todo[*it];
-                auto &entry = cache.entries.at(l.weights[2 + 2 * w.expert]);
+                auto &entry = *w.entry;
                 if (w.loaded && cache.MakeRoom(&entry, -1, w.loaded->Bytes(), GetMoeCpuCacheBytes()))
                     cache.AdmitCpu(entry, std::move(w.loaded));
-                if (entry.cpu && entry.visits >= 2 &&
-                    (!l.candidate ||
-                     entry.Heat(cache.Epoch()) > cache.entries.at(l.candidate).Heat(cache.Epoch())))
-                    l.candidate = l.weights[2 + 2 * w.expert];
+                if (entry.cpu && entry.visits >= 2) {
+                    const unsigned heat = entry.Heat(cache.Epoch());
+                    const unsigned bestHeat = l.candidateEntry ? l.candidateEntry->Heat(cache.Epoch()) : 0;
+                    if (!l.candidateEntry || heat > bestHeat ||
+                        (heat == bestHeat &&
+                         (w.wasCold != l.candidateWasCold ? !w.wasCold : w.expert > l.candidateExpert))) {
+                        l.candidateEntry = &entry;
+                        l.candidateExpert = w.expert;
+                        l.candidateWasCold = w.wasCold;
+                    }
+                }
                 if (w.loaded)
                     cache.retiredCpuBytes += w.loaded->Bytes() - w.loaded->RecycleCpuStorage();
                 todo.erase(todo.begin() + *it);
@@ -234,29 +294,77 @@ struct DiskMoeV41Graph::Impl {
             try {
                 lease = cache.Lock();
                 const auto before = cache.stats;
-                for (auto &l : layers) {
-                    const int device = l.device;
-                    FastllmCudaSetDevice(device);
-                    l.candidate = nullptr;
+                auto writeSlot = [&](size_t li, size_t e) {
+                    auto &l = layers[li];
+                    auto *gpu = l.entries[e]->Cuda(l.device);
                     auto request = l.gpu->Request();
-                    for (size_t e = 0; e < l.weights.size() / 2 - 1; ++e) {
-                        auto *gpu = cache.entries[l.weights[2 + 2 * e]].Cuda(device);
-                        if (gpu && l.weights[2]->dataType == NVFP4) {
-                            // Prefill may have repacked a resident record. Restore
-                            // it before leasing addresses, never while GPU waits.
-                            FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->gate, false);
-                            FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->down, false);
+                    if (l.weights[2]->dataType == FP8_E4M3) {
+                        const bool ready = gpu && gpu->restoreFp8 && gpu->interleavedGate;
+                        request.records[e] =
+                            ready ? static_cast<const uint8_t *>(gpu->gate->cudaData) : nullptr;
+                        request.downRecords[e] =
+                            ready ? static_cast<const uint8_t *>(gpu->down->cudaData) : nullptr;
+                    } else
+                        request.records[e] =
+                            gpu ? static_cast<const uint8_t *>(gpu->cudaRecord) : nullptr;
+                };
+                if (eraseGeneration != cache.eraseGeneration ||
+                    snapshotGeneration == std::numeric_limits<uint64_t>::max()) {
+                    recordSlots.clear();
+                    hasNvfp4Layer = false;
+                    size_t totalSlots = 0;
+                    for (const auto &l : layers) totalSlots += l.weights.size() / 2 - 1;
+                    recordSlots.reserve(totalSlots);
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        auto &l = layers[li];
+                        const size_t n = l.weights.size() / 2 - 1;
+                        l.entries.resize(n);
+                        hasNvfp4Layer |= l.weights[2]->dataType == NVFP4;
+                        for (size_t e = 0; e < n; ++e) {
+                            auto *entry = &cache.entries[l.weights[2 + 2 * e]];
+                            l.entries[e] = entry;
+                            recordSlots.emplace(entry, std::make_pair(li, e));
                         }
-                        if (l.weights[2]->dataType == FP8_E4M3) {
-                            const bool ready = gpu && gpu->restoreFp8 && gpu->interleavedGate;
-                            request.records[e] =
-                                ready ? static_cast<const uint8_t *>(gpu->gate->cudaData) : nullptr;
-                            request.downRecords[e] =
-                                ready ? static_cast<const uint8_t *>(gpu->down->cudaData) : nullptr;
-                        } else
-                            request.records[e] =
-                                gpu ? static_cast<const uint8_t *>(gpu->cudaRecord) : nullptr;
                     }
+                    eraseGeneration = cache.eraseGeneration;
+                    snapshotGeneration = std::numeric_limits<uint64_t>::max();
+                }
+                for (auto &l : layers) {
+                    l.candidateEntry = nullptr;
+                    l.candidateExpert = -1;
+                    l.candidateWasCold = false;
+                }
+                if (hasNvfp4Layer) {
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        auto &l = layers[li];
+                        if (l.weights[2]->dataType != NVFP4) continue;
+                        FastllmCudaSetDevice(l.device);
+                        for (size_t e = 0; e < l.entries.size(); ++e) {
+                            auto *gpu = l.entries[e]->Cuda(l.device);
+                            if (gpu) {
+                                // Prefill may have repacked a resident record. Restore
+                                // it before leasing addresses, never while GPU waits.
+                                FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->gate, false);
+                                FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->down, false);
+                            }
+                        }
+                    }
+                }
+                if (snapshotGeneration != cache.cudaGeneration) {
+                    if (snapshotGeneration == std::numeric_limits<uint64_t>::max() ||
+                        cache.cudaGeneration - snapshotGeneration > cache.cudaChanges.size()) {
+                        for (size_t li = 0; li < layers.size(); ++li)
+                            for (size_t e = 0; e < layers[li].entries.size(); ++e)
+                                writeSlot(li, e);
+                    } else {
+                        for (auto gen = snapshotGeneration + 1; gen <= cache.cudaGeneration; ++gen) {
+                            auto *entry = cache.cudaChanges[gen % cache.cudaChanges.size()];
+                            const auto range = recordSlots.equal_range(entry);
+                            for (auto it = range.first; it != range.second; ++it)
+                                writeSlot(it->second.first, it->second.second);
+                        }
+                    }
+                    snapshotGeneration = cache.cudaGeneration;
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -264,11 +372,22 @@ struct DiskMoeV41Graph::Impl {
                     changed.notify_all();
                 }
                 for (auto &l : layers) {
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                    while (!l.gpu->Published() && !cancel.load(std::memory_order_acquire)) {
-                        if (std::chrono::steady_clock::now() > deadline)
-                            throw std::runtime_error("Disk graph publication timed out");
-                        std::this_thread::yield();
+                    if (!l.gpu->Published()) {
+                        unsigned spins = 0;
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                        while (!l.gpu->Published() && !cancel.load(std::memory_order_acquire)) {
+                            if (++spins <= 32768u) {
+#if defined(__x86_64__) || defined(__i386__)
+                                asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+                                asm volatile("yield" ::: "memory");
+#endif
+                            } else {
+                                if ((spins & 1023u) == 0 && std::chrono::steady_clock::now() > deadline)
+                                    throw std::runtime_error("Disk graph publication timed out");
+                                std::this_thread::yield();
+                            }
+                        }
                     }
                     try {
                         if (!error && !cancel)
@@ -290,21 +409,40 @@ struct DiskMoeV41Graph::Impl {
                 // The caller has retired every graph reader. Cache promotion
                 // may now issue CUDA and recycle records without stale pointers.
                 if (!error && !cancel) {
+                    int swaps = 0;
                     for (auto &l : layers)
-                        if (l.candidate) {
+                        if (l.candidateEntry) {
                             const int device = l.device;
                             FastllmCudaSetDevice(device);
-                            auto &entry = cache.entries.at(l.candidate);
+                            auto &entry = *l.candidateEntry;
                             if (!entry.cpu || entry.Cuda(device))
                                 continue;
                             const auto bytes = entry.cpu->gate->GetBytes() + entry.cpu->down->GetBytes();
-                            if (!cache.CanonicalReplacementPays(entry, device, bytes) ||
-                                !cache.MakeRoom(&entry, device, bytes, GetMoeCudaCacheBytes(), nullptr,
-                                                false))
-                                continue;
+                            const auto budget = GetMoeCudaCacheBytes();
                             std::unique_ptr<DiskCachedExpert> recycled;
-                            if (!cache.MakeRoom(&entry, device, bytes, GetMoeCudaCacheBytes(), &recycled))
+                            if (l.weights[2]->dataType == DATA_GGUF_FORMAT && GetMoeCpuCacheBytes() &&
+                                !DiskCudaRecordAvailable(bytes, device, cache.clock)) {
+                                // Fragmented capacity is not a free slot. Trade equal-sized
+                                // packed records only after every graph reader has retired.
+                                // Bound synchronization and PCIe traffic per replay.
+                                if (swaps >= 1 || bytes > budget) continue;
+                                DiskExpertEntry *cold = nullptr;
+                                for (auto *other : cache.Heap(device)) {
+                                    auto *slot = other->Cuda(device);
+                                    if (slot && slot->packedCuda && slot->cudaRecord &&
+                                        slot->gate->GetBytes() + slot->down->GetBytes() == bytes &&
+                                        (!cold || cache.Colder(other, cold))) cold = other;
+                                }
+                                if (!cold || entry.Heat(cache.Epoch()) <= cold->Heat(cache.Epoch()) + 16 ||
+                                    cache.clock - cold->cudaAdmissionClock < DiskMoeReplacementCost::residenceWindow)
+                                    continue;
+                                cache.DemoteExpert(*cold, device, &entry);
+                                cache.Evict(*cold, device, &recycled);
+                                ++swaps;
+                            } else if (!cache.CanonicalReplacementPays(entry, device, bytes) ||
+                                       !cache.MakeRoom(&entry, device, bytes, budget, &recycled)) {
                                 continue;
+                            }
                             const bool native =
                                 l.weights[2]->dataType == NVFP4 || l.weights[2]->dataType == FP8_E4M3;
                             auto candidate = native ? DiskCudaExpert(*entry.cpu, MoeGateSwiglu, false,
@@ -375,18 +513,19 @@ bool DiskMoeV41Graph::RegisterStandardFp8(const std::vector<Data *> &weights) {
     return true;
 }
 void *DiskMoeV41Graph::Add(const Data &input, const Data &index, const Data &score, Data &output,
-                           const std::vector<Data *> &weights, float limit) {
+                           const std::vector<Data *> &weights, float limit, const void *sharedGraph) {
     if (!SupportsDiskMoeGraph(weights, input.dataType == FLOAT32) || weights[0] || weights[1] ||
         impl->worker.joinable())
         return nullptr;
     auto gpu = FastllmCudaDiskV41Graph::Create(
         input, index, score, output, weights[2]->dataType, weights[2]->ggmlType, weights[3]->ggmlType,
         weights[3]->dims[1], weights.size() / 2 - 1, weights[2]->GetBytes(),
-        weights[2]->GetBytes() + weights[3]->GetBytes(), limit);
+        weights[2]->GetBytes() + weights[3]->GetBytes(), limit, sharedGraph);
     if (!gpu)
         return nullptr;
     void *graph = gpu->Graph();
-    impl->layers.push_back({weights, std::move(gpu), input.dims[0], input.dims[1], index.dims[1], FastllmCudaGetDevice(), limit});
+    impl->layers.push_back({weights, {}, std::move(gpu), input.dims[0], input.dims[1], index.dims[1],
+                            FastllmCudaGetDevice(), limit});
     return graph;
 }
 bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
@@ -459,7 +598,7 @@ bool DiskMoeV41Graph::Supports(const std::vector<Data *> &) {
     return false;
 }
 void *DiskMoeV41Graph::Add(const Data &, const Data &, const Data &, Data &, const std::vector<Data *> &,
-                           float) {
+                           float, const void *) {
     return nullptr;
 }
 bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {

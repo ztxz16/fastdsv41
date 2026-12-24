@@ -100,7 +100,7 @@ namespace fastllm {
         static AliveThreadPool *pool = nullptr;
         std::lock_guard<std::mutex> lock(mutex);
         const int threads = std::max(1, GetAlivePool()->curActivateThreadInterval.second);
-        if (!pool) pool = new AliveThreadPool(0);
+        if (!pool) pool = new AliveThreadPool(0, GetMoeCpuCacheBytes() != 0);
         const int previousThreads = pool->threads.size();
         pool->ResizeThreads(threads);
 #ifdef __linux__

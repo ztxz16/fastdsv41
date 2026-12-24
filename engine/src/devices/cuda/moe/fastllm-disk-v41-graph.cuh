@@ -168,8 +168,13 @@ std::unique_ptr<FastllmCudaDiskV41Graph>
 FastllmCudaDiskV41Graph::Create(const fastllm::Data &input, const fastllm::Data &index,
                                 const fastllm::Data &score, fastllm::Data &output,
                                 fastllm::DataType weightType, int gateType, int downType, int inter,
-                                int experts, size_t gateBytes, size_t recordBytes, float limit) {
+                                int experts, size_t gateBytes, size_t recordBytes, float limit,
+                                const void *sharedGraph) {
     using namespace fastllm;
+#if CUDART_VERSION < 11030
+    if (sharedGraph)
+        return {};
+#endif
     const int device = FastllmCudaGetDevice();
     const bool native = weightType == NVFP4;
     const bool fp8 = weightType == FP8_E4M3;
@@ -272,7 +277,7 @@ FastllmCudaDiskV41Graph::Create(const fastllm::Data &input, const fastllm::Data 
                                      p->scratch.cudaData,
                                      p->scratch.GetBytes()};
     view.recordPointers = host.records;
-    auto launch = [&] {
+    auto launch = [&](bool capturing) {
         if (fp8)
             disk_v41_graph::Publish<<<1, 256, 0, cudaStreamPerThread>>>(
                 static_cast<disk_v41_graph::Control *>(p->mapped), host.input, host.ids, host.scores,
@@ -285,6 +290,21 @@ FastllmCudaDiskV41Graph::Create(const fastllm::Data &input, const fastllm::Data 
                 host.resident, static_cast<int *>(p->slots.cudaData), host.records,
                 static_cast<const __nv_bfloat16 *>(input.cudaData), static_cast<const int *>(index.cudaData),
                 static_cast<const float *>(score.cudaData), p->rows, p->hidden, p->topk, experts);
+#if CUDART_VERSION >= 11030
+        // Publish routes to the CPU/SSD worker first, then fork the immutable
+        // shared expert branch in parallel with routed experts and CPU wait.
+        if (capturing && sharedGraph) {
+            cudaStreamCaptureStatus status;
+            cudaGraph_t graph = nullptr;
+            const cudaGraphNode_t *deps = nullptr;
+            size_t count = 0;
+            cudaGraphNode_t shared = nullptr;
+            if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess ||
+                cudaGraphAddChildGraphNode(&shared, graph, deps, count,
+                    reinterpret_cast<cudaGraph_t>(const_cast<void *>(sharedGraph))) != cudaSuccess)
+                return false;
+        }
+#endif
 #if CUDART_VERSION >= 11080
         if (fp8) {
             disk_v41_graph::
@@ -348,12 +368,12 @@ FastllmCudaDiskV41Graph::Create(const fastllm::Data &input, const fastllm::Data 
     // Warm all dynamic allocations and lazy kernels before capture. Empty
     // residency and an already-completed producer make this a bounded warmup.
     static_cast<disk_v41_graph::Control *>(p->host)->completed = 1;
-    if (!launch() || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+    if (!launch(false) || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
         return {};
     if (!fastllm::GraphCaptureScope::Allowed() ||
             cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
         return {};
-    const bool ok = launch();
+    const bool ok = launch(true);
     const auto ended = cudaStreamEndCapture(cudaStreamPerThread, &p->graph);
     if (!ok || ended != cudaSuccess || !p->graph) {
         cudaGetLastError();

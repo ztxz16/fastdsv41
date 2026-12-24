@@ -34,10 +34,18 @@ namespace fastllm {
         virtual void Run() = 0;
     };
 
+    static inline void AliveThreadPause() {
+#if defined(__x86_64__) || defined(__i386__)
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+
     struct AliveThreadTask {
-        std::atomic<uint64_t> publishId;
-        std::atomic<uint64_t> doneId;
+        alignas(64) std::atomic<uint64_t> publishId;
         MultiThreadBaseOp *op;
+        alignas(64) std::atomic<uint64_t> doneId;
 
         AliveThreadTask () {
             publishId.store(0, std::memory_order_relaxed);
@@ -50,12 +58,13 @@ namespace fastllm {
         int id;
         AliveThreadTask realTask;
         AliveThreadTask *task;
-        std::atomic<bool> stopRequested{false};
+        alignas(64) std::atomic<bool> stopRequested{false};
         std::atomic<bool> parked{false};
         std::mutex parkMutex;
         std::condition_variable wake;
 
-        AliveThreadLoop(int id)  {
+        const std::chrono::milliseconds spinWindow;
+        AliveThreadLoop(int id, std::chrono::milliseconds window) : spinWindow(window) {
             this->id = id;
             this->task = &this->realTask;
         }
@@ -64,22 +73,33 @@ namespace fastllm {
             using Clock = std::chrono::steady_clock;
             unsigned spins = 0;
             uint64_t lastRunId = 0;
-            auto spinUntil = Clock::now();
+            bool idleArmed = false;
+            Clock::time_point spinUntil;
             while (true) {
                 uint64_t currentId = task->publishId.load(std::memory_order_acquire);
                 if (currentId != lastRunId) {
                     lastRunId = currentId;
                     task->op->Run();
                     task->doneId.store(currentId, std::memory_order_release);
-                    // Keep short CPU bursts hot, then yield the cores to other
-                    // pools (e.g. the expert workers during hybrid decode).
-                    spinUntil = Clock::now() + std::chrono::milliseconds(1);
+                    spins = 0;
+                    idleArmed = false;
                     continue;
                 } else if (stopRequested.load(std::memory_order_acquire)) {
                     return;
                 }
 
-                if ((++spins & 1023) || Clock::now() < spinUntil) continue;
+                AliveThreadPause();
+                if ((++spins & 1023u) != 0) continue;
+                const auto now = Clock::now();
+                if (!idleArmed) {
+                    // Keep short CPU bursts and multi-millisecond SSD cold-miss
+                    // waits hot without futex sleep/wake overhead, then yield
+                    // cores when idle or during long GPU-only prefill phases.
+                    spinUntil = now + spinWindow;
+                    idleArmed = true;
+                    continue;
+                }
+                if (now < spinUntil) continue;
                 std::unique_lock<std::mutex> lock(parkMutex);
                 // Paired with PushOp: either the publisher observes parked,
                 // or this check observes its new task before going to sleep.
@@ -89,6 +109,8 @@ namespace fastllm {
                            stopRequested.load(std::memory_order_acquire);
                 });
                 parked.store(false, std::memory_order_relaxed);
+                spins = 0;
+                idleArmed = false;
             }
         }
 
@@ -101,6 +123,7 @@ namespace fastllm {
         void PushOp(MultiThreadBaseOp *op) {
             while (this->task->doneId.load(std::memory_order_acquire) !=
                    this->task->publishId.load(std::memory_order_acquire)) {
+                AliveThreadPause();
             }
             this->task->op = op;
             uint64_t nextId = this->task->publishId.load(std::memory_order_relaxed) + 1;
@@ -118,6 +141,7 @@ namespace fastllm {
                 if (doneId == targetId) {
                     break;
                 }
+                AliveThreadPause();
             }
         }
 
@@ -133,7 +157,9 @@ namespace fastllm {
         std::vector <AliveThreadLoop*> loops;
         std::vector <std::thread*> threads;
         
-        AliveThreadPool (int threadNum) {
+        const std::chrono::milliseconds spinWindow;
+        explicit AliveThreadPool(int threadNum, bool disk = false)
+            : spinWindow(disk ? 6 : 1) {
             ResizeThreads(threadNum);
         }
 
@@ -180,7 +206,7 @@ namespace fastllm {
                 this->loops.resize(threadNum);
             }
             for (int i = this->threads.size(); i < threadNum; i++) {
-                this->loops.push_back(new AliveThreadLoop(i));
+                this->loops.push_back(new AliveThreadLoop(i, spinWindow));
                 this->threads.push_back(new std::thread([loop = this->loops[i]]() { (*loop)(); }));
             }
             curActivateThreadInterval = std::make_pair(0, threadNum);

@@ -659,7 +659,7 @@ namespace fastllm {
     AliveThreadPool *GetAlivePool() {
         std::lock_guard<std::mutex> lock(globalLocker);
         if (fastllmAliveThreadPool == nullptr) {
-            fastllmAliveThreadPool = new AliveThreadPool(threads);
+            fastllmAliveThreadPool = new AliveThreadPool(threads, GetMoeCpuCacheBytes() != 0);
         }
         return fastllmAliveThreadPool;
     }

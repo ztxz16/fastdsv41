@@ -2067,8 +2067,12 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 if (routed[2]->isDiskWeight) {
                     if (!g->diskMoe) g->diskMoe = std::make_unique<DiskMoeV41Graph>();
                     moeGraph = g->diskMoe->Add(input, ws.expertIndex, ws.expertScore,
-                        ws.ffnOut, routed, swiglu_limit);
-                    children[0].push_back(state->segments[l * 4 + 3].graphs[0]);
+                        ws.ffnOut, routed, swiglu_limit, state->segments[l * 4 + 3].graphs[0]);
+                    if (!moeGraph) {
+                        moeGraph = g->diskMoe->Add(input, ws.expertIndex, ws.expertScore,
+                            ws.ffnOut, routed, swiglu_limit);
+                        if (moeGraph) children[0].push_back(state->segments[l * 4 + 3].graphs[0]);
+                    }
                 } else {
                     void *handle = FastllmCudaCreateNativeMoeFullGraph(input, ws.expertIndex,
                         ws.expertScore, ws.ffnOut, routed.data(), routed.size(), l,

@@ -1666,6 +1666,10 @@ namespace fastllm {
                 }
             }
         }
+        // Cold expert reads dominate incremental verification cost. Limit
+        // the exact graph set, not the drafter or acceptance computation.
+        if (UseAdaptiveDspark() && GetMoeCpuCacheBytes() && count < v41DsparkTokens)
+            count = std::min(count, 2);
         if (count <= 0) {
             dspark.drafts.clear();
             return 0;

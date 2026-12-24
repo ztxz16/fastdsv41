@@ -19,7 +19,8 @@ public:
     static std::unique_ptr<FastllmCudaDiskV41Graph>
     Create(const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
            fastllm::Data &output, fastllm::DataType weightType, int gateType, int downType, int inter,
-           int experts, size_t gateBytes, size_t recordBytes, float limit);
+           int experts, size_t gateBytes, size_t recordBytes, float limit,
+           const void *sharedGraph = nullptr);
     ~FastllmCudaDiskV41Graph();
     void *Graph() const;
     Host Request() const;
