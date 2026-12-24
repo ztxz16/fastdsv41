@@ -55,7 +55,7 @@ FlashInferWorkSpaceManager::FlashInferWorkSpaceManager()
 }
 
 FlashInferWorkSpaceManager::~FlashInferWorkSpaceManager() {
-    FastllmCudaFree(d_float_workspace);
+    FastllmCudaDirectFree(d_float_workspace);
     FastllmCudaDirectFree(d_int_workspace);
     cudaFreeHost(h_page_locked_int_workspace);
 }
@@ -90,7 +90,9 @@ FlashInferWorkSpaceManager& getFastllmFlashInferWorkSpace(bool allocateFloat) {
         workspace = std::make_unique<FlashInferWorkSpaceManager>();
     }
     if (allocateFloat && workspace->d_float_workspace == nullptr) {
-        workspace->d_float_workspace = FastllmCudaMalloc(workspace->float_workspace_size);
+        // This per-device cache can outlive the pool and its mutexes at
+        // static teardown. Own it directly, just like d_int_workspace.
+        workspace->d_float_workspace = FastllmCudaDirectMalloc(workspace->float_workspace_size);
     }
     return *workspace;
 }

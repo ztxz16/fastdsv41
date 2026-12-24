@@ -28,6 +28,7 @@
 #include "fastllm-gguf-mmvq-common.cuh"
 #include "fastllm-gguf-mmvq-dispatch.cuh"
 #include "fastllm-gguf-dequant.cuh"
+#include "devices/cuda/cudaworkspace.h"
 #if !defined(USE_ROCM)
 #include "fastllm-gguf-iq3-gemv.cuh"
 #include "fastllm-gguf-soa-sm75.cuh"
@@ -352,32 +353,44 @@ struct FastllmGGUFDequantWorkspace {
     FastllmGGUFDequantWorkspace(const fastllm::Data &weight,
             const char *context, int m, int k,
             size_t elementBytes, size_t extraElementBytes = 0,
-            size_t limitBytes = 0, bool soaPrefill = false) {
-        if (!soaPrefill && limitBytes == kGgufPrefillArenaBytes) {
+            size_t limitBytes = 0, bool soaPrefill = false, int rowGroup = 0) {
+        // A sealed arena must not lazily create FlashInfer's pinned buffers
+        // or the separate SoA cudaMalloc arena on the first long request.
+        const bool reserved = fastllm::HasCudaReservation(FastllmCudaGetDevice());
+        if (!reserved && !soaPrefill && limitBytes == kGgufPrefillArenaBytes) {
             const char *enabled = std::getenv("FASTLLM_QWEN38_PREFILL_ARENA");
             if (enabled && !std::strcmp(enabled, "1")) prefillLease = AcquireGgufPrefillArena();
         }
         if (!prefillLease) {
             data = FastllmCudaTryGetFlashInferFloatWorkspace(&bytes);
-            if (!data && std::getenv("FT_FLOAT_WORKSPACE_SIZE") != nullptr)
+            if (!data && !reserved && std::getenv("FT_FLOAT_WORKSPACE_SIZE") != nullptr)
                 data = FastllmCudaGetFlashInferFloatWorkspace(&bytes);
             // SoA prefill dequantizes successive projections on the same stream.
             // Reuse one bounded buffer when attention has no workspace to lend.
-            if (!data && soaPrefill) prefillLease = AcquireGgufPrefillArena();
+            if (!data && !reserved && soaPrefill) prefillLease = AcquireGgufPrefillArena();
         }
         if (prefillLease) {
             data = prefillLease->arena.data;
             bytes = kGgufPrefillArenaBytes;
         }
         if (data == nullptr) {
-            const int rows = FastllmGGUFCalcChunkRows(
+            if (!rowGroup) rowGroup = FastllmGGUFDequantRowGroup(static_cast<ggml_type>(weight.ggmlType));
+            int rows = FastllmGGUFCalcChunkRows(
                 limitBytes ? limitBytes : size_t(256) * 1024 * 1024, m, k,
-                elementBytes, extraElementBytes,
-                FastllmGGUFDequantRowGroup(static_cast<ggml_type>(weight.ggmlType)),
-                weight, context);
-            bytes = FastllmGGUFAlignBytes(size_t(rows) * m * elementBytes) +
-                    size_t(rows) * m * extraElementBytes;
-            data = FastllmCudaMalloc(bytes);
+                elementBytes, extraElementBytes, rowGroup, weight, context);
+            // Only split the output dimension. Each dot product keeps its
+            // full reduction and each source panel starts on a row group.
+            while (rows > 0) {
+                bytes = FastllmGGUFAlignBytes(size_t(rows) * m * elementBytes) +
+                        size_t(rows) * m * extraElementBytes;
+                if (!reserved) {
+                    data = FastllmCudaMalloc(bytes);
+                    break;
+                }
+                const auto status = FastllmCudaTryMalloc(&data, bytes);
+                if (status != FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE || rows == rowGroup) break;
+                rows = std::max(1, rows / rowGroup / 2) * rowGroup;
+            }
             owned = true;
         }
         if (limitBytes) bytes = std::min(bytes, limitBytes);
@@ -466,7 +479,7 @@ static void DenseSoa32DequantGemm(
     const size_t limitBytes = (std::is_same<T, half>::value && prefillFp32Accum) ? kGgufPrefillArenaBytes : 0;
     const char *ctx = std::is_same<T, float>::value ? "SoA32 FP32 SGEMM" :
                       (std::is_same<T, half>::value ? "SoA32 FP16 GEMM" : "SoA32 BF16 GEMM");
-    FastllmGGUFDequantWorkspace scratch(weight, ctx, m, k, sizeof(T), 0, limitBytes, n > 32);
+    FastllmGGUFDequantWorkspace scratch(weight, ctx, m, k, sizeof(T), 0, limitBytes, n > 32, 32);
     const int chunkRows = FastllmGGUFCalcChunkRows(scratch.bytes, m, k, sizeof(T), 0, 32, weight, ctx);
     T *dequantized = static_cast<T *>(scratch.data);
     cublasHandle_t handle = (std::is_same<T, half>::value && prefillFp32Accum)
