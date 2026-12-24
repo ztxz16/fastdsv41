@@ -1,4 +1,5 @@
 #include "devices/disk/diskdevice.h"
+#include "devices/disk/disk-layer-window.h"
 #include "disk-weight-buffer-pool.h"
 #include "disk-moe-replacement-cost.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
@@ -137,6 +138,10 @@ namespace fastllm {
             return std::max(1, v);
         }();
         return minTokens;
+    }
+
+    bool DiskLayerPrefillSupported(int minRows) {
+        return DiskMoeGpuPrefillEnabled() && minRows > 32 && minRows >= DiskMoeGpuPrefillMinTokens();
     }
 
     static thread_local bool diskExpertRead = false;
@@ -616,9 +621,21 @@ namespace fastllm {
         return bytes > 0 ? static_cast<size_t>(bytes) : 4096;
     }
 
-    static size_t DiskGGUFAllocationBytes(uint64_t payload) {
-        constexpr size_t padding = 2 * 4096;
+    static size_t DiskGGUFAllocationBytes(uint64_t payload, bool singlePart = false) {
+        // For a single O_DIRECT part, fileOffset % 4096 <= 4095 and the read
+        // rounds up (sourcePrefix + payload) to a 4096-byte boundary, requiring
+        // at most ((payload + 4095 + 4095) / 4096 * 4096) bytes (saving 4 KiB
+        // per page-aligned split part vs 2*4096 padding). Multi-part merged
+        // buffers retain the conservative 2*4096 padding.
         const size_t page = DiskHostPageSize();
+        if (singlePart) {
+            constexpr size_t maxPad = 4095 + 4095;
+            AssertInFastLLM(payload <= std::numeric_limits<size_t>::max() - maxPad - (page - 1),
+                            "Disk GGUF allocation is too large.\n");
+            const size_t aligned4k = (payload + maxPad) / 4096 * 4096;
+            return (aligned4k + page - 1) / page * page;
+        }
+        constexpr size_t padding = 2 * 4096;
         AssertInFastLLM(payload <= std::numeric_limits<size_t>::max() - padding - (page - 1),
                         "Disk GGUF allocation is too large.\n");
         // mmap is already page aligned. One size for disk reads and GPU
@@ -628,24 +645,10 @@ namespace fastllm {
     }
 
     static DiskWeightAllocation AcquireDiskGGUFBuffer(size_t bytes) {
-        auto buffer = GetDiskWeightBufferPool().Acquire(bytes, true);
-        if (!buffer) {
-            // Unpooled large records return pages directly, without leaving
-            // megabytes in glibc arenas for a later global malloc_trim scan.
-            // mmap already provides the alignment needed by direct I/O.
-            void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) throw std::bad_alloc();
-            DiskWeightMappingCounters::maps.fetch_add(1, std::memory_order_relaxed);
-#ifdef MADV_NOHUGEPAGE
-            // Cache misses and GPU demotions allocate on the decode path.
-            // Faulting THP here can synchronously compact memory for seconds,
-            // including inside pread or MADV_POPULATE_WRITE. Keep these pooled
-            // buffers on base pages even when the system THP policy is always;
-            // long-lived NUMA weight allocations keep their own page policy.
-            madvise(p, bytes, MADV_NOHUGEPAGE);
-#endif
-            buffer = DiskWeightAllocation(static_cast<uint8_t *>(p), DiskWeightDeleter{bytes});
-        }
+        void *p = diskPageArena().acquire(bytes);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+        DiskWeightMappingCounters::maps.fetch_add(1, std::memory_order_relaxed);
+        DiskWeightAllocation buffer(static_cast<uint8_t *>(p), DiskWeightDeleter{bytes});
         return buffer;
     }
 
@@ -772,9 +775,36 @@ namespace fastllm {
             type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q3_K;
     }
 
-    static Data *LoadDiskWeight(const Data *weight, DiskWeightStorage *storage = nullptr) {
-        AssertInFastLLM(weight != nullptr && weight->isDiskWeight,
-                        "LoadDiskWeight expects a lazy disk weight.\n");
+#ifdef USE_CUDA
+    static bool DiskV41GGUFPair(const Data &gate, const Data &down);
+#endif
+
+    static bool DiskV41CanSplitGateUp(const Data &gate, const Data &down) {
+#if defined(USE_CUDA) && !defined(USE_ROCM) && defined(USE_NUMAS)
+        if (!DiskV41GGUFPair(gate, down) || !DiskGGUFUsesMappedStorage(gate) ||
+            gate.diskWeightParts.size() != 2 || down.diskWeightParts.size() != 1 ||
+            gate.dims.size() != 2 || gate.dims[0] <= 0 || gate.dims[0] % 2 != 0) return false;
+        const uint64_t total = gate.GetBytes();
+        if (!total || total % 2 != 0) return false;
+        const uint64_t half = total / 2;
+        for (const auto &part : gate.diskWeightParts) {
+            if (part.isScalePart || part.fileOffset < 0 || part.bytes != half) return false;
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    static uint64_t DiskGGUFHostAllocationBytes(const Data &gate, const Data &down, bool splitGateUp) {
+        if (splitGateUp)
+            return 2 * DiskGGUFAllocationBytes(gate.GetBytes() / 2, true) +
+                   DiskGGUFAllocationBytes(down.GetBytes(), true);
+        return DiskGGUFAllocationBytes(gate.GetBytes(), gate.diskWeightParts.size() == 1) +
+               DiskGGUFAllocationBytes(down.GetBytes(), down.diskWeightParts.size() == 1);
+    }
+
+    static std::unique_ptr<Data> DiskWeightView(const Data *weight) {
         auto guard = std::make_unique<Data>(weight->dataType);
         Data *loaded = guard.get();
         loaded->name = weight->name;
@@ -803,7 +833,41 @@ namespace fastllm {
             (*(ggml_tensor*)loaded->ggmlTensor) = (*(ggml_tensor*)weight->ggmlTensor);
         }
         loaded->Resize(weight->dims);
+        return guard;
+    }
 
+    static uint8_t *ReserveDiskGGUF(DiskWeightStorage &storage, size_t payload, bool singlePart) {
+        const size_t bytes = DiskGGUFAllocationBytes(payload, singlePart);
+        storage.allocation = AcquireDiskGGUFBuffer(bytes);
+        storage.allocatedBytes = bytes;
+        storage.paddingBytes = bytes - payload;
+        return storage.allocation.get();
+    }
+
+    // Split projections have independent page-aligned storage. Set the Data
+    // pointer only after successful I/O: the arena, not Data, owns the bytes.
+    static uint8_t *LoadDiskGGUFPart(const DiskWeightPart &part, DiskWeightStorage &storage) {
+        const size_t prefix = (uint64_t(part.fileOffset) % 4096) / alignof(ggml_half) * alignof(ggml_half);
+        auto *dst = ReserveDiskGGUF(storage, part.bytes, true) + prefix;
+        if (DiskDirectIoEnabled()) ReadDiskPartToAlignedStorage(part, dst, false);
+        else ReadDiskPartBytes(part, dst);
+        return dst;
+    }
+
+    static std::unique_ptr<Data> LoadDiskWeightSplitGate(const Data *weight, DiskWeightStorage &storage) {
+        auto gate = DiskWeightView(weight);
+        gate->disableGGUFRepack = true;
+        // Logical shape stays [2*inter, hidden]; up has its own pointer.
+        gate->expansionSize = gate->expansionBytes = weight->GetBytes();
+        gate->cpuData = LoadDiskGGUFPart(weight->diskWeightParts.front(), storage);
+        return gate;
+    }
+
+    static Data *LoadDiskWeight(const Data *weight, DiskWeightStorage *storage = nullptr) {
+        AssertInFastLLM(weight != nullptr && weight->isDiskWeight,
+                        "LoadDiskWeight expects a lazy disk weight.\n");
+        auto guard = DiskWeightView(weight);
+        Data *loaded = guard.get();
         if (weight->dataType == DataType::DATA_GGUF_FORMAT) {
             uint64_t bytes = 0;
             for (auto &part : weight->diskWeightParts) {
@@ -816,7 +880,7 @@ namespace fastllm {
                 constexpr uint64_t alignment = 4096;
                 const uint64_t sourcePrefix = (uint64_t)weight->diskWeightParts[0].fileOffset % alignment;
                 const uint64_t prefix = sourcePrefix / alignof(ggml_half) * alignof(ggml_half);
-                const size_t allocatedBytes = DiskGGUFAllocationBytes(bytes);
+                const size_t allocatedBytes = DiskGGUFAllocationBytes(bytes, weight->diskWeightParts.size() == 1);
                 allocation = AcquireDiskGGUFBuffer(allocatedBytes);
                 // The mapping is already page aligned; keep the payload
                 // aligned for GGML halves even at an odd file offset.
@@ -2204,7 +2268,7 @@ namespace fastllm {
         const uint64_t budget = GetMoeCudaCacheBytes();
         if (reserved > budget || bytes > budget - reserved) return false;
         const size_t allocation = std::min<uint64_t>(budget - reserved,
-            std::max<size_t>(bytes, 64ULL << 20));
+            std::max<size_t>(bytes, GetMoeCpuCacheBytes() ? 512ULL << 20 : 64ULL << 20));
         auto &negative = arena.negativeProbes[device];
         // A full physical cache is stable across adjacent layers. Keep only
         // negative driver queries for 512 routing observations (about one
@@ -2236,7 +2300,8 @@ namespace fastllm {
         }
         const uint64_t budget = GetMoeCudaCacheBytes();
         if (reserved > budget || bytes > budget - reserved) return {};
-        const size_t blockBytes = std::min<uint64_t>(budget - reserved, std::max<size_t>(bytes, 64ULL << 20));
+        const size_t blockBytes = std::min<uint64_t>(budget - reserved,
+            std::max<size_t>(bytes, GetMoeCpuCacheBytes() ? 512ULL << 20 : 64ULL << 20));
         void *base = nullptr;
         if (FastllmCudaTryDirectMalloc(&base, blockBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return {};
         auto block = std::make_shared<DiskCudaBlock>(device, base, blockBytes);
@@ -2248,10 +2313,12 @@ namespace fastllm {
     // Own the two projections together: a half-resident expert cannot run.
     struct DiskCachedExpert {
         std::unique_ptr<Data> gate, down;
-        DiskWeightStorage gateStorage, downStorage;
+        DiskWeightStorage gateStorage, upStorage, downStorage;
+        uint8_t *upData = nullptr;
         int device = -1;
         void *cudaRecord = nullptr;
         bool packedCuda = false;
+        bool splitGateUp = false;
         // A planar FP8 host source can be restored losslessly from its packed
         // CUDA blocks, including the gate/up row permutation used at upload.
         bool restoreFp8 = false, interleavedGate = false;
@@ -2259,7 +2326,7 @@ namespace fastllm {
         std::shared_ptr<uint8_t> cudaAllocation;
 #endif
         uint64_t Bytes() const {
-            uint64_t bytes = gateStorage.paddingBytes + downStorage.paddingBytes;
+            uint64_t bytes = gateStorage.paddingBytes + upStorage.paddingBytes + downStorage.paddingBytes;
             for (const Data *w : {gate.get(), down.get()}) {
                 bytes += w->expansionBytes;
                 if (device < 0) {
@@ -2286,6 +2353,8 @@ namespace fastllm {
                 storage.allocatedBytes = 0;
             };
             recycle(gateStorage, gate.get());
+            upData = nullptr;
+            recycle(upStorage, nullptr);
             recycle(downStorage, down.get());
             return reclaimed;
         }
@@ -2308,12 +2377,80 @@ namespace fastllm {
         }
     };
 
+    // A bounded, model-local history of layer routing distributions. Never
+    // retain prompts, generated tokens or weights. Use only for ranking records
+    // already being streamed; the router and reduction order are unchanged.
+    struct DiskRouteHistory {
+        struct Profile {
+            std::vector<float> key;
+            std::vector<uint16_t> hits;
+            uint32_t steps = 0;
+        };
+        std::array<Profile, 8> profiles;
+        std::vector<float> priorSum;
+        float priorWeight = 0.f;
+        size_t next = 0;
+        Profile *current = nullptr;
+
+        const Profile *Start(std::vector<float> key, int tokens, int topk,
+                             std::vector<float> &priorOut) {
+            const size_t n = key.size();
+            if (current && current->hits.size() == n && current->steps >= 4 && topk > 0) {
+                float hitSum = 0.f;
+                for (uint16_t h : current->hits) hitSum += float(h);
+                if (hitSum > 0.f) {
+                    if (priorSum.size() != n) { priorSum.assign(n, 0.f); priorWeight = 0.f; }
+                    constexpr float decay = 0.85f;
+                    const float w = std::min(64.f, float(current->steps));
+                    const float scale = w * float(topk) / hitSum;
+                    for (size_t i = 0; i < n; ++i)
+                        priorSum[i] = priorSum[i] * decay + float(current->hits[i]) * scale;
+                    priorWeight = priorWeight * decay + w;
+                }
+            }
+            if (priorWeight > 0.f && priorSum.size() == n) {
+                priorOut.resize(n);
+                const float inv = 1.f / priorWeight;
+                for (size_t i = 0; i < n; ++i) priorOut[i] = priorSum[i] * inv;
+            } else priorOut.clear();
+            if (tokens > 0 && topk > 0 && n > 0) {
+                if (priorSum.size() != n) { priorSum.assign(n, 0.f); priorWeight = 0.f; }
+                constexpr float decay = 0.95f;
+                const float w = std::min(64.f, float(tokens)) * 0.25f;
+                const float scale = w / float(tokens);
+                for (size_t i = 0; i < n; ++i)
+                    priorSum[i] = priorSum[i] * decay + key[i] * scale;
+                priorWeight = priorWeight * decay + w;
+            }
+            float norm = 0;
+            for (float x : key) norm += x * x;
+            norm = 1.f / std::sqrt(std::max(norm, 1.f));
+            for (float &x : key) x *= norm;
+            const Profile *match = nullptr;
+            float best = 0.650f;
+            for (const auto &p : profiles) {
+                if (p.key.size() != n || p.steps < 8) continue;
+                float score = 0;
+                for (size_t i = 0; i < n; ++i) score += p.key[i] * key[i];
+                if (score > best) { best = score; match = &p; }
+            }
+            current = &profiles[next++ % profiles.size()];
+            if (current == match) current = &profiles[next++ % profiles.size()];
+            current->key = std::move(key);
+            current->hits.assign(n, 0);
+            current->steps = 0;
+            return match;
+        }
+    };
+
     struct DiskExpertEntry {
+        std::unique_ptr<DiskRouteHistory> history;
         bool standardFp8 = false; // Registered model weights can return packed GPU records to the RAM tier.
         std::unique_ptr<DiskCachedExpert> cpu;
         std::map<int, std::unique_ptr<DiskCachedExpert>> cuda;
         uint64_t lastUse = 0, epoch = 0;
         unsigned heat = 0, visits = 0;
+        uint16_t cpuHeat = 0;
         unsigned canonicalDecodeSteps = 0;
         uint64_t cudaAdmissionClock = 0, cudaEvictionClock = 0;
         float prefillFrequency = 0;
@@ -2322,13 +2459,31 @@ namespace fastllm {
         unsigned Heat(uint64_t currentEpoch) const {
             return heat >> std::min<uint64_t>(currentEpoch - epoch, 8);
         }
+        unsigned CpuHeat(uint64_t currentEpoch) const {
+            return unsigned(cpuHeat) >> std::min<uint64_t>(currentEpoch - epoch, 12);
+        }
         DiskCachedExpert *Cuda(int device) const {
             auto it = cuda.find(device);
             return it == cuda.end() ? nullptr : it->second.get();
         }
     };
 
-    static std::unique_ptr<DiskCachedExpert> ReadDiskExpert(const Data *gate, const Data *down, bool repackCpu) {
+    static std::unique_ptr<Data> CopyContiguousDiskGate(const DiskCachedExpert &expert) {
+        const Data &src = *expert.gate;
+        auto dst = DiskWeightView(&src);
+        dst->disableGGUFRepack = true;
+        const size_t total = src.GetBytes();
+        const size_t half = total / 2;
+        dst->expansionSize = total;
+        dst->expansionBytes = total;
+        dst->cpuData = new uint8_t[total];
+        memcpy(dst->cpuData, src.cpuData, half);
+        memcpy(dst->cpuData + half, expert.upData, half);
+        return dst;
+    }
+
+    static std::unique_ptr<DiskCachedExpert> ReadDiskExpert(const Data *gate, const Data *down,
+                                                            bool repackCpu, bool splitGateUp = false) {
         AssertInFastLLM(gate != nullptr && down != nullptr, "Disk expert weights are missing.\n");
         std::unique_ptr<AutotuneSampleScope> tuning;
         if (AutotuneRecording()) tuning.reset(new AutotuneSampleScope("disk_load",
@@ -2337,7 +2492,13 @@ namespace fastllm {
         DiskExpertReadScope scope;
         DiskExpertReadBatch reads(*gate, *down);
         std::unique_ptr<DiskCachedExpert> expert(new DiskCachedExpert);
-        expert->gate.reset(LoadDiskWeight(gate, &expert->gateStorage));
+        if (!repackCpu && splitGateUp && DiskV41CanSplitGateUp(*gate, *down)) {
+            expert->splitGateUp = true;
+            expert->gate = LoadDiskWeightSplitGate(gate, expert->gateStorage);
+            expert->upData = LoadDiskGGUFPart(gate->diskWeightParts[1], expert->upStorage);
+        } else {
+            expert->gate.reset(LoadDiskWeight(gate, &expert->gateStorage));
+        }
         expert->down.reset(LoadDiskWeight(down, &expert->downStorage));
         // CPU-only GGML experts can be prepared by the SSD prefetch worker.
         // Repack is in-place and uses no compute-pool tasks or extra cache copy.
@@ -2348,11 +2509,32 @@ namespace fastllm {
         return expert;
     }
 
+    struct DiskReadWakeup {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::atomic<uint32_t> completed{0};
+        void Notify() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                completed.fetch_add(1, std::memory_order_release);
+            }
+            cv.notify_one();
+        }
+        uint32_t Snapshot() const {
+            return completed.load(std::memory_order_acquire);
+        }
+        void Wait(uint32_t seen) {
+            if (completed.load(std::memory_order_acquire) != seen) return;
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return completed.load(std::memory_order_acquire) != seen; });
+        }
+    };
+
     class DiskExpertPrefetch {
         using Task = std::packaged_task<void()>;
         std::mutex mutex;
         std::condition_variable ready;
-        std::array<std::thread, 8> workers;
+        std::array<std::thread, 16> workers;
         std::deque<Task> tasks;
         bool stopping = false;
         void Run() {
@@ -2376,33 +2558,48 @@ namespace fastllm {
         }
         std::future<std::unique_ptr<DiskCachedExpert>> Read(const Data *gate, const Data *down,
                                                           bool repackCpu, int parallelism,
-                                                          bool parallelParts = false) {
+                                                          bool parallelParts = false,
+                                                          std::shared_ptr<DiskReadWakeup> wakeup = {},
+                                                          bool splitGateUp = false) {
             if (parallelParts && !repackCpu) {
+                const bool split = splitGateUp && DiskV41CanSplitGateUp(*gate, *down);
+                const int numParts = split ? 3 : 2;
                 struct Parts {
                     std::unique_ptr<DiskCachedExpert> expert = std::make_unique<DiskCachedExpert>();
                     std::promise<std::unique_ptr<DiskCachedExpert>> ready;
-                    std::atomic<int> left{2};
+                    std::shared_ptr<DiskReadWakeup> wakeup;
+                    std::atomic<int> left;
                     std::mutex mutex;
                     std::exception_ptr error;
+                    explicit Parts(int count) : left(count) {}
                     void Finish() {
                         if (left.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
                         if (error) ready.set_exception(error);
                         else ready.set_value(std::move(expert));
+                        if (wakeup) wakeup->Notify();
                     }
                 };
-                auto parts = std::make_shared<Parts>();
+                auto parts = std::make_shared<Parts>(numParts);
+                parts->expert->splitGateUp = split;
+                parts->wakeup = std::move(wakeup);
                 auto future = parts->ready.get_future();
-                std::array<std::future<void>, 2> jobs;
+                std::array<std::future<void>, 3> jobs;
                 try {
-                    for (int part = 0; part < 2; ++part) {
-                        const Data *weight = part ? down : gate;
-                        jobs[part] = Submit(Task([parts, weight, part] {
+                    for (int part = 0; part < numParts; ++part) {
+                        jobs[part] = Submit(Task([parts, gate, down, part, split] {
                             try {
                                 DiskExpertReadScope scope;
                                 auto &record = *parts->expert;
-                                auto &storage = part ? record.downStorage : record.gateStorage;
-                                auto &target = part ? record.down : record.gate;
-                                target.reset(LoadDiskWeight(weight, &storage));
+                                if (split) {
+                                    if (part == 0) record.gate = LoadDiskWeightSplitGate(gate, record.gateStorage);
+                                    else if (part == 1) record.upData = LoadDiskGGUFPart(gate->diskWeightParts[1], record.upStorage);
+                                    else record.down.reset(LoadDiskWeight(down, &record.downStorage));
+                                } else {
+                                    const Data *weight = part ? down : gate;
+                                    auto &storage = part ? record.downStorage : record.gateStorage;
+                                    auto &target = part ? record.down : record.gate;
+                                    target.reset(LoadDiskWeight(weight, &storage));
+                                }
                             } catch (...) {
                                 std::lock_guard<std::mutex> lock(parts->mutex);
                                 if (!parts->error) parts->error = std::current_exception();
@@ -2419,13 +2616,17 @@ namespace fastllm {
                 return future;
             }
             std::packaged_task<std::unique_ptr<DiskCachedExpert>()> next(
-                [=] { return ReadDiskExpert(gate, down, repackCpu); });
+                [=] { return ReadDiskExpert(gate, down, repackCpu, splitGateUp); });
             auto future = next.get_future();
-            Submit(Task([next = std::move(next)]() mutable { next(); }), parallelism);
+            Submit(Task([next = std::move(next), wakeup = std::move(wakeup)]() mutable {
+                next();
+                if (wakeup) wakeup->Notify();
+            }), parallelism);
             return future;
         }
         std::future<void> Submit(Task next, int parallelism = 1) {
             auto future = next.get_future();
+            parallelism = std::max(1, std::min<int>(parallelism, workers.size()));
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 for (int i = 0; i < parallelism; ++i)
@@ -2450,6 +2651,10 @@ namespace fastllm {
     }
 
     static uint64_t DemotedHostBytes(const DiskCachedExpert &expert) {
+        if (!expert.restoreFp8 && expert.splitGateUp) {
+            return 2 * DiskGGUFAllocationBytes(expert.gate->GetBytes() / 2, true) +
+                   DiskGGUFAllocationBytes(expert.down->GetBytes(), true);
+        }
         uint64_t bytes = 0;
         for (const Data *w : {expert.gate.get(), expert.down.get()}) {
             bytes += expert.restoreFp8 ? uint64_t(w->dims[0]) * w->dims[1] +
@@ -2492,19 +2697,33 @@ namespace fastllm {
         return dst;
     }
 
-    static std::unique_ptr<Data> AllocateDiskGGUFHost(const Data &src, DiskWeightStorage &storage) {
+    static std::unique_ptr<Data> AllocateDiskGGUFHost(const Data &src, DiskWeightStorage &storage,
+                                                      bool singlePart = false) {
         auto dst = std::make_unique<Data>(DATA_GGUF_FORMAT, src.ggmlType, src.dims);
         dst->isBasaltWeight = src.isBasaltWeight;
         dst->isGGUFData = src.isGGUFData;
         dst->disableGGUFRepack = true;
         dst->forceGGUFFp32Dequant = src.forceGGUFFp32Dequant;
-        const size_t bytes = DiskGGUFAllocationBytes(src.GetBytes());
-        storage.allocation = AcquireDiskGGUFBuffer(bytes);
-        storage.allocatedBytes = bytes;
-        storage.paddingBytes = bytes - src.GetBytes();
         dst->expansionSize = dst->Count(0);
         dst->expansionBytes = src.GetBytes();
-        dst->cpuData = storage.allocation.get();
+        dst->cpuData = ReserveDiskGGUF(storage, src.GetBytes(), singlePart);
+        return dst;
+    }
+
+    static std::unique_ptr<Data> AllocateDiskGGUFHostSplit(const Data &src,
+            DiskWeightStorage &gateStorage, DiskWeightStorage &upStorage, uint8_t *&upData) {
+        auto dst = std::make_unique<Data>(DATA_GGUF_FORMAT, src.ggmlType, src.dims);
+        dst->isBasaltWeight = src.isBasaltWeight;
+        dst->isGGUFData = src.isGGUFData;
+        dst->disableGGUFRepack = true;
+        dst->forceGGUFFp32Dequant = src.forceGGUFFp32Dequant;
+        const size_t totalBytes = src.GetBytes();
+        AssertInFastLLM(totalBytes > 0 && totalBytes % 2 == 0, "Split GGUF host size must be even.\n");
+        const size_t halfBytes = totalBytes / 2;
+        dst->expansionSize = dst->Count(0);
+        dst->expansionBytes = totalBytes;
+        upData = ReserveDiskGGUF(upStorage, halfBytes, true);
+        dst->cpuData = ReserveDiskGGUF(gateStorage, halfBytes, true);
         return dst;
     }
 
@@ -2520,8 +2739,8 @@ namespace fastllm {
             result->down = DownloadPlanarFp8(*source.down, false);
             return result;
         }
-        const auto copy = [](const Data &src, DiskWeightStorage &storage) {
-            auto dst = AllocateDiskGGUFHost(src, storage);
+        const auto copy = [](const Data &src, DiskWeightStorage &storage, bool singlePart = false) {
+            auto dst = AllocateDiskGGUFHost(src, storage, singlePart);
             try {
                 PrepareDiskGGUFDownload(storage);
                 FastllmCudaCopyFromDeviceToHost(dst->cpuData, src.cudaData, src.GetBytes());
@@ -2531,6 +2750,25 @@ namespace fastllm {
             }
             return dst;
         };
+        if (source.splitGateUp) {
+            result->splitGateUp = true;
+            result->gate = AllocateDiskGGUFHostSplit(*source.gate, result->gateStorage,
+                                                     result->upStorage, result->upData);
+            try {
+                const size_t half = source.gate->GetBytes() / 2;
+                PrepareDiskGGUFDownload(result->gateStorage);
+                PrepareDiskGGUFDownload(result->upStorage);
+                FastllmCudaCopyFromDeviceToHost(result->gate->cpuData, source.gate->cudaData, half);
+                FastllmCudaCopyFromDeviceToHost(result->upData,
+                    static_cast<uint8_t *>(source.gate->cudaData) + half, half);
+            } catch (...) {
+                result->gate->cpuData = nullptr;
+                result->upData = nullptr;
+                throw;
+            }
+            result->down = copy(*source.down, result->downStorage, true);
+            return result;
+        }
         result->gate = copy(*source.gate, result->gateStorage);
         result->down = copy(*source.down, result->downStorage);
         return result;
@@ -2578,7 +2816,7 @@ namespace fastllm {
         std::mutex mutex;
         std::unordered_map<const Data*, DiskExpertEntry> entries;
         std::map<const Data *, std::shared_ptr<DiskMoeAsyncRuntime>> asyncRuntimes;
-        uint64_t clock = 0, cpuBytes = 0, cudaGeneration = 0;
+        uint64_t clock = 0, cpuBytes = 0, cudaGeneration = 0, eraseGeneration = 0;
         // Bounded notification log for ordinary disk mailboxes. An old reader
         // rebuilds its snapshot after wraparound; no cache entry is retained.
         std::array<DiskExpertEntry *, 4096> cudaChanges{};
@@ -2700,9 +2938,11 @@ namespace fastllm {
         std::map<int, std::vector<DiskExpertEntry *>> cudaHeaps;
         std::map<int, uint64_t> cudaHeapEpochs;
 
-        uint64_t Epoch() const { return clock / 4096; }
-        bool Colder(const DiskExpertEntry *a, const DiskExpertEntry *b) const {
-            unsigned ah = a->Heat(Epoch()), bh = b->Heat(Epoch());
+        uint64_t Epoch() const { return clock / 16384; }
+        bool Colder(const DiskExpertEntry *a, const DiskExpertEntry *b, int device = 0) const {
+            const uint64_t epoch = Epoch();
+            const unsigned ah = device < 0 ? a->CpuHeat(epoch) : a->Heat(epoch);
+            const unsigned bh = device < 0 ? b->CpuHeat(epoch) : b->Heat(epoch);
             return ah != bh ? ah < bh : a->lastUse < b->lastUse;
         }
         std::vector<DiskExpertEntry *> &Heap(int device) {
@@ -2724,20 +2964,20 @@ namespace fastllm {
             auto &heap = Heap(device);
             while (index * 2 + 1 < heap.size()) {
                 size_t child = index * 2 + 1;
-                if (child + 1 < heap.size() && Colder(heap[child + 1], heap[child])) ++child;
-                if (!Colder(heap[child], heap[index])) break;
+                if (child + 1 < heap.size() && Colder(heap[child + 1], heap[child], device)) ++child;
+                if (!Colder(heap[child], heap[index], device)) break;
                 SwapHeap(index, child, device);
                 index = child;
             }
         }
         void FixHeap(size_t index, int device) {
             auto &heap = Heap(device);
-            if (index && Colder(heap[index], heap[(index - 1) / 2])) {
+            if (index && Colder(heap[index], heap[(index - 1) / 2], device)) {
                 do {
                     size_t parent = (index - 1) / 2;
                     SwapHeap(index, parent, device);
                     index = parent;
-                } while (index && Colder(heap[index], heap[(index - 1) / 2]));
+                } while (index && Colder(heap[index], heap[(index - 1) / 2], device));
             } else SiftDown(index, device);
         }
         void RefreshHeap(int device) {
@@ -2790,24 +3030,29 @@ namespace fastllm {
             auto *weakest = heap.empty() ? nullptr : heap.front();
             if (weakest && weakest == except) {
                 weakest = heap.size() > 1 ? heap[1] : nullptr;
-                if (heap.size() > 2 && (!weakest || Colder(heap[2], weakest))) weakest = heap[2];
+                if (heap.size() > 2 && (!weakest || Colder(heap[2], weakest, device))) weakest = heap[2];
             }
             return weakest;
         }
         void Touch(DiskExpertEntry &entry, int routes, int tokens) {
             ++clock;
+            const uint64_t curEpoch = Epoch();
             // Normalize by batch size: scanning a large prefill must not make
             // every expert hotter than an expert repeatedly used by decode.
-            entry.heat = std::min(255u, entry.Heat(Epoch()) +
+            const unsigned prevHeat = entry.Heat(curEpoch);
+            const unsigned prevCpuHeat = entry.CpuHeat(curEpoch);
+            entry.heat = std::min(255u, prevHeat +
                 (unsigned)std::max(1, std::min(8, (8 * routes + tokens - 1) / tokens)));
-            entry.epoch = Epoch();
+            entry.cpuHeat = uint16_t(std::min(4095u, prevCpuHeat +
+                (unsigned)std::max(1, std::min(32, (32 * routes + tokens - 1) / tokens))));
+            entry.epoch = curEpoch;
             entry.lastUse = clock;
             entry.visits = std::min(2u, entry.visits + 1);
-            if (cpuHeapEpoch != Epoch()) RefreshHeap(-1);
+            if (cpuHeapEpoch != curEpoch) RefreshHeap(-1);
             else if (entry.cpu) FixHeap(entry.cpuHeapIndex, -1);
             for (const auto &item : entry.cuda) if (item.second) {
                 const int device = item.first;
-                if (HeapEpoch(device) != Epoch()) RefreshHeap(device);
+                if (HeapEpoch(device) != curEpoch) RefreshHeap(device);
                 else FixHeap(HeapIndex(entry, device), device);
             }
         }
@@ -2836,12 +3081,12 @@ namespace fastllm {
             if (recycled) *recycled = std::move(slot);
             else slot.reset();
         }
-        void DemoteExpert(DiskExpertEntry &victim, int device) {
+        void DemoteExpert(DiskExpertEntry &victim, int device, DiskExpertEntry *upload = nullptr) {
 #ifdef USE_CUDA
             auto &slot = Slot(victim, device);
             if (device < 0 || !slot || victim.cpu || !CanDemoteDiskExpert(*slot) ||
                 !GetMoeCpuCacheBytes() || !MakeRoom(&victim, -1,
-                    DemotedHostBytes(*slot), GetMoeCpuCacheBytes())) return;
+                    DemotedHostBytes(*slot), GetMoeCpuCacheBytes(), nullptr, true, upload)) return;
             const auto started = std::chrono::steady_clock::now();
             auto host = DownloadDiskExpert(*slot);
             const uint64_t moved = slot->Bytes();
@@ -2855,22 +3100,29 @@ namespace fastllm {
 #endif
         }
         bool MakeRoom(DiskExpertEntry *candidate, int device, uint64_t bytes, uint64_t budget,
-                      std::unique_ptr<DiskCachedExpert> *recycled = nullptr, bool apply = true) {
+                      std::unique_ptr<DiskCachedExpert> *recycled = nullptr, bool apply = true,
+                      DiskExpertEntry *upload = nullptr) {
             if (device < 0) budget = CpuBudget(budget);
             if (bytes > budget) return false;
             uint64_t used = device < 0 ? cpuBytes : cudaBytes[device];
             if (used <= budget - bytes) return true;
             const auto epoch = Epoch();
+            auto entryHeat = [&](const DiskExpertEntry *e) {
+                return device < 0 ? e->CpuHeat(epoch) : e->Heat(epoch);
+            };
             auto colder = [&](auto *a, auto *b) {
-                unsigned ah = a->Heat(epoch), bh = b->Heat(epoch);
+                unsigned ah = entryHeat(a), bh = entryHeat(b);
                 return ah != bh ? ah < bh : a->lastUse < b->lastUse;
             };
-            DiskExpertEntry *weakest = Weakest(device, candidate);
+            // A GPU demotion is a nested RAM admission. Its caller may still
+            // need the source record until TakeCpu() or the upload completes.
+            DiskExpertEntry *pinned = upload && upload->cpu ? upload : nullptr;
+            DiskExpertEntry *weakest = Weakest(device, pinned ? pinned : candidate);
             // Unused preload entries must not block the first real request's
             // working set. Ordinary scan-resistant admission stays unchanged.
             if (candidate && candidate->visits < 2 && (!weakest || weakest->visits)) return false;
             if (!weakest || (candidate &&
-                candidate->Heat(epoch) <= weakest->Heat(epoch) + (device < 0 ? 0 : 16))) return false;
+                entryHeat(candidate) <= entryHeat(weakest) + (device < 0 ? 0 : 16))) return false;
             // Equal-size routed experts need only one victim. Preserve the
             // admission order while avoiding sorting the whole resident cache.
             auto evict = [&](DiskExpertEntry &victim) {
@@ -2879,26 +3131,47 @@ namespace fastllm {
                 // No idle allocator pool survives an admission or budget trim.
                 bool reuse = recycled && !*recycled && device >= 0 &&
                     slot->cudaRecord && slot->Bytes() == bytes;
-                DemoteExpert(victim, device);
+                if (device >= 0) DemoteExpert(victim, device, candidate);
                 Evict(victim, device, reuse ? recycled : nullptr);
             };
             if (Slot(*weakest, device)->Bytes() >= used - (budget - bytes)) {
                 if (apply) evict(*weakest);
                 return true;
             }
+            // A mixed-quant record often needs exactly two CPU slots. In a
+            // min-heap the second victim is the colder child of the root.
+            // Check both before modifying the heap, including dry runs.
+            if (device < 0 && !pinned && (!candidate || !candidate->cpu)) {
+                auto *second = Weakest(device, weakest);
+                if (!second || (candidate && ((candidate->visits < 2 && second->visits) ||
+                        entryHeat(candidate) <= entryHeat(second)))) return false;
+                if (weakest->cpu->Bytes() + second->cpu->Bytes() >= used - (budget - bytes)) {
+                    if (apply) {
+                        evict(*weakest);
+                        evict(*second);
+                    }
+                    return true;
+                }
+            }
             std::vector<DiskExpertEntry*> victims;
-            for (auto *entry : Heap(device)) if (entry != candidate) victims.push_back(entry);
-            std::sort(victims.begin(), victims.end(), colder);
+            for (auto *entry : Heap(device)) if (entry != candidate && entry != pinned) victims.push_back(entry);
+            // Mixed bit widths can need two small victims for one miss.
+            // Select only the cold prefix instead of sorting thousands of
+            // residents on every admission.
+            std::make_heap(victims.begin(), victims.end(),
+                [&](auto *a, auto *b) { return colder(b, a); });
             size_t count = 0;
             while (used > budget - bytes && count < victims.size()) {
-                auto *victim = victims[count++];
+                std::pop_heap(victims.begin(), victims.end() - count,
+                    [&](auto *a, auto *b) { return colder(b, a); });
+                auto *victim = victims[victims.size() - ++count];
                 // Strict admission resists cyclic scans with a small cache.
                 if (candidate && ((candidate->visits < 2 && victim->visits) ||
-                    candidate->Heat(epoch) <= victim->Heat(epoch) + (device < 0 ? 0 : 16))) return false;
+                    entryHeat(candidate) <= entryHeat(victim) + (device < 0 ? 0 : 16))) return false;
                 used -= Slot(*victim, device)->Bytes();
             }
             if (used > budget - bytes) return false;
-            if (apply) for (size_t i = 0; i < count; ++i) evict(*victims[i]);
+            if (apply) for (size_t i = 0; i < count; ++i) evict(*victims[victims.size() - 1 - i]);
             return true;
         }
         void TrimPackedCuda(int device, uint64_t budget) {
@@ -3040,15 +3313,21 @@ namespace fastllm {
                         [](const auto &item) { return bool(item.second); }))) continue;
                 uint64_t bytes = 0;
                 bool fits = true;
-                for (const Data *w : {gate, down}) {
-                    // Preload must reserve alignment padding before queuing a
-                    // read, using the same direct-I/O policy as ReadDiskExpert.
-                    DiskExpertReadScope scope;
-                    const DiskNativeReadPlan direct(*w);
-                    const uint64_t allocated = DiskGGUFUsesMappedStorage(*w)
-                        ? DiskGGUFAllocationBytes(w->GetBytes()) : direct.bytes ? direct.bytes : w->GetBytes();
-                    if (allocated > remaining - bytes) { fits = false; break; }
-                    bytes += allocated;
+                if (DiskV41CanSplitGateUp(*gate, *down)) {
+                    bytes = DiskGGUFHostAllocationBytes(*gate, *down, true);
+                    fits = bytes <= remaining;
+                } else {
+                    for (const Data *w : {gate, down}) {
+                        // Preload must reserve alignment padding before queuing a
+                        // read, using the same direct-I/O policy as ReadDiskExpert.
+                        DiskExpertReadScope scope;
+                        const DiskNativeReadPlan direct(*w);
+                        const uint64_t allocated = DiskGGUFUsesMappedStorage(*w)
+                            ? DiskGGUFAllocationBytes(w->GetBytes(), w->diskWeightParts.size() == 1)
+                            : direct.bytes ? direct.bytes : w->GetBytes();
+                        if (allocated > remaining - bytes) { fits = false; break; }
+                        bytes += allocated;
+                    }
                 }
                 if (!fits || !bytes) continue;
                 remaining -= bytes;
@@ -3067,7 +3346,7 @@ namespace fastllm {
             if (next == selected.size()) return;
             pending.emplace_back();
             const auto &pair = selected[next++];
-            pending.back() = cache.prefetch.Read(pair.first, pair.second, false, 2);
+            pending.back() = cache.prefetch.Read(pair.first, pair.second, false, 2, false, {}, true);
         };
         enqueue();
         enqueue();
@@ -3134,6 +3413,7 @@ namespace fastllm {
         cache.Evict(it->second, -1);
         for (auto &item : it->second.cuda) cache.Evict(it->second, item.first);
         cache.entries.erase(it);
+        ++cache.eraseGeneration;
         if (cache.entries.empty()) {
             cache.canonicalCpuUsPerByte = {};
             cache.canonicalUploadUsPerByte = {};
@@ -3151,10 +3431,6 @@ namespace fastllm {
         }
         cache.ReclaimCpu(cache.entries.empty());
     }
-
-#ifdef USE_CUDA
-    static bool DiskV41GGUFPair(const Data &gate, const Data &down);
-#endif
 
     void PrefetchDiskMoeV41(const std::vector<Data *> &weights, int rows) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -3189,7 +3465,9 @@ namespace fastllm {
         if (bytes > ahead.capacity) {
             if (ahead.storage) FastllmCudaHostFree(ahead.storage);
             ahead.storage = nullptr; ahead.capacity = 0;
-            ahead.storage = static_cast<uint8_t *>(FastllmCudaHostMalloc(bytes));
+            // The sealed pinned pool returns 256-byte aligned payloads.
+            // Preserve the allocation base for release; align only the O_DIRECT view.
+            ahead.storage = static_cast<uint8_t *>(FastllmCudaHostMalloc(bytes + 4095));
             ahead.capacity = bytes;
         }
         ahead.layer = weights[2];
@@ -3197,7 +3475,7 @@ namespace fastllm {
         for (int e : selected) for (int part = 0; part < 2; ++part) {
             const auto *weight = weights[e + part];
             const size_t capacity = (weight->GetBytes() + 8192 + 4095) & ~size_t(4095);
-            auto *storage = ahead.storage + offset;
+            auto *storage = ahead.storage + ((-uintptr_t(ahead.storage)) & 4095) + offset;
             auto &ready = ahead.items[weight];
             std::packaged_task<const uint8_t *()> job([=] { return ReadDiskGGUFPinned(*weight, storage, capacity); });
             ready = job.get_future().share();
@@ -3238,7 +3516,7 @@ namespace fastllm {
         return bytes;
     }
 
-    static std::unique_ptr<Data> DiskCudaWeight(const Data &source, bool cross) {
+    static std::unique_ptr<Data> DiskCudaWeight(const Data &source, bool cross, const uint8_t *upData = nullptr) {
         auto type = DiskCudaWeightType(source);
         if (type == DataType::DATA_AUTO_NONE) return nullptr;
         auto result = std::make_unique<Data>(type);
@@ -3309,7 +3587,13 @@ namespace fastllm {
             }
             result->scales.clear(); result->scales.shrink_to_fit();
         } else {
-            memcpy(result->cpuData, source.cpuData, source.GetBytes());
+            if (upData) {
+                const size_t half = source.GetBytes() / 2;
+                memcpy(result->cpuData, source.cpuData, half);
+                memcpy(result->cpuData + half, upData, half);
+            } else {
+                memcpy(result->cpuData, source.cpuData, source.GetBytes());
+            }
             if (cross) CrossSwigluReorderWeightInPlace(*result);
         }
         return result;
@@ -3318,11 +3602,12 @@ namespace fastllm {
     static std::unique_ptr<DiskCachedExpert> DiskCudaExpert(const DiskCachedExpert &host,
                                                           MoeGateType gateType, bool canonicalGGUF = false, bool restoreFp8 = false) {
         std::unique_ptr<DiskCachedExpert> gpu(new DiskCachedExpert);
+        gpu->splitGateUp = host.splitGateUp;
         gpu->restoreFp8 = restoreFp8 && host.gate->dataType == FP8_E4M3 && host.down->dataType == FP8_E4M3 &&
                           host.gate->blockM == 128 && host.down->blockM == 128 && host.gate->blockK > 0 && host.down->blockK > 0 &&
                           host.gate->dims[1] % 128 == 0 && host.down->dims[1] % 128 == 0;
         gpu->interleavedGate = !canonicalGGUF && gateType != MoeGateGeglu;
-        gpu->gate = DiskCudaWeight(*host.gate, !canonicalGGUF && gateType != MoeGateGeglu);
+        gpu->gate = DiskCudaWeight(*host.gate, !canonicalGGUF && gateType != MoeGateGeglu, host.upData);
         gpu->down = DiskCudaWeight(*host.down, false);
         if (!gpu->gate || !gpu->down) return nullptr;
         return gpu;
@@ -3347,6 +3632,8 @@ namespace fastllm {
              expert.down->dataType == DataType::NVFP4_BLOCK_32_E8M0 &&
              expert.gate->GetBytes() % 256 == 0);
         const size_t recordBytes = expert.gate->GetBytes() + expert.down->GetBytes();
+        if (combined && expert.gate->dataType == DATA_GGUF_FORMAT && GetMoeCpuCacheBytes())
+            expert.packedCuda = true;
         if (combined && recycled && recycled->device == device && recycled->cudaRecord &&
             recycled->gate->GetBytes() + recycled->down->GetBytes() == recordBytes) {
             expert.cudaRecord = recycled->cudaRecord;
@@ -3385,7 +3672,14 @@ namespace fastllm {
             weight->cudaDataBorrowed = combined;
             weight->cudaData = combined ? static_cast<uint8_t *>(expert.cudaRecord) + offset :
                 FastllmCudaDirectMalloc(weight->GetBytes());
-            FastllmCudaCopyFromHostToDevice(weight->cudaData, weight->cpuData, weight->GetBytes());
+            if (weight == expert.gate.get() && expert.upData) {
+                const size_t half = weight->GetBytes() / 2;
+                FastllmCudaCopyFromHostToDevice(weight->cudaData, weight->cpuData, half);
+                FastllmCudaCopyFromHostToDevice(static_cast<uint8_t *>(weight->cudaData) + half,
+                                                expert.upData, half);
+            } else {
+                FastllmCudaCopyFromHostToDevice(weight->cudaData, weight->cpuData, weight->GetBytes());
+            }
             weight->dataDevice = DataDevice::CUDA;
             weight->dataDeviceIds = {device};
             const auto &storage = weight == expert.gate.get() ? expert.gateStorage : expert.downStorage;
@@ -4730,7 +5024,8 @@ namespace fastllm {
                 auto inserted = pendingReads.emplace(id, std::future<std::unique_ptr<DiskCachedExpert>>{});
                 const bool parallelParts = nativeV41GGUF && tokens == 1;
                 inserted.first->second = cache.prefetch.Read(nextGate, nextDown,
-                    repackCpu(nextGate, nextDown), parallelParts ? 8 : prefetchDepth, parallelParts);
+                    repackCpu(nextGate, nextDown), parallelParts ? 12 : prefetchDepth,
+                    parallelParts, {}, routedV41GGUF);
                 queuedBytes += bytes;
             }
         };
@@ -4762,29 +5057,96 @@ namespace fastllm {
             // streamed reads complete, rather than rereading them at decode.
             // Keep the layer's byte allocation: a bulk scan must not evict
             // another layer's hot experts or churn the cache on every miss.
-            const bool replaceHostProfile = changedPrefillRoutes || ordinaryStream;
+            const bool firstChunk = !DiskLayerWindow::current || !DiskLayerWindow::current->used;
+            const bool replaceHostProfile = (changedPrefillRoutes || ordinaryStream) && firstChunk;
+            const DiskRouteHistory::Profile *similar = nullptr;
+            std::vector<float> priorProb;
+            if (nativeV41GGUF && GetMoeCpuCacheBytes() && firstChunk) {
+                auto &history = cache.entries.at(weights[2]).history;
+                if (!history) history = std::make_unique<DiskRouteHistory>();
+                std::vector<float> key(count);
+                for (int e = 1; e <= count; ++e) key[e - 1] = float(routes[e].size());
+                similar = history->Start(std::move(key), tokens, topk, priorProb);
+            }
+            std::vector<float> pHat(count + 1, 0.f);
+            if (nativeV41GGUF && firstChunk && tokens > 0) {
+                float simSum = 0.f;
+                if (similar) {
+                    for (int e = 1; e <= count; ++e) simSum += float(similar->hits[e - 1]);
+                }
+                const bool hasPrior = priorProb.size() == size_t(count);
+                for (int e = 1; e <= count; ++e) {
+                    const float curRate = float(routes[e].size()) / float(tokens);
+                    if (similar && simSum > 0.f) {
+                        const float simRate = float(similar->hits[e - 1]) * (float(topk) / simSum);
+                        pHat[e] = 0.80f * simRate + 0.20f * curRate;
+                    } else if (hasPrior) {
+                        constexpr float alpha = 24.f;
+                        pHat[e] = (float(routes[e].size()) + alpha * priorProb[e - 1]) /
+                                  (float(tokens) + alpha);
+                    } else {
+                        pHat[e] = curRate;
+                    }
+                }
+            }
+            // Decode learns a fresh working set after a significant prompt change.
+            // Decay stale counters, including experts absent from this prefill.
+            // Preserve 8-bit heat for CUDA admission stability while giving the
+            // CPU RAM heap 16x resolution calibrated to steady-state decode heat
+            // so <3.1% prompt experts are not truncated to zero across layers.
+            if (nativeV41GGUF && changedPrefillRoutes && firstChunk) {
+                const uint64_t epoch = cache.Epoch();
+                cache.RefreshHeap(-1);
+                for (int e = 1; e <= count; ++e) if (weights[2 * e]) {
+                    auto &entry = cache.entries.at(weights[2 * e]);
+                    entry.heat = (entry.Heat(epoch) >> 5) +
+                        unsigned(32ull * routes[e].size() / tokens);
+                    entry.cpuHeat = uint16_t(std::min(4095u, (entry.CpuHeat(epoch) >> 5) +
+                        unsigned(std::lround(2048.f * pHat[e]))));
+                    entry.epoch = epoch;
+                    if (entry.cpu) cache.FixHeap(entry.cpuHeapIndex, -1);
+                    for (const auto &gpu : entry.cuda) if (gpu.second)
+                        cache.FixHeap(cache.HeapIndex(entry, gpu.first), gpu.first);
+                }
+            }
             std::vector<bool> keepHost(count + 1, !replaceHostProfile);
             // An identical prompt distribution must not replace the working
             // set learned by its previous decode with the older prefill prior.
             if (replaceHostProfile) {
                 const uint64_t hostBudget = cache.CpuBudget(GetMoeCpuCacheBytes());
-                uint64_t layerBudget = hostBudget - std::min(hostBudget, cache.cpuBytes);
+                // Keep a prompt scan from occupying the entire cache with
+                // the first few layers while preserving cross-layer RAM
+                // capacity already earned by higher-entropy layers during decode.
+                const int layers = nativeV41GGUF ? std::max(1, GetMoeDeviceLayers()) : 1;
+                const uint64_t freeBytes = hostBudget - std::min(hostBudget, cache.cpuBytes);
+                uint64_t currentLayerBytes = 0;
                 std::vector<int> ranked;
                 for (int e = 1; e <= count; ++e) {
                     if (!weights[2 * e] || !weights[2 * e + 1]) continue;
                     auto &entry = cache.entries[weights[2 * e]];
-                    if (entry.cpu) layerBudget += entry.cpu->Bytes();
+                    if (entry.cpu) currentLayerBytes += entry.cpu->Bytes();
                     if (!cudaHit(entry) && (!routes[e].empty() || entry.cpu)) ranked.push_back(e);
                 }
+                uint64_t layerBudget = freeBytes + currentLayerBytes;
+                if (layers > 1) {
+                    const uint64_t fairShare = hostBudget / layers;
+                    const uint64_t layerCap = std::min(fairShare * 2, std::max(fairShare, currentLayerBytes));
+                    layerBudget = std::min(layerBudget, layerCap);
+                }
                 std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
-                    if (routes[a].size() != routes[b].size()) return routes[a].size() > routes[b].size();
+                    if (nativeV41GGUF) {
+                        if (pHat[a] != pHat[b]) return pHat[a] > pHat[b];
+                    } else if (routes[a].size() != routes[b].size()) {
+                        return routes[a].size() > routes[b].size();
+                    }
                     const auto &ea = cache.entries.at(weights[2 * a]), &eb = cache.entries.at(weights[2 * b]);
                     if (bool(ea.cpu) != bool(eb.cpu)) return bool(ea.cpu);
-                    return ea.Heat(cache.Epoch()) > eb.Heat(cache.Epoch());
+                    return ea.CpuHeat(cache.Epoch()) > eb.CpuHeat(cache.Epoch());
                 });
                 for (int e : ranked) {
-                    const uint64_t bytes = DiskGGUFAllocationBytes(weights[2 * e]->GetBytes()) +
-                        DiskGGUFAllocationBytes(weights[2 * e + 1]->GetBytes());
+                    const auto &gate = *weights[2 * e], &down = *weights[2 * e + 1];
+                    const uint64_t bytes = DiskGGUFHostAllocationBytes(gate, down,
+                        !ordinaryStream && DiskV41CanSplitGateUp(gate, down));
                     if (bytes <= layerBudget) { keepHost[e] = true; layerBudget -= bytes; }
                 }
                 for (int e = 1; e <= count; ++e) {
@@ -4808,35 +5170,73 @@ namespace fastllm {
                 auto &entry = cache.entries.at(weights[2 * e]);
                 const Data *original = weights[2 * e + part];
                 const Data *host = entry.cpu ? (part ? entry.cpu->down.get() : entry.cpu->gate.get()) : nullptr;
+                const uint8_t *hostUp = (entry.cpu && !part) ? entry.cpu->upData : nullptr;
+                auto *window = DiskLayerWindow::current;
+                const size_t slot = 2 * e + part;
+                const auto *saved = window && slot < window->parts.size() ? window->parts[slot] : nullptr;
+                // Cached records selected to stay in RAM need no second
+                // copy in the temporary layer window.
+                auto *save = window && !saved && !(host && keepHost[e])
+                    ? window->reserve(slot, original->GetBytes()) : nullptr;
                 if (!part) {
-                    if (host) cache.stats.cpuHits += routes[e].size();
+                    if (host || saved) cache.stats.cpuHits += routes[e].size();
                     else {
                         cache.stats.misses += routes[e].size();
                         for (const auto *w : {weights[2 * e], weights[2 * e + 1]})
                             if (!cache.ggufReadAhead.items.count(w))
                                 for (const auto &p : w->diskWeightParts) cache.stats.diskBytes += p.bytes;
-                        const uint64_t bytes = DiskGGUFAllocationBytes(weights[2 * e]->GetBytes()) +
-                            DiskGGUFAllocationBytes(weights[2 * e + 1]->GetBytes());
+                        const bool splitRetain = !ordinaryStream &&
+                            DiskV41CanSplitGateUp(*weights[2 * e], *weights[2 * e + 1]);
+                        const uint64_t bytes = DiskGGUFHostAllocationBytes(*weights[2 * e], *weights[2 * e + 1], splitRetain);
                         const uint64_t budget = cache.CpuBudget(GetMoeCpuCacheBytes());
                         if ((e == cudaCandidate || keepHost[e]) && bytes <= budget &&
                                 cache.cpuBytes + reservedHost <= budget - bytes) {
                             auto record = std::make_unique<DiskCachedExpert>();
-                            record->gate = AllocateDiskGGUFHost(*weights[2 * e], record->gateStorage);
-                            record->down = AllocateDiskGGUFHost(*weights[2 * e + 1], record->downStorage);
+                            if (splitRetain) {
+                                record->splitGateUp = true;
+                                record->gate = AllocateDiskGGUFHostSplit(*weights[2 * e], record->gateStorage,
+                                                                         record->upStorage, record->upData);
+                                record->down = AllocateDiskGGUFHost(*weights[2 * e + 1], record->downStorage, true);
+                            } else {
+                                record->gate = AllocateDiskGGUFHost(*weights[2 * e], record->gateStorage,
+                                                                    weights[2 * e]->diskWeightParts.size() == 1);
+                                record->down = AllocateDiskGGUFHost(*weights[2 * e + 1], record->downStorage,
+                                                                    weights[2 * e + 1]->diskWeightParts.size() == 1);
+                            }
                             reservedHost += record->Bytes();
                             retained[e] = std::move(record);
                         }
                     }
                 }
                 Data *keep = retained[e] ? (part ? retained[e]->down.get() : retained[e]->gate.get()) : nullptr;
+                uint8_t *keepUp = (retained[e] && !part) ? retained[e]->upData : nullptr;
                 auto ahead = cache.ggufReadAhead.items.find(original);
                 auto prefetched = ahead == cache.ggufReadAhead.items.end()
                     ? std::shared_future<const uint8_t *>() : ahead->second;
                 std::packaged_task<const uint8_t *()> job([=] {
                     const uint8_t *payload;
-                    if (host) { memcpy(storage, host->cpuData, original->GetBytes()); payload = storage; }
+                    const size_t totalBytes = original->GetBytes();
+                    if (host || saved) {
+                        if (host && hostUp) {
+                            const size_t half = totalBytes / 2;
+                            memcpy(storage, host->cpuData, half);
+                            memcpy(storage + half, hostUp, half);
+                        } else {
+                            memcpy(storage, host ? host->cpuData : saved, totalBytes);
+                        }
+                        payload = storage;
+                    }
                     else payload = prefetched.valid() ? prefetched.get() : ReadDiskGGUFPinned(*original, storage, capacity);
-                    if (keep) memcpy(keep->cpuData, payload, original->GetBytes());
+                    if (save) memcpy(save, payload, totalBytes);
+                    if (keep) {
+                        if (keepUp) {
+                            const size_t half = totalBytes / 2;
+                            memcpy(keep->cpuData, payload, half);
+                            memcpy(keepUp, payload + half, half);
+                        } else {
+                            memcpy(keep->cpuData, payload, totalBytes);
+                        }
+                    }
                     return payload;
                 });
                 auto ready = job.get_future();
@@ -4859,7 +5259,15 @@ namespace fastllm {
                     cache.AdmitCpu(cache.entries.at(weights[2 * e]), std::move(retained[e]));
                 }
             };
-            Data x, result;
+            Data x, temporary;
+            // Only the owned, separate GPU destination can receive a direct
+            // write. Other placements and aliases keep the staging path.
+            const bool direct = gpuPrefillOnly && &input != &output && !output.isFake &&
+                !output.cudaDataBorrowed && !output.multiDeviceData && !output.cpuData &&
+                (!output.cudaData || (output.cudaData != input.cudaData &&
+                output.dataDevice == CUDA && output.dataType == input.dataType &&
+                output.dataDeviceIds == input.dataDeviceIds));
+            Data &result = direct ? output : temporary;
             if (input.cudaData && (!ordinaryStream || input.dataDevice == CUDA)) {
                 x.dataType = input.dataType; x.Resize(input.dims);
                 x.cudaData = input.cudaData; x.cudaDataBorrowed = true;
@@ -4915,7 +5323,9 @@ namespace fastllm {
                         cache.AdmitCpu(entry, std::move(promotion));
                     }
                 }
-                if (gpuPrefillOnly) output.CopyFrom(result);
+                if (gpuPrefillOnly) {
+                    if (!direct) output.CopyFrom(result);
+                }
                 else {
                     result.ToDevice(CPU); output.Allocate(false);
                     memcpy(output.cpuData, result.cpuData, result.GetBytes());
@@ -5067,7 +5477,7 @@ namespace fastllm {
             uint64_t bytes = 0;
             for (int e = 1; e <= count; ++e) if (!routes[e].empty()) {
                 auto &entry = cache.entries.at(weights[2 * e]);
-                if (cudaHit(entry) || !entry.cpu) continue;
+                if (cudaHit(entry) || !entry.cpu || entry.cpu->upData) continue;
                 // A startup-preloaded expert may not have reached the normal
                 // per-expert loop yet. Its bytes must stay canonical for CUDA.
                 entry.cpu->gate->disableGGUFRepack = entry.cpu->down->disableGGUFRepack = true;
@@ -5127,6 +5537,7 @@ namespace fastllm {
             // Store per-expert results; reduction below keeps expert-ID order.
             while (!waiting.empty()) {
                 std::vector<Data *> table{nullptr, nullptr};
+                std::vector<const uint8_t *> upPtrs;
                 std::vector<int32_t> ids;
                 std::vector<float> scales;
                 std::vector<int> selected, remaining;
@@ -5153,6 +5564,7 @@ namespace fastllm {
                     }
                     selected.push_back(e);
                     table.push_back(host->gate.get()); table.push_back(host->down.get());
+                    upPtrs.push_back(host->upData);
                 }
                 prefetch(1);
                 if (!selected.empty()) {
@@ -5160,9 +5572,9 @@ namespace fastllm {
                     auto *destination = reinterpret_cast<float *>(cpuBatchOutput.cpuData) + size_t(outputOffset) * hidden;
                     const bool computed = tokens == 1 ?
                         HostMoeCanonicalV41Decode(x.data(), destination, table.data(), table.size(),
-                            ids.data(), scales.data(), ids.size(), limit) :
+                            ids.data(), scales.data(), ids.size(), limit, upPtrs.data()) :
                         HostMoeCanonicalV41Batch(x.data(), destination, ids.size(), table.data(), table.size(),
-                            ids.data(), scales.data(), limit);
+                            ids.data(), scales.data(), limit, 1, nullptr, false, upPtrs.data());
                     if (computed) {
                         uint64_t bytes = 0;
                         for (size_t i = 2; i < table.size(); ++i) bytes += table[i]->GetBytes();
@@ -5289,7 +5701,7 @@ namespace fastllm {
                     else if (pending != pendingReads.end()) {
                         loaded = pending->second.get();
                         pendingReads.erase(pending);
-                    } else loaded = ReadDiskExpert(gate, down, repackCpu(gate, down));
+                    } else loaded = ReadDiskExpert(gate, down, repackCpu(gate, down), routedV41GGUF);
                     host = loaded.get();
                     for (const Data *weight : {gate, down})
                         for (const auto &part : weight->diskWeightParts) cache.stats.diskBytes += part.bytes;
@@ -5360,6 +5772,11 @@ namespace fastllm {
             queuedResident = v41Queued[expert] ||
                 (expert > 0 && gpu && gpu != transientGpu.get() && residentDevices.count(gpu->device));
 #endif
+            std::unique_ptr<Data> contiguousGate;
+            if (!cpuBatched && !queuedResident && !gpu && host && host->upData) {
+                contiguousGate = CopyContiguousDiskGate(*host);
+                activeGate = contiguousGate.get();
+            }
             for (size_t first = 0; !cpuBatched && !queuedResident && first < tasks.size(); first += 256) {
                 int batch = std::min<size_t>(256, tasks.size() - first);
 #if defined(USE_CUDA) && !defined(USE_ROCM)

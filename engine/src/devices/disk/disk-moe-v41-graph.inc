@@ -153,6 +153,7 @@ struct DiskMoeV41Graph::Impl {
                 ++reads;
             }
             std::vector<Data *> table{nullptr, nullptr};
+            std::vector<const uint8_t *> upPtrs;
             std::vector<int32_t> ids;
             std::vector<float> scores, input;
             std::vector<int> destinations, selected;
@@ -171,6 +172,7 @@ struct DiskMoeV41Graph::Impl {
                 const int local = table.size() / 2 - 1;
                 table.push_back(host->gate.get());
                 table.push_back(host->down.get());
+                upPtrs.push_back(host->upData);
                 selected.push_back(i);
                 for (int r : w.routes) {
                     ids.push_back(local);
@@ -194,9 +196,10 @@ struct DiskMoeV41Graph::Impl {
                 native ||
                 (l.rows == 1
                      ? HostMoeCanonicalV41Decode(input.data(), output.data(), table.data(), table.size(),
-                                                 ids.data(), scores.data(), ids.size(), l.limit)
+                                                 ids.data(), scores.data(), ids.size(), l.limit, upPtrs.data())
                      : HostMoeCanonicalV41Batch(input.data(), output.data(), ids.size(), table.data(),
-                                                table.size(), ids.data(), scores.data(), l.limit));
+                                                table.size(), ids.data(), scores.data(), l.limit,
+                                                1, nullptr, false, upPtrs.data()));
             AssertInFastLLM(ok, "Disk graph canonical V4.1 CPU computation rejected");
             for (size_t i = 0; i < destinations.size(); ++i)
                 memcpy(request.output + size_t(destinations[i]) * l.hidden, output.data() + i * l.hidden,
