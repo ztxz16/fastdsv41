@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "fasthub_v1.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -21,7 +22,7 @@ namespace {
 struct Socket {
     int fd;
     ~Socket(){ if(fd>=0) close(fd); }
-    void sendAll(const std::string& s) const {
+    void sendAll(std::string_view s) const {
         for(size_t i=0;i<s.size();) {
             auto n=send(fd,s.data()+i,s.size()-i,MSG_NOSIGNAL);
             if(n<0 && errno==EINTR) continue;
@@ -82,7 +83,11 @@ std::string readRequest(const Socket& s,std::string& target) {
     while(data.size()-end<length) receive();
     return data.substr(end,length);
 }
-void handle(Runtime& rt,Socket& s) {
+struct Telemetry {
+    fhv1::Meter meter;
+    const dsv41::Stats baseline=dsv41::snapshot();
+};
+void handle(Runtime& rt,Socket& s,Telemetry& telemetry) {
     bool stream=false;
     try {
         std::string target;
@@ -90,6 +95,42 @@ void handle(Runtime& rt,Socket& s) {
         if(target=="GET /health") { s.reply("200 OK",Obj{{"status","ok"}}); return; }
         if(target=="GET /v1/models") {
             s.reply("200 OK",Obj{{"object","list"},{"data",List{Obj{{"id",model},{"object","model"},{"owned_by","local"}}}}});
+            return;
+        }
+        bool caps=target=="GET /v1/capabilities";
+        if(caps || target=="GET /metrics") {
+            const auto& o=rt.o;
+            fhv1::Profile profile{"fastdsv41",model,o.context,o.batch,o.history,true,false,false,
+                                  o.dspark?"dspark":"none"};
+            fhv1::Sample sample;
+            if(!caps) {
+                const auto stats=dsv41::snapshot();
+                sample.capacity=int64_t(o.context)*o.batch;
+                // The scheduler publishes completed prefill chunks and emitted
+                // tokens under dictLocker. The newest token is the next input.
+                // Never touch a live KV tensor or wait for the forward lock.
+                {
+                    std::unique_lock<std::mutex> guard(rt.model->dictLocker,std::try_to_lock);
+                    if(guard.owns_lock()) {
+                        sample.active=0;
+                        for(const auto& entry:rt.model->responseContextDict.dicts) {
+                            const auto* c=entry.second;
+                            if(!c || c->isEnding || c->isAbort) continue;
+                            sample.active+=c->NeedsPrefill() ? c->cacheLen+c->prefillOffset
+                                                            : c->inputTokens+c->curTokens-1;
+                        }
+                    }
+                }
+                sample.proposed=stats.draft-telemetry.baseline.draft;
+                sample.accepted=stats.accepted-telemetry.baseline.accepted;
+            }
+            fhv1::Json json;
+            const auto payload=json.render(profile,telemetry.meter,caps,sample);
+            if(payload.empty()) s.reply("500 Internal Server Error",Obj{});
+            else {
+                s.sendAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+                s.sendAll(payload);
+            }
             return;
         }
         bool chat=target=="POST /v1/chat/completions";
@@ -110,6 +151,11 @@ void handle(Runtime& rt,Socket& s) {
         auto q=rt.request(obj);
         if(target=="POST /tokenize") {
             s.reply("200 OK",Obj{{"ids",List(q.ids.begin(),q.ids.end())}});return;
+        }
+        fhv1::Run run(telemetry.meter,rt.o.batch);
+        if(!run.pending) {
+            s.reply("503 Service Unavailable",Obj{{"error",Obj{{"message","busy"}}}});
+            return;
         }
         auto id="cmpl-"+std::to_string(nextId++);
         auto created=double(time(nullptr));
@@ -159,6 +205,12 @@ void handle(Runtime& rt,Socket& s) {
             };
         }
         auto result=rt.generate(q,emit);
+        if(!result.ids.empty()) {
+            auto first=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(result.first));
+            auto elapsed=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(result.elapsed));
+            run.timing.first=run.timing.start+first;
+            run.timing.last=run.timing.start+elapsed;
+        }
         std::string text=emit?takeUtf8(pending,true):std::move(result.text),thought;
         if(reasoning) {
             thought=reasoningEnd.push(text,true);
@@ -167,6 +219,7 @@ void handle(Runtime& rt,Socket& s) {
         auto calls=tools?parseCalls(text,id):List{};
         const char *finish=!calls.empty()?"tool_calls":
             !result.stopped && result.ids.size()==size_t(q.gen.output_token_limit)?"length":"stop";
+        run.finish(q.ids.size(),result.cached,result.ids.size());
         auto reply=envelope(text,finish,stream,first,thought,std::move(calls));
         if(!stream || json["stream_options"]["include_usage"].bool_value())
             reply["usage"]=Obj{{"prompt_tokens",int(q.ids.size())},{"completion_tokens",int(result.ids.size())},
@@ -187,6 +240,7 @@ void serve(Runtime& rt) {
     addr.sin_family=AF_INET;addr.sin_port=htons(rt.o.port);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     if(listener.fd<0 || bind(listener.fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr)))
         throw std::runtime_error("cannot bind loopback");
+    Telemetry telemetry;
     auto worker=[&]{
         for(;;){
             Socket conn{accept4(listener.fd,nullptr,nullptr,SOCK_CLOEXEC)};
@@ -194,7 +248,7 @@ void serve(Runtime& rt) {
             timeval timeout{30,0};
             setsockopt(conn.fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
             setsockopt(conn.fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-            try { handle(rt,conn); } catch(...) { /* client went away */ }
+            try { handle(rt,conn,telemetry); } catch(...) { /* client went away */ }
         }
     };
     // Start and park HTTP threads before sealing. Do not expose the listener
@@ -203,9 +257,9 @@ void serve(Runtime& rt) {
     std::condition_variable gate;
     bool start=false,stop=false;
     std::vector<std::thread> workers;
-    workers.reserve(rt.o.batch-1);
+    workers.reserve(rt.o.batch);
     try {
-        for(int i=1;i<rt.o.batch;++i) workers.emplace_back([&]{
+        for(int i=0;i<rt.o.batch;++i) workers.emplace_back([&]{
             std::unique_lock<std::mutex> lock(mutex);
             gate.wait(lock,[&]{return start || stop;});
             if(stop)return;

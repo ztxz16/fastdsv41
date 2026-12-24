@@ -86,6 +86,7 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
   -d '{"model":"fastdsv41","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
+- FastHub Engine API v1 提供 `GET /v1/capabilities` 查询当前实例、协议、上下文与并发上限。`GET /metrics` 返回 Metrics v1 JSON，包括活跃请求、累计用量、逻辑 KV、推测解码与最近一次耗时。按 `instance` 区分重启，未采集字段为 `null`。DSpark 计数扣除热身。逻辑 KV 读取已提交的调度进度，调度锁忙时为空。
 - 只监听回环地址，不带认证与 TLS。HTTP/1.1，单次连接一个请求，POST 用 Content-Length，正文不超过 8 MiB。不支持 chunked 请求体。另有 `GET /v1/models`、`POST /tokenize` 和 `POST /v1/completions`（prompt 为原文或 token 数组）。一个进程只加载一个模型。
 - 常用参数：`max_tokens` / `max_completion_tokens`、`min_tokens`、`temperature`、`top_p`、`top_k`、`repetition_penalty`、`last_n`、`stop_token_ids`、`stop`。默认贪心。正的 `frequency_penalty` 按原 V4.1 适配器作为乘法重复惩罚的别名，零不启用，并非 OpenAI 的加法惩罚。不支持非零 presence_penalty。字符串停止按解码字节跨批匹配；用量和 ids 计最后一次已取出的整批（可包含停止串及其后本批 token），返回文本不含停止串。
 - 消息支持 system / user / assistant / tool、文本块、`thinking`、`enable_thinking`、`reasoning_effort`（none/low/high/max 或 1–100）、`chat_template_kwargs.enable_thinking`。思考内容在聊天 API 单列为 `reasoning_content`；CLI 保留完整解码文本。

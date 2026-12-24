@@ -73,7 +73,10 @@ int openCold(const std::string &path, int fd, const struct stat &st,
 #endif
 }
 Stats snapshot() {
-    return {rounds.load(), draft.load(), hits.load(), steps.load(), targetNs.load(), draftNs.load()};
+    // record() publishes draft before hits. Read in reverse order so a
+    // concurrent verifier cannot report more accepted than proposed.
+    const auto accepted = hits.load();
+    return {rounds.load(), draft.load(), accepted, steps.load(), targetNs.load(), draftNs.load()};
 }
 void recordStep(uint64_t target, uint64_t proposal) {
     targetNs += target;
