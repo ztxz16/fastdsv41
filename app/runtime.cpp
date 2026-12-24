@@ -1,3 +1,4 @@
+#include "dsv41_graph_stats.h"
 #include "runtime.h"
 #include "deepseekv41.h"
 #include "kvmem.h"
@@ -12,6 +13,13 @@ namespace ds {
 using namespace fastllm;
 Runtime::Runtime(Options options): o(std::move(options)) {
     const auto start = Clock::now();
+    const bool tightDisk = o.ssdCache && dsv41::deviceHeadroom() <= (12ull << 30);
+    if (tightDisk && o.chunk > 1024) {
+        // Mixed prompt sizes fragment a tight, sealed workspace. Bound the
+        // attention tile before sizing KVMem; routed MoE still batches tiles.
+        fprintf(stderr,"SSD: limiting attention chunk to 1024 for low VRAM\n");
+        o.chunk=1024;
+    }
     dsv41::configureLoad(o);
     if (setenv("FASTLLM_CUDA_TRITON", "0", 1)) throw std::runtime_error("FASTLLM_CUDA_TRITON");
     SetCudaGraph(o.graph);
@@ -29,9 +37,12 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     SetDeviceMap(devices);
     SetMoeDeviceMap(devices);
     if (!o.gpu) {
-        SetLayeredMoeDeviceMap({{"host",1}});
+        SetLayeredMoeDeviceMap({{o.ssdCache ? "disk" : "host",1}});
+        SetMoeCpuCacheBytes(uint64_t(o.ssdCache)<<30);
         SetMoeDeviceLayers(o.layers);
-        SetMoeCudaCacheBytes(uint64_t(o.cache)<<30);
+        // Reserve room for transient activations and the verification graphs.
+        const uint64_t diskCache = tightDisk ? 192ull << 20 : 384ull << 20;
+        SetMoeCudaCacheBytes(o.ssdCache && !o.cacheExplicit ? diskCache : uint64_t(o.cache) << 30);
         for(size_t i=0;i<o.perRank.size();++i)
             SetMoeCudaCacheDeviceBytes(int(i),uint64_t(o.perRank[i])<<30);
     }
@@ -216,6 +227,9 @@ Result Runtime::generate(const Request& q, Stream stream) {
     Result r;
     r.ids.reserve(q.gen.output_token_limit);
     auto before=dsv41::snapshot();
+    auto cpu0=dsv41::graphCpuHits.load(), gpu0=dsv41::graphGpuHits.load();
+    auto misses0=dsv41::graphMisses.load(), promotions0=dsv41::graphPromotions.load();
+    auto decode0=dsv41::decodeGraphs.load(), verify0=dsv41::verifyGraphs.load(), draft0=dsv41::draftGraphs.load();
     StopFilter filter{q.stops};
     const bool match=!filter.stops.empty();
     int buf[64], stats[3]{};
@@ -252,6 +266,13 @@ Result Runtime::generate(const Request& q, Stream stream) {
     }
     r.cached=std::max(0,stats[0]);
     auto after=dsv41::snapshot();
+    r.graphCpuHits=dsv41::graphCpuHits.load()-cpu0;
+    r.graphGpuHits=dsv41::graphGpuHits.load()-gpu0;
+    r.graphMisses=dsv41::graphMisses.load()-misses0;
+    r.graphPromotions=dsv41::graphPromotions.load()-promotions0;
+    r.decodeGraphs=dsv41::decodeGraphs.load()-decode0;
+    r.verifyGraphs=dsv41::verifyGraphs.load()-verify0;
+    r.draftGraphs=dsv41::draftGraphs.load()-draft0;
     r.stats={after.rounds-before.rounds,after.draft-before.draft,after.accepted-before.accepted,
              after.steps-before.steps,after.targetNs-before.targetNs,after.draftNs-before.draftNs};
     if(q.timings) {
@@ -278,6 +299,9 @@ Json Result::report(const Request& q) const {
         {"ttft",first},{"prefill",first>0?(q.ids.size()-double(cached))/first:0},
         {"decode_s",seconds},{"tps",seconds>0?(n-1)/seconds:0},
         {"stopped",stopped},{"verify",double(stats.rounds)},{"accepted",double(stats.accepted)},{"draft",double(stats.draft)},
+        {"graph_cpu_hits",double(graphCpuHits)},{"graph_gpu_hits",double(graphGpuHits)},
+        {"graph_misses",double(graphMisses)},{"graph_promotions",double(graphPromotions)},
+        {"decode_graphs",double(decodeGraphs)},{"verify_graphs",double(verifyGraphs)},{"draft_graphs",double(draftGraphs)},
         {"rounds",double(stats.steps)},{"round_ms",scale*(stats.targetNs+stats.draftNs)},
         {"wall_round_ms",stats.steps?1000*seconds/stats.steps:0},
         {"target_ms",scale*stats.targetNs},{"draft_ms",scale*stats.draftNs},{"text",text},{"ids",Json::array(ids.begin(),ids.end())}};

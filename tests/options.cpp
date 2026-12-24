@@ -12,6 +12,23 @@ int main() {
     auto defaults = parse({"run", "model"});
     assert(defaults.loadThreads == 12 && defaults.dspark == 5 && !defaults.confidence);
     assert(defaults.exchangeLimit == INT_MAX && defaults.fast && !defaults.mapEngram);
+    auto disk = parse({"run", "model.gguf", "--ssd-cache", "30"});
+    assert(disk.ssdCache == 30 && !disk.cacheExplicit);
+    assert(disk.hostMB == 8704 && disk.deviceMB == 640 && disk.engram == "disk");
+    auto tuned = parse({"run", "model.gguf", "--host-mb", "4608", "--ssd-cache", "12",
+                        "--device-mb", "768", "--engram", "mmap"});
+    assert(tuned.hostMB == 4608 && tuned.deviceMB == 768 && tuned.mapEngram);
+    assert(parse({"run", "model.gguf", "--cache", "0", "--ssd-cache", "30"}).cacheExplicit);
+    for (const auto &args : std::vector<std::vector<std::string>>{
+             {"--gpu"}, {"--layers", "20"}, {"--batch", "2"}, {"--tp", "2"},
+             {"--pp", "2"}, {"--ssd-cache", "0"}}) {
+        std::vector<std::string> params{"run", "model.gguf", "--ssd-cache", "30"};
+        params.insert(params.end(), args.begin(), args.end());
+        try { parse(params); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
+    try { parse({"run", "model", "--ssd-cache", "30"}); assert(false); }
+    catch (const std::invalid_argument &) {}
     auto tp = parse({"run", "model", "--tp", "2", "--cache", "34,38", "--confidence", "0",
                      "--exchange", "32", "--engram", "mmap", "--load-threads", "48"});
     assert(tp.mapEngram && tp.engram == "cpu" && tp.perRank.size() == 2);

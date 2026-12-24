@@ -2821,6 +2821,7 @@ bool DeepSeekV41Model::TryFullDecodeGraph(ForwardWorkspace &f, bool inputsPrepar
             return !local || local->batch == v41DsparkTokens + 1;
         }))
         v41DpVerifyCapacity = std::max(v41DpVerifyCapacity, int(g->padding.size()));
+    (g->verifying ? dsv41::verifyGraphs : dsv41::decodeGraphs).fetch_add(1, std::memory_order_relaxed);
     ++g->replays;
     if (V41DecodeCudaGraphVerbose() && g->replays <= 2)
         fprintf(stderr, "[Fastllm] DeepSeek-V4.1 full graph replay: batch=%d attention_dp=%d ranks=%zu\n",

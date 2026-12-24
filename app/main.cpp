@@ -12,7 +12,8 @@ Options parse(int argc,char** argv) {
     Options o;
     if (argc<2 || std::string(argv[1])=="--help") {
         puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N] [--gpu --ep N --dp N]\n"
-             "  --threads N --cache GiB[,GiB...] --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N --kvmem N\n"
+             "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N --kvmem N\n"
+             "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
              "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill\n"
@@ -20,6 +21,7 @@ Options parse(int argc,char** argv) {
         exit(0);
     }
     std::string policy="auto", exchange="auto";
+    bool hostSet=false, deviceSet=false, engramSet=false;
     o.path=argv[1];
     for(int i=2;i<argc;i++){
         std::string key=argv[i];
@@ -43,7 +45,9 @@ Options parse(int argc,char** argv) {
         else if(key=="--layers") o.layers=number(0,40);
         else if(key=="--threads") o.threads=number(1,1024);
         else if(key=="--load-threads") o.loadThreads=number(1,64);
+        else if(key=="--ssd-cache") o.ssdCache=number(1,512);
         else if(key=="--cache") {
+            o.cacheExplicit=true;
             const auto x=arg();
             size_t start=0;
             o.perRank.clear();
@@ -62,8 +66,8 @@ Options parse(int argc,char** argv) {
         }
         else if(key=="--context") o.context=number(128,4194304);
         else if(key=="--kvmem") o.resident=number(0,4194304);
-        else if(key=="--host-mb") o.hostMB=number(64,262144);
-        else if(key=="--device-mb") o.deviceMB=number(64,131072);
+        else if(key=="--host-mb") { o.hostMB=number(64,262144); hostSet=true; }
+        else if(key=="--device-mb") { o.deviceMB=number(64,131072); deviceSet=true; }
         else if(key=="--chunk") o.chunk=number();
         else if(key=="--dspark") o.dspark=number(0,7);
         else if(key=="--confidence") policy=arg();
@@ -84,12 +88,20 @@ Options parse(int argc,char** argv) {
         else if(key=="--no-graph") o.graph=false;
         else if(key=="--no-fast-prefill") o.fast=false;
         else if(key=="--kv") o.kv=arg();
-        else if(key=="--engram") o.engram=arg();
+        else if(key=="--engram") { o.engram=arg(); engramSet=true; }
         else if(key=="--exchange") exchange=arg();
         else if(key=="--base") o.base=arg();
         else if(key=="--projector") o.projector=arg();
         else if(key=="--draft") o.draft=arg();
         else throw std::invalid_argument("unknown option "+key);
+    }
+    if (o.ssdCache && (o.path.find(".gguf")==std::string::npos || o.gpu || o.tp!=1 ||
+                       o.pp!=1 || o.batch!=1 || o.layers!=40))
+        throw std::invalid_argument("--ssd-cache requires single-card hybrid GGUF, batch 1, all 40 layers");
+    if (o.ssdCache) {
+        if (!hostSet) o.hostMB=8704;
+        if (!deviceSet) o.deviceMB=640;
+        if (!engramSet) o.engram="disk";
     }
     if(!o.perRank.empty() && (o.gpu || o.perRank.size()!=size_t(std::max(o.tp,o.pp))))
         throw std::invalid_argument("pass one --cache budget or one per hybrid CUDA device");

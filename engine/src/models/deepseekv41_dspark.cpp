@@ -1,3 +1,4 @@
+#include "dsv41_graph_stats.h"
 #include "dsv41_io.h"
 //
 // DeepSeek-V4.1 的 DSpark 投机解码。
@@ -422,6 +423,7 @@ namespace fastllm {
                     AssertInFastLLM(state.diskExperts ? state.diskExperts->Launch(replay) : replay(),
                                     "DeepSeekV41 DSpark graph launch failed.");
                 }
+                dsv41::draftGraphs.fetch_add(1, std::memory_order_relaxed);
                 FastllmCudaSetDevice(root);
             };
             if (!state.execs.empty()) { launch(); return true; }

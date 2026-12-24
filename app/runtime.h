@@ -18,6 +18,8 @@ struct Options : dsv41::LoadOptions {
     std::string capture, base, draft, projector;
     int tp=1, pp=1, dp=1, threads=96, cache=36, layers=40, batch=1, chunk=4096;
     int context=98304, resident=0, limit=256, repeat=1, port=0, vocab=129280;
+    int ssdCache=0;
+    bool cacheExplicit=false;
     int hostMB=4096, deviceMB=3072;
     bool history=false, graph=true, think=false, raw=false;
     double temp=0, topP=1, penalty=1;
@@ -44,6 +46,8 @@ struct Result {
     int cached=0;
     bool stopped=false;
     dsv41::Stats stats{};
+    uint64_t graphCpuHits=0, graphGpuHits=0, graphMisses=0, graphPromotions=0;
+    uint64_t decodeGraphs=0, verifyGraphs=0, draftGraphs=0;
     std::vector<dsv41::StepTime> timings;
     Json report(const Request &q) const;
 };

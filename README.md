@@ -100,6 +100,7 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 |`--gpu --tp N --ep N --dp N`|GPU 专家，DP 需要全组 EP 且不与 KVMem 组合。DP 不是请求并发数|
 |`--threads 96 --load-threads 12`|主机推理线程数、HF 权重加载并发（默认混推 12，全 GPU 24）。主机分片自动选择|
 |`--cache 36 --layers 40`|混推每卡专家 GiB 预算和混推层数；可按设备传 `--cache 36,36`。完整草稿在其所在卡预算内扣除|
+|`--ssd-cache N`|单卡 GGUF 混推（batch 1、40 层）：以 N GiB 主存缓存磁盘专家，不是进程总内存上限。默认 `--engram disk --host-mb 8704 --device-mb 640`。不指定 `--cache` 时 GPU 专家缓存为 384 MiB；启动时可用显存 ≤12 GiB 时降至 192 MiB，注意力分块至多 1024 行。|
 |`--exchange auto`|Block32 混推单请求：off 保留主存副本；auto 为主模型保留动态替换空间；正整数限制每卡每组独占槽数。以日志中的 released 为准，非启动峰值|
 |`--engram cpu`|默认 CPU 常驻；Linux 可用 mmap 加速迭代，另有 disk / cuda 接口|
 |`--kv fp4 --kvmem 4096`|KV 精度另有 fp8/bf16；驻留 token 数为 0 时关闭 KVMem，非零时分层存储|

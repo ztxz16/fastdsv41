@@ -1,4 +1,5 @@
 #include "dsv41_memory.h"
+#include "fastllm.h"
 #include "dsv41_io.h"
 #include "cudaworkspace.h"
 #include <cuda_runtime_api.h>
@@ -181,6 +182,12 @@ void *mappedHost(size_t bytes) {
     void *p=nullptr;
     return cudaHostAlloc(&p,bytes,cudaHostAllocMapped|cudaHostAllocPortable)==cudaSuccess ? p : nullptr;
 }
+size_t deviceHeadroom() {
+    size_t available=0, total=0;
+    if (cudaMemGetInfo(&available,&total)!=cudaSuccess)
+        throw std::runtime_error("cannot query CUDA workspace");
+    return available;
+}
 void reserveDevice(int rank,size_t bytes) {
     if (!rank) {
         pools=transfers.capacity?8:1;
@@ -194,9 +201,14 @@ void reserveDevice(int rank,size_t bytes) {
     // into the splittable serving arena. A later shape must be able to reuse
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
-    if (transfers.compactSlack || transfers.capacity) {
+    const bool disk = fastllm::GetMoeCpuCacheBytes() != 0;
+    if (disk || transfers.compactSlack || transfers.capacity) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
-        if (transfers.compactSlack) {
+        if (disk) {
+            // Disk MoE uses variable-size streamed groups and long-prefix
+            // index buffers. Recycle warmup scratch into one splittable arena.
+            bytes = std::max(bytes, recovered);
+        } else if (transfers.compactSlack) {
             // Repack idle allocations into the serving arena instead of
             // carrying both a fragmented cache and a second full reserve.
             // A ragged prompt can span two additional activation buffers
@@ -206,8 +218,12 @@ void reserveDevice(int rank,size_t bytes) {
             bytes += recovered;
         }
     }
-    size_t available=0,total=0;
-    if(cudaMemGetInfo(&available,&total)!=cudaSuccess || available<bytes)
+    const auto available=deviceHeadroom();
+    if (disk && available > (96ull<<20)) {
+        const size_t streamed = std::min(available - size_t(96ull<<20), size_t(3ull<<30));
+        bytes = std::max(bytes, streamed);
+    }
+    if(available<bytes)
         throw std::runtime_error("insufficient workspace; reduce --cache or --device-mb");
     // Process lifetime, like the global CUDA allocator and persistent graphs.
     static std::unique_ptr<fastllm::CudaMemoryReservation> pools[8];

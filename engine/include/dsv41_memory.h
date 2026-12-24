@@ -18,5 +18,6 @@ void reserveTransfers(size_t outputBytes,int ranks);
 // Mapped mailboxes for graph construction. Uses the pre-reserved mapped
 // host arena on graph rebuild after seal. Release via FastllmCudaHostFree.
 void *mappedHost(size_t bytes);
+size_t deviceHeadroom();
 void reserveDevice(int rank, size_t bytes);
 }

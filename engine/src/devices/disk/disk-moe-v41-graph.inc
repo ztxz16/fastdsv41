@@ -1,6 +1,7 @@
 // A graph leases resident records for its PP stage or TP cache owners. CPU
 // misses may read/compute beside GPU hits, but submit CUDA only after retirement.
 #include "devices/cuda/fastllm-cuda-disk-v41-graph.h"
+#include "dsv41_graph_stats.h"
 #ifdef USE_CUDA
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -229,6 +230,7 @@ struct DiskMoeV41Graph::Impl {
             std::unique_lock<std::mutex> lease;
             try {
                 lease = cache.Lock();
+                const auto before = cache.stats;
                 for (auto &l : layers) {
                     const int device = l.device;
                     FastllmCudaSetDevice(device);
@@ -315,6 +317,10 @@ struct DiskMoeV41Graph::Impl {
                         }
                 }
                 cache.ReclaimCpu();
+                dsv41::graphCpuHits += cache.stats.cpuHits - before.cpuHits;
+                dsv41::graphGpuHits += cache.stats.cudaHits - before.cudaHits;
+                dsv41::graphMisses += cache.stats.misses - before.misses;
+                dsv41::graphPromotions += cache.stats.uploads - before.uploads;
             } catch (...) {
                 if (!error)
                     error = std::current_exception();
