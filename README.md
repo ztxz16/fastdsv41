@@ -1,40 +1,40 @@
 # fastdsv41
 
-DeepSeek-V4.1 Flash 1214 专用推理项目，Linux x86-64 + glibc + SM120。**这是可运行的首版，不是完整的 FastLLM 替代品。** 部署和编译不需要 FastLLM、Python、Triton 服务或模型仓库的 Python 文件。代码基于已调优的 FastLLM 后端，保留原算子和归属声明，不是全新重写。
+DeepSeek-V4.1 Flash 1214 专用推理引擎，面向 Linux x86-64、glibc 和 NVIDIA GPU。编译和部署均不依赖 FastLLM 安装、Python、Triton 或模型仓库中的 Python 文件。
 
+- [算子与内存设计](DESIGN.md) · [代码来源与变更说明](engine-changes.txt)
 - 主程序 `fastdsv41` 和同目录下的 `engine/libdsv41_engine.so` 一起使用。指定一个 HF 模型目录，不需要配置模型名。模型工厂只认 `deepseek_v41` / `deepseek_v41_text`。
-- 示例中的显存和线程数需要按设备资源调整。
+- 原始权重约 510 GB。混推时主存可能驻留数百 GiB 权重，请为工作区、KV 缓存和其他进程预留空间。
 
-## 公共运行时与验收
+## 公共运行时
 
-构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+
+本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 
 用 `--threads` 限制 CPU 线程数。引擎只按系统许可的 CPU 和内存节点自动选取布局。`--engram cpu` 选择存储介质，和主机专家的绑定策略相互独立。
 
-[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+支持的模型、架构和功能范围见 [acceptance.json](acceptance.json)。
 
-## 1. 编译与测试
+## 1. 编译
 
-需要 CMake ≥3.25、Ninja、GCC、CUDA 13（实测 13.5，包括 nvcc、cuBLAS、CUDA 驱动开发库）和 NCCL 开发包。不再依赖 libnuma。完整推理服务仅支持 glibc，实测 Ubuntu 24.04 / glibc 2.39；不要与第三方堆替换器混用。使用本机 CPU 指令集，实测 AMD EPYC，含 AVX512 BF16。默认构建指定 SM120f/120a，不能把二进制直接用于 SM90、SM100 或 SM103。Windows 可编译和运行主机模块测试，不能构建完整服务。
+需要 CMake 3.25 或更高版本、Ninja、GCC、CUDA 13（含 nvcc、cuBLAS 和驱动开发库）及 NCCL 开发包。完整推理服务依赖 glibc，不能与第三方堆替换器混用。请在目标机器上构建，CPU 算子使用本机指令集。Windows 仅支持主机模块。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 ninja -C build -j 27
-ctest --test-dir build --output-on-failure
-ninja -C build panel_report
 build/fastdsv41 --help
 ```
 
-默认只构建 SM120。要额外编译旧卡单卡 GGUF 混推路径，可在上面的 CMake 命令中加 `'-DDSV41_EXTRA_CUDA_ARCHITECTURES=75;80;86;89'`，也可只选一项（如 `-DDSV41_EXTRA_CUDA_ARCHITECTURES=86`）。通用 CUDA 单元为所选架构生成原生机器码，Blackwell 专用算子仍只为 SM120 编译。旧卡目前仅在 SM120 上以 IQ1_M 模拟分派和核函数分支，未做旧卡真机验收；SM120 专用测试也不适用于旧卡。
+默认只构建 SM120。要额外编译旧卡单卡 GGUF 混推路径，可在上面的 CMake 命令中加 `'-DDSV41_EXTRA_CUDA_ARCHITECTURES=75;80;86;89'`，也可只选一项（如 `-DDSV41_EXTRA_CUDA_ARCHITECTURES=86`）。通用 CUDA 单元为所选架构生成原生机器码，Blackwell 专用算子仍只为 SM120 编译。旧卡的 GGUF 路径尚未完成对应硬件验收。
 
-只改应用层时用 `ninja -C build fastdsv41`，无需重新配置。主机逻辑可在 Linux CPU 环境单测：`cmake -S . -B build-host -G Ninja -DDSV41_CUDA=OFF && ninja -C build-host && ctest --test-dir build-host --output-on-failure`。该开关不构建 CPU 推理服务。
+只构建主机模块可传入 `-DDSV41_CUDA=OFF`，此选项不提供纯 CPU 推理服务。
 
 在 Windows 的 C++17 开发环境下，以下命令只构建分配、专家打包、路由与多线程调度测试，不依赖 CUDA、NCCL 或 NUMA 库：
 
 ~~~powershell
 cmake -S . -B build-host
 cmake --build build-host --config Release
-ctest --test-dir build-host -C Release --output-on-failure
 ~~~
 
 ## 2. 快速推理
@@ -49,7 +49,7 @@ export OMP_NUM_THREADS=1
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --kvmem 4096 \
   --prompt '只输出算式 17 × 19 的结果，不要解释。' --max-tokens 32
 
-# TP2：解码优先（请预留足够的显存）
+# TP2 解码优先配置，显存预留较少
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 41,47 --kvmem 4096 --chunk 4096 --suite bench/chat.jsonl
 
 # TP2：大上下文优先。分块增大时要同步增加 KVMem 驻留，并为工作区让出显存
@@ -59,7 +59,7 @@ CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --chunk 16384 --kvmem 16384 \
 # PP2：长文预填充优先。双卡切层混推，额外预留 1344 MiB 分段锁页内存
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --pp 2 --cache 36 --chunk 16384 --kvmem 16384 --suite bench/chat.jsonl
 
-# TP8 EP1 单并发：8K 分块，136K 上限，固定 DSpark5，关闭历史
+# TP8 EP1 单并发：8K 分块，136K 上限，固定 DSpark5，关闭历史。
 CUDA_VISIBLE_DEVICES=1,0,2,3,4,5,6,7 NCCL_MIN_NCHANNELS=8 "$BIN" "$M" --gpu --tp 8 --ep 1 \
   --chunk 8192 --context 139264 --dspark 5 --confidence 0 --suite bench/chat.jsonl
 
@@ -125,7 +125,7 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 
 ### GGUF 单卡混推
 
-验证组合：1214 UD-Q3_K_XL 主干、同版 MXFP8 Engram（已重排成 GGUF 分片）和 Q8_0 DSpark。下例传第一片路径，不是裸 HF Engram 目录。单张 72 GB SM120、双 NUMA 的离线测试起点：
+下例使用 1214 UD-Q3_K_XL 主干、同版 MXFP8 Engram（已重排成 GGUF 分片）和 Q8_0 DSpark。下例传第一片路径，不是裸 HF Engram 目录。示例配置适用于单张 72 GB SM120 和两个 NUMA 节点。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 "$BIN" "$FIRST_GGUF" --draft "$DRAFT_GGUF" \
@@ -152,4 +152,4 @@ build/fastdsv41 "$EXL3" --threads 120 --load-threads 48 --layers 40 --engram cpu
 
 ### 已知边界
 
-这是为当前主机和检查点做的专用构建，不含自动选机、其他模型、跨机调度或全套 Python 服务。**完整性以实测表为准，参数存在不代表任意组合都能运行。** 封池能阻止项目对象的直接分配和池外回退，不保证所有第三方共享库内部都零 malloc。首次跑新的输入形状时请离线试跑，再部署。分段锁页及同步上传修复后，PP2 16K 已复测通过。
+引擎面向单机部署。参数能否组合使用取决于模型、精度、设备和可用内存。封池可阻止项目对象的直接分配和池外回退。第三方共享库内部仍可能分配内存。

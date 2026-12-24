@@ -1,8 +1,8 @@
-# 迭代地图
+# 算子与内存设计
 
-本项目把模型选择和执行后端分开。`app` 是 C++ 入口，`engine` 编成一个动态库。`engine/src/model.cpp::CreateModelWithType` 仅构造 DeepSeekV41Model。其基类和底层张量、算子注册、GGUF、KV、NUMA、NCCL 等仍沿用 FastLLM 代码。编译清单不是 glob，不编译通用模型集合；部分共享算子带有其他模型名字，仍由后端引用。这是**裁剪派生版本**，不能把 43 MiB 源码都算作新代码，也不是小型重写。
+本项目把模型选择和执行后端分开。`app` 是 C++ 入口，`engine` 编成一个动态库。`engine/src/model.cpp::CreateModelWithType` 仅构造 DeepSeekV41Model。其基类和底层张量、算子注册、GGUF、KV、NUMA、NCCL 等仍沿用 FastLLM 代码。编译清单不是 glob，不编译通用模型集合；部分共享算子带有其他模型的名字，仍由后端引用。
 
-## 优先改哪些文件
+## 源码结构
 
 |工作|入口|
 |---|---|
@@ -32,18 +32,3 @@
 - `external_pool_requests` 是封池后按公开符号路由到预留区的申请数，**不是系统堆分配次数**。第三方库与 STL 仍在池内申请和释放。未覆盖 glibc 隐藏别名、库内部私有分配器、直接系统调用和所有驱动内部行为；不能据此证明除驱动外的进程零 malloc。依赖 GNU libc 的 __libc_* ABI，只验证了 Ubuntu 24.04 / glibc 2.39。
 - `pool_test` 通过公共动态符号验证第三方样式申请、从旧堆扩容迁入、跨线程回收和直接 malloc 仍被阻止。
 - `core_test` 用子进程验证禁令、超容量失败、对齐、跨线程和空间合并。新增分配 API 时必须扩充链接清单、实现 wrap、增加失败测试；禁止引入封池后的隐式系统回退。
-
-## 热核和增量构建
-
-1214 BF16 输入按组转 FP8，MXFP4 E2M1/UE8M0 块用 SM120 block-scaled MMA。相邻 warp 读取相邻 K 块；Gate 和 Up 合并、做 SwiGLU、再量化写回；Down 使用路由顺序。驻留和换入两阶段复用。只对支持的类型、尺寸和调度布局启用，其他走既有 CUDA/NUMA 路径。`grouped_test` 用独立 CPU 解包和量化实现对照三组非模型固定形状；它不验证所有模型输出。
-
-A 机一次干净构建配置约 7.4 s，Ninja -j27 约 244 s（开发期间的完整构建，之后增量更新）。应用/协议多文件修改含链接 3.7 s；内存实现及测试约 1.5 s；独立 grouped CUDA 编译单元约 1.55 s，不含链接。继承的大编译单元并不快：改 `deepseekv41.cpp` 曾花 36.7 s（含链接），MoE cache 的单元编译曾用 55 s。未来小核尽量继续分离到独立 .cu，只在头文件暴露窄接口。
-
-```bash
-# 只迭代热核和小型测试
-ninja -C build grouped_test && build/grouped_test
-# 应用协议、CPU 内存
-ninja -C build chat_test core_test pool_test && ctest --test-dir build -R 'chat|core|pool'
-# 构建可运行程序
-ninja -C build fastdsv41
-```
