@@ -1,4 +1,5 @@
 #include "devices/cuda/fastllm-cuda-host-upload.h"
+#include "devices/disk/disk-layer-window.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-gguf-mmq-common.cuh"
 #include <chrono>
@@ -227,7 +228,9 @@ static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
     int capacity = 0;
     // V4.1's mixed Q2_0/Q4_K layers have larger records than low-bit gates.
     // Bound both upload rings so they fit the hybrid transport reservation.
-    const int batchExperts = nativeV41 ? 8 : Pipeline::experts;
+    const int batchExperts = nativeV41
+        ? (disk && fastllm::GetMoeCudaCacheBytes() <= (256ull << 20) ? 6 : 8)
+        : Pipeline::experts;
     const int routeCapacity = disk ? kV41DiskStreamedRoutes : nativeV41 ? kV41StreamedRoutes :
         glm5 ? INT32_MAX : workspace.cudaWorkspace ? 4096 : 65520;
     size_t metaBytes = 0;
@@ -307,8 +310,13 @@ static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
     // Borrowed prefill arenas opt into compact scratch; other models retain
     // their existing workspace contract and activation materialization.
     const bool compactScratch = workspace.cudaWorkspace && !glm5 && !nativeV41;
-    const size_t bytes = Align(computeOffset + StreamedMoeWorkspaceBytes(
-        rows, hidden, inter, topk, allocationCapacity, nativeV41, compactScratch));
+    // Prewarm the high water mark for the coalesced disk FFN. Only the
+    // backing size changes, never the logical row count or GEMM shape.
+    const bool coalesced = nativeV41 && disk && rows >= 1024 && fastllm::GetMoeCpuCacheBytes();
+    const int reserveRows = coalesced ? std::max(rows, fastllm::kDiskLayerGroupRows) : rows;
+    const size_t reserveOffset = coalesced ? std::max(computeOffset, metaOffset + pooledMetadata) : computeOffset;
+    const size_t bytes = Align(reserveOffset + StreamedMoeWorkspaceBytes(
+        reserveRows, hidden, inter, topk, allocationCapacity, nativeV41, compactScratch));
     const size_t gateBytes = nativeV41 || compactScratch ? 0 : size_t(rows) * topk * inter * (input.dataType == fastllm::FLOAT32 ? 4 : 2);
     // This eager-only workspace persists across layers. Tiny routing-driven
     // growth used to leave each retired hundreds-of-MiB block in the general
@@ -322,6 +330,10 @@ static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
         CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
         const size_t reusable = (workspace.cudaData ? workspace.expansionBytes : 0) +
             (gateBytes && gate.cudaData ? gate.expansionBytes : 0);
+        // A sealed arena is already charged to the driver. A larger routed
+        // group must check that arena, not cudaMemGetInfo's residual bytes.
+        const bool reserved = disk && fastllm::HasCudaReservation(device);
+        if (reserved) freeBytes = fastllm::CudaReservationAvailable(device);
         const size_t reserve = 256 * size_t(1024 * 1024);
         if (disk && bytes + gateBytes + reserve > freeBytes + reusable) {
             // Driver free memory excludes idle tensors in the general pool.
@@ -330,6 +342,7 @@ static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
             // in-flight buffers; retain the same safety margin after retry.
             FastllmCudaClearBigBufferCurrentDevice();
             CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
+            if (reserved) freeBytes = fastllm::CudaReservationAvailable(device);
         }
         if (bytes + gateBytes + reserve > freeBytes + reusable) return false;
         // Bound slack while avoiding another cudaMalloc for a few more routes.

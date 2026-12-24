@@ -3043,7 +3043,7 @@ namespace fastllm {
                         tokensManager,
                         &logits
                     );
-                } else if (!model->kvMemConfig.enabled &&
+                } else if ((!model->kvMemConfig.enabled || GetMoeCpuCacheBytes()) &&
                            singleContext != nullptr && seqLens.size() == 1 &&
                            seqLens[0] > prefillChunkSize &&
                            model->TryForwardChunkedPrefill(

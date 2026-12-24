@@ -29,6 +29,7 @@
 #include "utils/hybrid_moe_routes.h"
 #include "devices/cuda/deepseekv41-graph-backend.h"
 #include "devices/cuda/cudaworkspace.h"
+#include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
@@ -45,6 +46,7 @@
 #include "executor.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "devices/disk/diskdevice.h"
+#include "devices/disk/disk-layer-window.h"
 #include "deepseekv41-engram-prefetch.h"
 #include "utils.h"
 #include "json11.hpp"
@@ -52,6 +54,8 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-hybrid-prefill.h"
+#include "dsv41_memory.h"
 #include "devices/cuda/cudadevice.h"
 #include "fastllm-v41-decode.cuh"
 #include "devices/cuda/naive-n05-cuda.cuh"
@@ -2133,7 +2137,11 @@ namespace fastllm {
                 table->ggufWeight = &embedding;
                 if (embedding.isDiskWeight) {
                     table->diskWeight = &embedding;
-                    table->diskValueReader = std::make_unique<DiskEmbeddingRowReader>(embedding, 0);
+                    // The layer-major path can submit thousands of random
+                    // rows per chunk. Size the reader once, before sealing.
+                    const int readers = GetMoeCpuCacheBytes()
+                        ? std::clamp(GetThreads() / 2, 4, 32) : 4;
+                    table->diskValueReader = std::make_unique<DiskEmbeddingRowReader>(embedding, 0, readers);
                 } else AssertInFastLLM(embedding.cpuData != nullptr, "GGUF Engram requires host lookup storage.");
                 engramTables.push_back(std::static_pointer_cast<void>(table));
                 printf("[Fastllm] DeepSeek-V4.1: engram table for layer %d ready (%s, %s).\n",
@@ -2392,7 +2400,8 @@ namespace fastllm {
         // CPU-only: safe on the prefetch worker without touching CUDA streams or
         // the global AliveThreadPool used concurrently by NUMA MoE.
         void V41GatherGgufEngramRows(const V41EngramTable &table,
-                const std::vector<int64_t> &rows, uint16_t *dst) {
+                const std::vector<int64_t> &rows, uint16_t *dst,
+                const DiskEmbeddingRowReader::Ticket *pending = nullptr) {
             const int dim = table.dim;
             const size_t rowBytes = ggml_row_size(ggml_type(table.ggufWeight->ggmlType), dim);
             const auto decode = ggml_type_to_float(ggml_type(table.ggufWeight->ggmlType));
@@ -2404,9 +2413,11 @@ namespace fastllm {
             DiskEmbeddingRowReader::Ticket read;
             const uint8_t *source = table.ggufWeight->cpuData;
             if (table.diskValueReader) {
-                const std::vector<int32_t> indices(rows.begin(), rows.end());
-                read = table.diskValueReader->ReadAsync(indices);
-                const auto &values = read.values.get();
+                if (!pending) {
+                    read = table.diskValueReader->ReadAsync(std::vector<int32_t>(rows.begin(), rows.end()));
+                    pending = &read;
+                }
+                const auto &values = pending->values.get();
                 AssertInFastLLM(values.size() == rows.size() * rowBytes,
                                 "DeepSeekV41: GGUF Engram row size mismatch.");
                 source = values.data();
@@ -3702,6 +3713,11 @@ namespace fastllm {
         }
         if (V41HasImageToken(V41ReadTokenIds(inputIds), image_token_id)) return false;
         for (int layer : engram_layer_ids) if (layer >= decoderSwaTailLayer) return false;
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (localHybrid && !appendTail && GetMoeCpuCacheBytes() && (!request || !request->pendingMultimodal) &&
+            TryDiskLayerPrefill(inputIds, chunk, borrow, pastKeyValues, generationConfig, lastTokens, logits, outputToken))
+            return true;
+#endif
         std::vector<std::vector<float>*> finalLogits{logits};
         for (int start = 0; start < length; ) {
             const auto begin = std::chrono::steady_clock::now();
@@ -4609,6 +4625,7 @@ namespace fastllm {
         std::vector<int> tokenIds;
         int numSegments = 0;
         bool boundedPrefill = false, boundedTailPrepared = false;
+        bool diskLayerMajor = false;
         std::unique_ptr<Data> kvStage;
         const Data *stagedSource = nullptr;
         int total = 0;
@@ -4982,6 +4999,8 @@ namespace fastllm {
         work->combineFfnPostDispatch=work->model.RunHybridMoe(ctx, work->moeStep ? &*work->moeStep : nullptr);
     }
     std::vector<int> DeepSeekV41Model::ForwardState::Finish() { return work->model.FinishForward(*work); }
+#include "deepseekv41-disk-prefill.inc"
+
     void DeepSeekV41Model::PrepareForward(ForwardWorkspace &f) {
         PrepareAttentionParallel();
         auto &inputSegments = f.inputSegments;
@@ -5455,7 +5474,7 @@ namespace fastllm {
         // Tokens/history are final here. Start the first actual CPU lookup
         // before embedding/layer 0, rather than waiting until Engram layer 1.
         // A pipeline stage only prefetches layers that it will consume.
-        if (seqlen >= V41EngramPrefetchMinTokens && V41EnvFlag("FASTLLM_DSV41_ENGRAM_PREFETCH", true)) {
+        if (!f.diskLayerMajor && seqlen >= V41EngramPrefetchMinTokens && V41EnvFlag("FASTLLM_DSV41_ENGRAM_PREFETCH", true)) {
             const int first = f.pipeline ? f.pipeline->firstLayer : f.prefill ? f.prefill->firstLayer : 0;
             const int end = f.pipeline ? f.pipeline->endLayer : f.prefill ? f.prefill->endLayer : block_cnt;
             for (size_t i = 0; i < engram_layer_ids.size() && i < engramTables.size(); ++i) {
@@ -6139,9 +6158,9 @@ namespace fastllm {
         // Synchronous TP prefill can release each full-chunk temporary as
         // soon as its linear completes, instead of retaining all layers.
         LinearWithActivationQuant(input, name, output, replicated,
-            scratch != nullptr ? scratch : (f.ws == &f.localWorkspace && (!f.tp || f.seqlen > 1) ?
+            scratch != nullptr ? scratch : ((f.ws == &f.localWorkspace || f.diskLayerMajor) && (!f.tp || f.seqlen > 1) ?
                 (f.tp ? nullptr : &f.ws->quantizedActivation) : &f.ws->quantizedActivations[name]), inputQuantized,
-            f.ws == &f.localWorkspace && f.seqlen > 1 ? nullptr : &f.ws->reductionBuffers[name], scratch != nullptr, f.graphActive);
+            (f.ws == &f.localWorkspace || f.diskLayerMajor) && f.seqlen > 1 ? nullptr : &f.ws->reductionBuffers[name], scratch != nullptr, f.graphActive);
     }
 
     void DeepSeekV41Model::BeginForwardLayer(ForwardWorkspace &f, int layer) {
@@ -6262,7 +6281,7 @@ namespace fastllm {
             const int ratio = attention.ratio;
             const V41RopeParams &rope = ratio > 0 ? compressRope : windowRope;
 
-            if (layer == 0 && !tp && !f.prefill && this->deviceMap.size() == 1)
+            if (layer == 0 && !f.diskLayerMajor && !tp && !f.prefill && this->deviceMap.size() == 1)
                 PrefetchDiskMoeV41(weights[layer], seqlen);
 
             // ---- Engram ----
@@ -6809,6 +6828,7 @@ namespace fastllm {
                 Data *kvSeg = batchAttention ? &segKV[s] : sliceOf(kv, s, segKV[s]);
                 if (!batchTransforms) V41RotaryQuant(*kvSeg, rope, startPos, 1, false, 1, 32);
 
+                Data prefixKV, prefixIndex;
                 Data *compressedKV = nullptr;
                 Data *cmpIdx = nullptr;
                 if (ratio > 0) {
@@ -6897,11 +6917,29 @@ namespace fastllm {
                         }
                         cache.rawTail = rem;
                     }
-                    AssertInFastLLM(srcCache.compressedBlocks == (startPos + segLen) / ratio,
+                    const int visible = (startPos + segLen) / ratio;
+                    const bool prefixOnly = f.diskLayerMajor && !attention.writesKV &&
+                        srcCache.compressedBlocks > visible;
+                    AssertInFastLLM(prefixOnly || srcCache.compressedBlocks == visible,
                                     "DeepSeekV41: compressed cache is out of sync at layer " + std::to_string(layer));
-                    if (srcCache.compressedBlocks > 0) {
+                    if (visible > 0) {
                         compressedKV = &srcCache.compressedKV;
                         Data *indexKeys = &srcCache.indexK;
+                        if (prefixOnly) {
+                            // A layer-major writer has already appended future chunks.
+                            // Reader views must expose only the ordinary causal prefix.
+                            auto prefix = [visible](Data &view, Data *&source) {
+                                auto dims = source->dims;
+                                AssertInFastLLM(dims.size() == 3 && dims[1] >= visible, "Bad disk prefill KV prefix");
+                                dims[1] = visible;
+                                view.FakeFrom(*source, 0);
+                                view.expansionDims.clear();
+                                view.Resize(dims);
+                                source = &view;
+                            };
+                            prefix(prefixKV, compressedKV);
+                            if (needIndexer) prefix(prefixIndex, indexKeys);
+                        }
 #ifdef USE_CUDA
                         // PP readers must not migrate a shared source cache away
                         // from its writer. Reuse device-local prefixes, appending
@@ -6933,7 +6971,7 @@ namespace fastllm {
                         // Sparse decode/verification address the original mapping.
                         if (kvMemConfig.enabled && !f.graphActive && !f.dsparkVerify && !batchAttention && segLen > 32 &&
                             startPos + segLen > kvMemConfig.residentTokens) {
-                            auto &rows = srcCache.compressedKV;
+                            auto &rows = prefixOnly ? prefixKV : srcCache.compressedKV;
                             if (f.stagedSource != &rows || !f.kvStage || f.kvStage->dims != rows.dims) {
                                 if (!f.kvStage) f.kvStage = std::make_unique<Data>();
                                 V41AllocLike(*f.kvStage, rows.dataType, rows.dims, rows, tpDevices);
@@ -6950,7 +6988,7 @@ namespace fastllm {
                                 } else {
                                     stage(*f.kvStage, rows);
                                 }
-                                f.stagedSource = &rows;
+                                f.stagedSource = prefixOnly ? nullptr : &rows;
                             }
                             compressedKV = f.kvStage.get();
                         }
@@ -7567,7 +7605,7 @@ namespace fastllm {
 
             // Start the next layer's bounded reads before HcPost/attention.
             // Pipelined PP owns concurrent workspaces; retain its own ordering.
-            if (layer + 1 < block_cnt && !f.tp && !f.prefill && this->deviceMap.size() == 1)
+            if (layer + 1 < block_cnt && !f.diskLayerMajor && !f.tp && !f.prefill && this->deviceMap.size() == 1)
                 PrefetchDiskMoeV41(weights[layer + 1], f.boundedPrefill && layer + 1 >= decoderSwaTailLayer
                     ? std::min(f.seqlen, window_size) : f.seqlen);
 
@@ -7592,7 +7630,7 @@ namespace fastllm {
             if (combineFfnPostDispatch) {
                 const int next = layer + 1;
                 if (executionMode == ExecutionMode::Hybrid && f.single && f.boundedPrefill &&
-                    !f.boundedTailPrepared && f.seqlen >= 4096 && next < decoderSwaTailLayer &&
+                    !f.diskLayerMajor && !f.boundedTailPrepared && f.seqlen >= 4096 && next < decoderSwaTailLayer &&
                     !f.pipeline && !f.graphActive && !dumpDebug && !f.hasImageTokens &&
                     deviceMap.size() == 1 && !V41ReferenceMathEnabled() &&
                     std::find(engram_layer_ids.begin(), engram_layer_ids.end(), next) == engram_layer_ids.end()) {
@@ -8267,7 +8305,7 @@ namespace fastllm {
         auto &dumpDebug = f.dumpDebug;
         auto &preMixPtr = f.preMixPtr;
         const auto &segments = boundedPrefill ? tailSegments : inputSegments;
-            if (ws != &localWorkspace || dumpDebug || seqlen <= window_size) return;
+            if ((ws != &localWorkspace && !f.diskLayerMajor) || dumpDebug || seqlen <= window_size) return;
             if (tp) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
                 if (executionMode != ExecutionMode::Hybrid || f.tpDevices.size() != 2 ||

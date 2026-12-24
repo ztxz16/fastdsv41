@@ -565,6 +565,12 @@ namespace fastllm {
         void CommitAttentionParallel(DeepSeekV41RequestState &, DeepSeekV41SpecScratch &,
                                      int startPos, int accept, int forwarded);
         struct ForwardState;
+        std::unique_ptr<uint8_t[]> diskPrefillArena;
+        size_t diskPrefillBytes = 0;
+        bool TryDiskLayerPrefill(const Data &inputIds, int chunk, int borrow,
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            const GenerationConfig &config, const LastTokensManager &lastTokens,
+            std::vector<float> *logits, int &outputToken);
         void PrepareForward(ForwardWorkspace &);
         void ReserveTpPrefillCache(ForwardWorkspace &);
         void PrepareTokenHistory(ForwardWorkspace &);
