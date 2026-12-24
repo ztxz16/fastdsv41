@@ -1,4 +1,7 @@
 #include "runtime.h"
+#ifndef DSV41_LAB
+#include "launch_policy.h"
+#endif
 #include "dsv41_capture.h"
 #include <iostream>
 #include <fstream>
@@ -185,7 +188,11 @@ static void run(int argc,char** argv) {
 }
 }
 int main(int argc,char** argv){
-    try { ds::run(argc,argv); }
+    try {
+        fhlaunch::Args launch;
+        if (launch.prepare<fhlaunch::DeepSeek>(argc,argv)) return 0;
+        ds::run(argc,argv);
+    }
     catch(const std::exception& e){ fprintf(stderr,"ERROR %s\n",e.what()); return 1; }
     catch(const std::string& e){ fprintf(stderr,"ERROR %s\n",e.c_str()); return 1; }
     catch(const char* e){ fprintf(stderr,"ERROR %s\n",e); return 1; }

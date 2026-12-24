@@ -226,13 +226,9 @@ namespace fastllm {
             }
 #endif             
             std::string x[2] = {"OFF", "ON"};
-            printf("CPU Instruction Info: ");
-            printf("[AVX2: %s] ", x[hasAVX2].c_str());
-            printf("[AVX512F: %s] ", x[hasAVX512F].c_str());
-            printf("[AVX512_VNNI: %s] ", x[hasAVX512VNNI].c_str());
-            printf("[AVX512_BF16: %s] ", x[hasAVX512BF16].c_str());
-            printf("[AMX: %s] ", x[hasAMX].c_str()); // Print AMX status
-            printf("\n");
+            std::fprintf(stderr, "CPU Instruction Info: [AVX2: %s] [AVX512F: %s] [AVX512_VNNI: %s] "
+                         "[AVX512_BF16: %s] [AMX: %s]\n", x[hasAVX2].c_str(), x[hasAVX512F].c_str(),
+                         x[hasAVX512VNNI].c_str(), x[hasAVX512BF16].c_str(), x[hasAMX].c_str());
 #endif 
         }
     };
