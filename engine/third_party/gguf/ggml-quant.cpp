@@ -7251,10 +7251,18 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 static inline __m256i iq1s_values_avx2(const uint8_t *qs, uint16_t qh) {
     uint32_t low;
     memcpy(&low, qs, sizeof(low));
+#if defined(__BMI2__) && defined(__x86_64__) && !defined(__znver1__) && !defined(__znver2__)
+    // Each lookup index packs 8 low bits and 3 high bits. Deposit the
+    // independent bit fields directly in four 16-bit lanes. Retain AVX2
+    // on CPUs without BMI2 and older Zen targets with microcoded PDEP.
+    const uint64_t indices = _pdep_u64(low, 0x00ff00ff00ff00ffULL) |
+                             _pdep_u64(qh, 0x0700070007000700ULL);
+#else
     const __m128i high = _mm_srli_epi16(_mm_mullo_epi16(_mm_set1_epi16(qh),
         _mm_setr_epi16(2048, 256, 32, 4, 0, 0, 0, 0)), 3);
     const uint64_t indices = (uint64_t)_mm_cvtsi128_si64(_mm_or_si128(
         _mm_cvtepu8_epi16(_mm_cvtsi32_si128(low)), _mm_and_si128(high, _mm_set1_epi16(0x700))));
+#endif
     return _mm256_set_epi64x(iq1s_grid[uint16_t(indices >> 48)], iq1s_grid[uint16_t(indices >> 32)],
                             iq1s_grid[uint16_t(indices >> 16)], iq1s_grid[uint16_t(indices)]);
 }
@@ -8386,7 +8394,7 @@ void ggml_vec_dot_iq1_q8_K_batch(ggml_type type, int n, const void *weight,
 #include "ggml-iq-batch.h"
 
 #if defined(__AVX2__)
-static inline float IQ2BatchScale(ggml_half value) {
+static inline float IQBatchScale(ggml_half value) {
 #if defined(__F16C__)
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(value)));
 #else
@@ -8422,7 +8430,7 @@ static void iq2_xxs_q8_K_pair(int n, const block_iq2_xxs *x,
                     _mm256_maddubs_epi16(values[1],_mm256_sign_epi8(c,sign[1])),scale[1]));
             }
         }
-        const float dx=IQ2BatchScale(x[b].d);
+        const float dx=IQBatchScale(x[b].d);
         for (int r=0;r<2;++r)
             acc[r]=_mm256_fmadd_ps(_mm256_set1_ps(dx*y[r][b].d),
                 _mm256_cvtepi32_ps(_mm256_add_epi32(sum1[r],sum2[r])),acc[r]);
@@ -8448,7 +8456,7 @@ static void iq2_xs_q8_K_pair(int n, const block_iq2_xs *x,
                 sum[r]=_mm256_add_epi32(sum[r],_mm256_madd_epi16(pair,scales));
             }
         }
-        const float dx=IQ2BatchScale(x[b].d);
+        const float dx=IQBatchScale(x[b].d);
         for (int r=0;r<2;++r)
             acc[r]=_mm256_add_ps(acc[r],_mm256_mul_ps(_mm256_set1_ps(dx*y[r][b].d),_mm256_cvtepi32_ps(sum[r])));
     }
@@ -8472,4 +8480,184 @@ void ggml_vec_dot_iq2_q8_K_batch(ggml_type type, int n, const void *weight,
 #endif
     const auto dot=type==GGML_TYPE_IQ2_XXS ? ggml_vec_dot_iq2_xxs_q8_K : ggml_vec_dot_iq2_xs_q8_K;
     for (;row<rows;++row) dot(n,outputs+row,0,weight,0,inputs[row],0,1);
+}
+
+#if defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__AVX2__) && \
+    defined(__F16C__) && defined(__FMA__)
+namespace {
+// Each pair of IQ1_M 16-element groups has two odd 4-bit scales.
+// Keep them unsigned: dpbusd(scale, sign(q8, grid)) reproduces the
+// AVX2 sign/maddubs/madd chain, including the signed -128 case.
+struct IqScaleTables {
+    alignas(32) uint8_t scale[64][32]{};
+    alignas(32) int8_t delta[16][32]{};
+    constexpr IqScaleTables() {
+        for (unsigned i = 0; i < 64; ++i)
+            for (int j = 0; j < 32; ++j)
+                scale[i][j] = 2 * ((i >> (3 * (j / 16))) & 7) + 1;
+        for (unsigned i = 0; i < 16; ++i)
+            for (int j = 0; j < 32; ++j)
+                delta[i][j] = (i >> (j / 8)) & 1 ? -1 : 1;
+    }
+};
+static constexpr IqScaleTables iqScales;
+
+static inline __m256i iq1s_signed_scales(const uint16_t *qh) {
+    const __m128i meta = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qh));
+    const __m128i scale = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(meta, 11), _mm_set1_epi16(14)), _mm_set1_epi16(1));
+    const __m128i sign = _mm_or_si128(_mm_srai_epi16(meta, 15), _mm_set1_epi16(1));
+    const __m128i s = _mm_sign_epi16(scale, sign);
+    return _mm256_set_m128i(_mm_unpackhi_epi16(s, s), _mm_unpacklo_epi16(s, s));
+}
+
+// One row shares Q8_K loads across C columns; multiple rows reuse one
+// decoded column. Accumulate in the same lane and block order as ggml.
+template<class Weight, int R, int C>
+static void iq_tile(int nb, const Weight *x, const block_q8_K *const *y, float *const *dst, int column) {
+    constexpr bool iq1m = std::is_same_v<Weight, block_iq1_m>;
+    constexpr bool iq1s = std::is_same_v<Weight, block_iq1_s>;
+    __m256 accum[R][C]{}, delta[R][C]{};
+    float correction[R][C]{};
+    for (int b = 0; b < nb; ++b) {
+        __m256i sum[R][C]{}, extra[R][C]{};
+        for (int g = 0; g < QK_K / 32; ++g) {
+            __m256i act[R];
+            for (int r = 0; r < R; ++r)
+                act[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[r][b].qs + 32*g));
+            for (int c = 0; c < C; ++c) {
+                const auto &w = x[c * nb + b];
+                if constexpr (iq1s || iq1m) {
+                    __m256i grid, scale, sign;
+                    if constexpr (iq1m) {
+                        const auto *qh = w.qh + 2 * g;
+                        grid = iq1m_values_avx2(w.qs + 4 * g, qh);
+                        uint16_t sc;
+                        memcpy(&sc, w.scales + 2 * (g / 2), sizeof(sc));
+                        scale = _mm256_load_si256(reinterpret_cast<const __m256i *>(
+                            iqScales.scale[(sc >> (6 * (g & 1))) & 63]));
+#if defined(__BMI2__)
+                        uint16_t bits;
+                        memcpy(&bits, qh, sizeof(bits));
+                        sign = _mm256_load_si256(reinterpret_cast<const __m256i *>(iqScales.delta[_pext_u32(bits, 0x8888)]));
+#else
+                        sign = iq1m_delta_avx2(qh);
+#endif
+                    } else {
+                        grid = iq1s_values_avx2(w.qs + 4 * g, w.qh[g]);
+                        scale = _mm256_set1_epi8(2 * ((w.qh[g] >> 12) & 7) + 1);
+                    }
+                    for (int r = 0; r < R; ++r) {
+                        sum[r][c] = _mm256_dpbusd_epi32(sum[r][c], scale, _mm256_sign_epi8(act[r], grid));
+                        if constexpr (iq1m)
+                            extra[r][c] = _mm256_dpbusd_epi32(extra[r][c], scale, _mm256_sign_epi8(act[r], sign));
+                    }
+                } else {
+                    static_assert(std::is_same_v<Weight, block_iq2_xxs>);
+                    uint32_t meta[2];
+                    memcpy(meta, w.qs + 4 * g, sizeof(meta));
+                    const auto *q = reinterpret_cast<const uint8_t *>(meta);
+                    const __m256i grid = _mm256_setr_epi64x(iq2xxs_grid[q[0]], iq2xxs_grid[q[1]],
+                                                             iq2xxs_grid[q[2]], iq2xxs_grid[q[3]]);
+                    auto signs = [&](int shift) {
+                        uint64_t bits;
+                        memcpy(&bits, keven_signs_q2xs + 8 * ((meta[1] >> shift) & 127), sizeof(bits));
+                        return bits;
+                    };
+                    const __m256i sign = _mm256_setr_epi64x(signs(0), signs(7), signs(14), signs(21));
+                    const __m256i sc = _mm256_set1_epi16(2 * (meta[1] >> 28) + 1);
+                    for (int r = 0; r < R; ++r) {
+                        const __m256i dot = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(act[r], sign));
+                        sum[r][c] = _mm256_add_epi32(sum[r][c], _mm256_madd_epi16(dot, sc));
+                    }
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            const auto &w = x[c * nb + b];
+            float scale;
+            if constexpr (iq1m) {
+                uint16_t sc[4];
+                memcpy(sc, w.scales, sizeof(sc));
+                scale = IQBatchScale((sc[0] >> 12) | ((sc[1] >> 8) & 0xf0) |
+                                      ((sc[2] >> 4) & 0xf00) | (sc[3] & 0xf000));
+            } else {
+                scale = IQBatchScale(w.d);
+            }
+            for (int r = 0; r < R; ++r) {
+                const float d = y[r][b].d * scale;
+                const __m256 factor = _mm256_set1_ps(d);
+                accum[r][c] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(sum[r][c]), accum[r][c]);
+                if constexpr (iq1m) {
+                    delta[r][c] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(extra[r][c]), delta[r][c]);
+                } else if constexpr (iq1s) {
+                    const auto bs = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[r][b].bsums));
+                    correction[r][c] += d * hsum_i32_8(_mm256_madd_epi16(bs, iq1s_signed_scales(w.qh)));
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+            float value = hsum_float_8(accum[r][c]);
+            if constexpr (iq1m) value += IQ1M_DELTA * hsum_float_8(delta[r][c]);
+            else if constexpr (iq1s) value += IQ1S_DELTA * correction[r][c];
+            else value *= 0.125f;
+            dst[r][column + c] = value + 0.0f; // LinearQ8K adds a zero bias.
+        }
+    }
+}
+
+template<class W>
+static void iq_tiles(int nb, const W *x, const void *const *inputs, float *const *dst,
+                     int rows, int col, int end) {
+    const block_q8_K *y[8];
+    for (int r = 0; r < rows; ++r) y[r] = static_cast<const block_q8_K *>(inputs[r]);
+    auto run = [&](auto nr, auto nc) {
+        constexpr int R = decltype(nr)::value, C = decltype(nc)::value;
+        for (; col + C <= end; col += C) {
+            for (int c = 0; c < C && col + C + c < end; ++c)
+                _mm_prefetch(reinterpret_cast<const char *>(x + size_t(col + C + c) * nb), _MM_HINT_T0);
+            iq_tile<W, R, C>(nb, x + size_t(col) * nb, y, dst, col);
+        }
+    };
+    using One = std::integral_constant<int, 1>;
+    if (rows == 1) {
+        if constexpr (std::is_same_v<W, block_iq1_s>) run(One{}, std::integral_constant<int, 4>{});
+        run(One{}, std::integral_constant<int, 2>{});
+        run(One{}, One{});
+        return;
+    }
+    switch (rows) {
+        case 2: run(std::integral_constant<int, 2>{}, One{}); break;
+        case 3: run(std::integral_constant<int, 3>{}, One{}); break;
+        case 4: run(std::integral_constant<int, 4>{}, One{}); break;
+        case 5: run(std::integral_constant<int, 5>{}, One{}); break;
+        case 6: run(std::integral_constant<int, 6>{}, One{}); break;
+        case 7: run(std::integral_constant<int, 7>{}, One{}); break;
+        case 8: run(std::integral_constant<int, 8>{}, One{}); break;
+    }
+}
+} // namespace
+#endif
+
+bool ggml_iq_q8_K_tiles(ggml_type type, int n, const void *weight, const void *const *inputs,
+                        float *const *dst, int rows, int start, int end) {
+#if defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__AVX2__) && \
+    defined(__F16C__) && defined(__FMA__)
+    if (rows < 1 || rows > 8 || n <= 0 || n % QK_K) return false;
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+            iq_tiles(n / QK_K, static_cast<const block_iq1_s *>(weight), inputs, dst, rows, start, end);
+            return true;
+        case GGML_TYPE_IQ1_M:
+            iq_tiles(n / QK_K, static_cast<const block_iq1_m *>(weight), inputs, dst, rows, start, end);
+            return true;
+        case GGML_TYPE_IQ2_XXS:
+            iq_tiles(n / QK_K, static_cast<const block_iq2_xxs *>(weight), inputs, dst, rows, start, end);
+            return true;
+        default: return false;
+    }
+#else
+    return false;
+#endif
 }

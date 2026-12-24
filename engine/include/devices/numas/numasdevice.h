@@ -156,12 +156,17 @@ namespace fastllm {
     // repacking. Reuse whole-layer decode workers; preserve disk V4.1 math.
     bool HostMoeCanonicalV41Decode(const float *input, float *output,
         Data **weights, int weightsBatch, const int32_t *indices,
-        const float *scores, int topk, float swigluLimit);
-    // One routed expert per input row. Group repeated experts without copying
-    // their canonical weights or changing the disk backend's arithmetic.
+        const float *scores, int topk, float swigluLimit,
+        const uint8_t *const *upWeights = nullptr);
+    // owners < 0 selects CPU routes. Reuse packed input only for subsequent
+    // I/O waves of this same layer and replay; never across requests.
+    // upWeights, if present, is indexed by local expert ID (not route).
     bool HostMoeCanonicalV41Batch(const float *input, float *output, int rows,
         Data **weights, int weightsBatch, const int32_t *indices,
-        const float *scores, float swigluLimit);
+        const float *scores, float swigluLimit,
+        int topk = 1, const int32_t *owners = nullptr,
+        bool reusePreparedInput = false,
+        const uint8_t *const *upWeights = nullptr);
 
     // FP32 verifier subset, returning unweighted [row, route, hidden] values.
     // An expert must have the same CPU/GPU ownership in every input row.

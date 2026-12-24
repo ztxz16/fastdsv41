@@ -1885,11 +1885,21 @@ namespace fastllm {
         }
     };
 
+    static constexpr auto kGgufQ8K = static_cast<DataType>(int(DATA_GGUF_FORMAT) + GGML_TYPE_Q8_K);
+
+    static bool TryCanonicalIqRow(const Data &weight, DataType inputType, int inner,
+                                  const uint8_t *record, const void *input, float *output, int start, int end) {
+        return !weight.IsRepacked && inputType == kGgufQ8K && weight.dataType == DATA_GGUF_FORMAT &&
+            ggml_iq_q8_K_tiles(static_cast<ggml_type>(weight.ggmlType), inner, record,
+                               &input, &output, 1, start, end);
+    }
+
     // Reuse one descriptor per pool worker. Routing and activation pointers
     // are rebound for each row; workers construct their small GEMM views on
     // their own stacks instead of building vectors on the submitting thread.
     struct NumasMoeDecodeContext {
         Data **weights = nullptr;
+        const uint8_t *const *upWeights = nullptr;
         const std::vector<std::pair<int, float>> *experts = nullptr;
         const std::vector<int> *outputRoutes = nullptr;
         uint8_t *input = nullptr, *sharedInput = nullptr, *downInput = nullptr;
@@ -1967,10 +1977,25 @@ namespace fastllm {
                 }
                 uint8_t *record = c.canonical ? weight.cpuData : weight.numasData[node];
                 if (c.gate && c.canonical) {
-                    MultiThreadGemmOp task(c.input, c.inputType, record, weight.GetDataType(),
-                        reinterpret_cast<uint8_t *>(c.gateUp + size_t(slot) * columns), FLOAT32,
-                        1, c.inputDim, columns, start, end);
-                    task.Run();
+                    const uint8_t *upRecord = (c.upWeights && expert > 0) ? c.upWeights[expert - 1] : nullptr;
+                    auto runGateSlice = [&](uint8_t *rec, int colStart, int colEnd, int outOffset) {
+                        float *dest = c.gateUp + size_t(slot) * columns + outOffset;
+                        if (TryCanonicalIqRow(weight, c.inputType, c.inputDim, rec, c.input, dest, colStart, colEnd))
+                            return;
+                        MultiThreadGemmOp task(c.input, c.inputType, rec, weight.GetDataType(),
+                            reinterpret_cast<uint8_t *>(dest), FLOAT32,
+                            1, c.inputDim, upRecord ? c.interDim : columns, colStart, colEnd);
+                        task.Run();
+                    };
+                    if (upRecord) {
+                        if (start < c.interDim)
+                            runGateSlice(record, start, std::min(end, c.interDim), 0);
+                        if (end > c.interDim)
+                            runGateSlice(const_cast<uint8_t *>(upRecord),
+                                         std::max(start, c.interDim) - c.interDim, end - c.interDim, c.interDim);
+                    } else {
+                        runGateSlice(record, start, end, 0);
+                    }
                 } else if (c.gate) {
                     MultiThreadGemmAndCrossSwigluOp task(
                         expert == 0 && c.sharedInput ? c.sharedInput : c.input,
@@ -1985,12 +2010,15 @@ namespace fastllm {
                 } else {
                     const int outputSlot = c.outputRoutes ? (*c.outputRoutes)[slot] : slot;
                     auto *destination = c.downOutput + (size_t)outputSlot * columns + base;
-                    MultiThreadGemmOp task(
-                        c.downInput + slot * c.downRowBytes, c.downType,
-                        record, weight.GetDataType(),
-                        reinterpret_cast<uint8_t*>(destination), FLOAT32,
-                        1, c.interDim, columns, start, end);
-                    task.Run();
+                    if (!c.canonical || !TryCanonicalIqRow(weight, c.downType, c.interDim, record,
+                            c.downInput + slot * c.downRowBytes, destination, start, end)) {
+                        MultiThreadGemmOp task(
+                            c.downInput + slot * c.downRowBytes, c.downType,
+                            record, weight.GetDataType(),
+                            reinterpret_cast<uint8_t*>(destination), FLOAT32,
+                            1, c.interDim, columns, start, end);
+                        task.Run();
+                    }
                     if (c.roundDown) {
                         MultiThreadDeepSeekV4NumasRoundOutputOp round(destination, start, end);
                         round.Run();
@@ -2066,6 +2094,7 @@ namespace fastllm {
     struct NumasMoeHybridDecodeQueue {
         std::atomic<int> next {0};
         Data **weights = nullptr;
+        const uint8_t *const *upWeights = nullptr;
         const std::vector<int> *routes = nullptr;
         const int32_t *indices = nullptr;
         const std::vector<NumasMoeGroupedGemmExpert> *groups = nullptr;
@@ -2110,102 +2139,119 @@ namespace fastllm {
                     }
                 } else if (scoredExact) {
                     uint8_t *record = canonical ? weight.cpuData : weight.numasData[node];
+                    const uint8_t *upRecord = (phase == 0 && canonical && upWeights && group.expert > 0)
+                        ? upWeights[group.expert - 1] : nullptr;
                     const auto type = static_cast<ggml_type>(weight.ggmlType);
-                    // Reuse the same quantized weight tile across routed rows.
-                    // Only use batch kernels with decode's reduction order.
-                    if (group.rows > 1 && (type == GGML_TYPE_IQ2_XXS_R4 || type == GGML_TYPE_IQ2_XS_R4 ||
-                            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS_R4 ||
-                            type == GGML_TYPE_Q3_K_R4 || type == GGML_TYPE_IQ3_S) &&
-                            GetMulMatFunction(type, std::min(8, group.rows))) {
-                        const int inner = phase == 0 ? hidden : inter;
-                        const size_t weightBytes = ggml_row_size(type, inner);
-                        for (int first = 0; first < group.rows; first += 8) {
-                            const int batch = std::min(8, group.rows - first);
-                            mmid_row_mapping mapping[8];
-                            for (int r=0;r<batch;++r) {
-                                const int slot=group.rowOffset+first+r, route=(*routes)[slot];
-                                mapping[r] = phase == 0 ? mmid_row_mapping{slot,route/topk} :
-                                    mmid_row_mapping{route,slot};
+                    auto runSlice = [&](uint8_t *rec, int colStart, int colWidth, int outOffset) {
+                        // Reuse the same quantized weight tile across routed rows.
+                        // Only use batch kernels with decode's reduction order.
+                        if (group.rows > 1 && (type == GGML_TYPE_IQ2_XXS_R4 || type == GGML_TYPE_IQ2_XS_R4 ||
+                                type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS_R4 ||
+                                type == GGML_TYPE_Q3_K_R4 || type == GGML_TYPE_IQ3_S) &&
+                                GetMulMatFunction(type, std::min(8, group.rows))) {
+                            const int inner = phase == 0 ? hidden : inter;
+                            const size_t weightBytes = ggml_row_size(type, inner);
+                            for (int first = 0; first < group.rows; first += 8) {
+                                const int batch = std::min(8, group.rows - first);
+                                mmid_row_mapping mapping[8];
+                                for (int r = 0; r < batch; ++r) {
+                                    const int slot = group.rowOffset + first + r, route = (*routes)[slot];
+                                    mapping[r] = phase == 0 ? mmid_row_mapping{slot, route / topk} :
+                                        mmid_row_mapping{route, slot};
+                                }
+                                // ne11=1 makes i2 the source row; i1 selects the
+                                // independent destination row without copying Q8 data.
+                                DataInfo info{(phase == 0 ? gateUp : output) + base + outOffset + colStart,
+                                    reinterpret_cast<const char *>(phase == 0 ? input : downInput),
+                                    size_t(columns), phase == 0 ? inputBytes : downBytes, 0, 1, mapping, 0};
+                                GetMulMatFunction(type, batch)(inner, rec + size_t(colStart) * weightBytes,
+                                    weightBytes, info, colWidth);
+                                if (phase == 1) for (int r = 0; r < batch; ++r) {
+                                    float *dst = output + size_t(mapping[r].i1) * hidden + base;
+                                    MultiThreadDeepSeekV4NumasRoundOutputOp round(dst, colStart, colStart + colWidth);
+                                    round.Run();
+                                }
                             }
-                            // ne11=1 makes i2 the source row; i1 selects the
-                            // independent destination row without copying Q8 data.
-                            DataInfo info{(phase == 0 ? gateUp : output) + base + column,
-                                reinterpret_cast<const char *>(phase == 0 ? input : downInput),
-                                size_t(columns), phase == 0 ? inputBytes : downBytes,0,1,mapping,0};
-                            GetMulMatFunction(type,batch)(inner,record+size_t(column)*weightBytes,
-                                weightBytes,info,width);
-                            if (phase == 1) for (int r=0;r<batch;++r) {
-                                float *dst=output+size_t(mapping[r].i1)*hidden+base;
-                                MultiThreadDeepSeekV4NumasRoundOutputOp round(dst,column,column+width);
-                                round.Run();
+                            return;
+                        }
+                        const bool iq1 = type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M;
+                        const bool packedQ8 = canonical && !weight.IsRepacked && weight.dataType == DATA_GGUF_FORMAT &&
+                            (phase == 0 ? inputType : downType) == kGgufQ8K;
+                        if ((group.rows > 1 || (packedQ8 && type != GGML_TYPE_IQ2_XS)) && (iq1 || type == GGML_TYPE_IQ2_XXS ||
+                                type == GGML_TYPE_IQ2_XS)) {
+                            const int inner = phase == 0 ? hidden : inter;
+                            const size_t weightBytes = ggml_row_size(type, inner);
+                            for (int first = 0; first < group.rows; first += 8) {
+                                const int batch = std::min(8, group.rows - first);
+                                const void *inputs[8];
+                                float *outputs[8];
+                                for (int r = 0; r < batch; ++r) {
+                                    const int slot = group.rowOffset + first + r, route = (*routes)[slot];
+                                    inputs[r] = phase == 0 ? input + (route / topk) * inputBytes :
+                                        downInput + slot * downBytes;
+                                    outputs[r] = phase == 0 ? gateUp + (size_t)slot * columns + base + outOffset :
+                                        output + (size_t)route * hidden + base;
+                                }
+                                if (!packedQ8 || !ggml_iq_q8_K_tiles(type, inner, rec, inputs, outputs,
+                                        batch, colStart, colStart + colWidth)) {
+                                    const auto dot = iq1 ? ggml_vec_dot_iq1_q8_K_batch : ggml_vec_dot_iq2_q8_K_batch;
+                                    for (int c = colStart; c < colStart + colWidth; ++c) {
+                                        float values[8];
+                                        dot(type, inner, rec + size_t(c) * weightBytes, inputs, values, batch);
+                                        for (int r = 0; r < batch; ++r) outputs[r][c] = values[r] + 0.0f;
+                                    }
+                                }
+                                if (phase == 1) for (int r = 0; r < batch; ++r) {
+                                    MultiThreadDeepSeekV4NumasRoundOutputOp round(outputs[r], colStart, colStart + colWidth);
+                                    round.Run();
+                                }
+                            }
+                            return;
+                        }
+                        // Reuse one expert's cache-sized weight tile across all
+                        // routed rows, but retain the one-row dot/reduction tree.
+                        for (int tile = colStart; tile < colStart + colWidth; tile += 64) {
+                            const int stop = std::min(tile + 64, colStart + colWidth);
+                            for (int r = 0; r < group.rows; ++r) {
+                                const int slot = group.rowOffset + r;
+                                const int route = (*routes)[slot];
+                                if (phase == 0 && canonical) {
+                                    MultiThreadGemmOp op(input + (route / topk) * inputBytes, inputType,
+                                        rec, weight.GetDataType(),
+                                        reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns + outOffset),
+                                        FLOAT32, 1, hidden, upRecord ? inter : columns, tile, stop);
+                                    op.Run();
+                                } else if (phase == 0) {
+                                    MultiThreadGemmAndCrossSwigluOp op(
+                                        input + (route / topk) * inputBytes, inputType,
+                                        rec, weight.GetDataType(),
+                                        reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns + base),
+                                        FLOAT32, swiglu + (size_t)slot * inter,
+                                        1, hidden, columns, tile, stop, base, nullptr, downType, true);
+                                    op.Run();
+                                } else {
+                                    float *destination = output + (size_t)route * hidden + base;
+                                    MultiThreadGemmOp op(downInput + slot * downBytes, downType,
+                                        rec, weight.GetDataType(),
+                                        reinterpret_cast<uint8_t *>(destination), FLOAT32,
+                                        1, inter, columns, tile, stop);
+                                    op.Run();
+                                    MultiThreadDeepSeekV4NumasRoundOutputOp round(destination, tile, stop);
+                                    round.Run();
+                                }
                             }
                         }
-                        start += width;
-                        continue;
-                    }
-                    if (group.rows > 1 && (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
-                            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS)) {
-                        const int inner = phase == 0 ? hidden : inter;
-                        const size_t weightBytes = ggml_row_size(type, inner);
-                        for (int first = 0; first < group.rows; first += 8) {
-                            const int batch = std::min(8, group.rows - first);
-                            const void *inputs[8];
-                            float *outputs[8];
-                            for (int r = 0; r < batch; ++r) {
-                                const int slot = group.rowOffset + first + r, route = (*routes)[slot];
-                                inputs[r] = phase == 0 ? input + (route / topk) * inputBytes :
-                                    downInput + slot * downBytes;
-                                outputs[r] = phase == 0 ? gateUp + (size_t)slot * columns + base :
-                                    output + (size_t)route * hidden + base;
-                            }
-                            for (int c = column; c < column + width; ++c) {
-                                float values[8];
-                                const auto dot = type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ?
-                                    ggml_vec_dot_iq1_q8_K_batch : ggml_vec_dot_iq2_q8_K_batch;
-                                dot(type, inner, record + (size_t)c * weightBytes, inputs, values, batch);
-                                // Match LinearQ8K's bias-free +0, including signed zero.
-                                for (int r = 0; r < batch; ++r) outputs[r][c] = values[r] + 0.0f;
-                            }
-                            if (phase == 1) for (int r = 0; r < batch; ++r) {
-                                MultiThreadDeepSeekV4NumasRoundOutputOp round(outputs[r], column, column + width);
-                                round.Run();
-                            }
+                    };
+                    if (upRecord) {
+                        if (column < inter)
+                            runSlice(record, column, std::min(width, inter - column), 0);
+                        if (column + width > inter) {
+                            const int s1 = std::max(column, inter) - inter;
+                            const int e1 = column + width - inter;
+                            runSlice(const_cast<uint8_t *>(upRecord), s1, e1 - s1, inter);
                         }
-                        start += width;
-                        continue;
-                    }
-                    // Reuse one expert's cache-sized weight tile across all
-                    // routed rows, but retain the one-row dot/reduction tree.
-                    for (int tile = column; tile < column + width; tile += 64) {
-                        const int stop = std::min(tile + 64, column + width);
-                        for (int r = 0; r < group.rows; ++r) {
-                            const int slot = group.rowOffset + r;
-                            const int route = (*routes)[slot];
-                            if (phase == 0 && canonical) {
-                                MultiThreadGemmOp op(input + (route / topk) * inputBytes, inputType,
-                                    record, weight.GetDataType(),
-                                    reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns),
-                                    FLOAT32, 1, hidden, columns, tile, stop);
-                                op.Run();
-                            } else if (phase == 0) {
-                                MultiThreadGemmAndCrossSwigluOp op(
-                                    input + (route / topk) * inputBytes, inputType,
-                                    record, weight.GetDataType(),
-                                    reinterpret_cast<uint8_t *>(gateUp + (size_t)slot * columns + base),
-                                    FLOAT32, swiglu + (size_t)slot * inter,
-                                    1, hidden, columns, tile, stop, base, nullptr, downType, true);
-                                op.Run();
-                            } else {
-                                float *destination = output + (size_t)route * hidden + base;
-                                MultiThreadGemmOp op(downInput + slot * downBytes, downType,
-                                    record, weight.GetDataType(),
-                                    reinterpret_cast<uint8_t *>(destination), FLOAT32,
-                                    1, inter, columns, tile, stop);
-                                op.Run();
-                                MultiThreadDeepSeekV4NumasRoundOutputOp round(destination, tile, stop);
-                                round.Run();
-                            }
-                        }
+                    } else {
+                        runSlice(record, column, width, 0);
                     }
                 } else if (phase == 0) {
                     MultiThreadGemmAndCrossSwigluOp op(input + group.rowOffset * inputBytes, inputType,
@@ -2261,7 +2307,13 @@ namespace fastllm {
 
     struct NumasMoeHybridDecodeWorker : MultiThreadBaseOp, NumasMoeWorkerTiming {
         NumasMoeHybridDecodeQueue *queue = nullptr;
+        int staticTask = -1;
         void Run() override {
+            if (staticTask >= 0) {
+                if (staticTask < queue->tasks) queue->Run(staticTask);
+                Complete();
+                return;
+            }
             for (int task = queue->next.fetch_add(1, std::memory_order_relaxed);
                  task < queue->tasks;
                  task = queue->next.fetch_add(1, std::memory_order_relaxed)) {
@@ -2271,12 +2323,66 @@ namespace fastllm {
         }
     };
 
+    // Parallel block-256 V4.1 BF16/FP32 -> FP8(32) -> Q8_K input quantizer.
+    // Preserves exact per-block FP8 and Q8_K rounding while parallelizing
+    // across rows * (hidden / QK_K) blocks without intermediate full-row staging.
+    struct NumasV41Q8KInputWorker : MultiThreadBaseOp {
+        const float *floatSrc = nullptr;
+        uint8_t *dst = nullptr;
+        size_t rowStride = 0, blockStride = 0;
+        int hidden = 0, blocksPerRow = 0, firstBlock = 0, endBlock = 0;
+        bool roundBf16 = false;
+        void Run() override {
+            std::array<float, QK_K> vals;
+            for (int blk = firstBlock; blk < endBlock; ++blk) {
+                const int row = blk / blocksPerRow;
+                const int b = blk % blocksPerRow;
+                const float *src = floatSrc + size_t(row) * hidden + size_t(b) * QK_K;
+                if (roundBf16) {
+                    for (int j = 0; j < QK_K; ++j) vals[j] = RoundFloat32ToBFloat16RNE(src[j]);
+                } else {
+                    memcpy(vals.data(), src, sizeof(vals));
+                }
+                QuantizeDeepSeekV4FP8Activation(vals.data(), QK_K, 32);
+                ConvertFromFloat32(dst + size_t(row) * rowStride + size_t(b) * blockStride,
+                                   kGgufQ8K, vals.data(), 1, QK_K);
+            }
+        }
+    };
+
+    static void PackQ8KInput(std::vector<NumasV41Q8KInputWorker> &workers, AliveThreadPool *pool,
+                             int threads, const float *src, bool roundBf16,
+                             uint8_t *dst, int rows, int hidden, size_t stride) {
+        const int blocksPerRow = hidden / QK_K;
+        const int total = rows * blocksPerRow;
+        const auto interval = pool->curActivateThreadInterval;
+        const bool serial = interval.first != 0 || interval.second < threads;
+        const int count = serial ? 1 : std::max(1, std::min(threads, total));
+        const size_t blockBytes = GetDataBytes(kGgufQ8K, 1, QK_K);
+        workers.resize(count);
+        for (int t = 0; t < count; ++t) {
+            auto &w = workers[t];
+            w.floatSrc = src;
+            w.roundBf16 = roundBf16;
+            w.dst = dst;
+            w.rowStride = stride;
+            w.blockStride = blockBytes;
+            w.hidden = hidden;
+            w.blocksPerRow = blocksPerRow;
+            w.firstBlock = total * t / count;
+            w.endBlock = total * (t + 1) / count;
+            if (count == 1) w.Run(); else pool->PushOp(t, &w);
+        }
+        if (count > 1) for (int t = 0; t < count; ++t) pool->Wait(t);
+    }
+
     struct FastllmMoeDataManagerNumas {
             NumasMoeNativeScoredContext nativeScoredContext;
             std::vector<NumasMoeNativeScoredWorker> nativeScoredWorkers;
             NumasMoeDecodeContext decodeContext;
             std::vector<NumasMoeDecodeWorker> rowWorkers;
             std::vector<NumasMoeScoredPrepareWorker> scoredPrepareWorkers;
+            std::vector<NumasV41Q8KInputWorker> q8kInputWorkers;
             std::vector<std::unique_ptr<NumasMoeHybridDecodeQueue>> hybridDecodeQueues;
             std::vector<NumasMoeHybridDecodeWorker> hybridDecodeWorkers;
             std::vector<NumasMoeTaskList> decodeWorkers;
@@ -2286,6 +2392,9 @@ namespace fastllm {
             std::vector <float, alignedAllocator<float, 64> > gateUpOutput, swigluOutput, downOutput, reduceOutput;
             std::vector <float, alignedAllocator<float, 64> > inputFloat32;  // 当 input 非 FLOAT32 时暂存转成 float32 的数据
             std::vector <uint8_t, alignedAllocator<uint8_t, 64> > realInput, expandInput, downInput;
+            const float *preparedCanonicalInput = nullptr;
+            int preparedCanonicalRows = 0, preparedCanonicalHidden = 0;
+            DataType preparedCanonicalGateAct = DataType::FLOAT32;
             std::vector<int> activeExperts;
             std::vector<std::pair<int, float>> selectedExperts;
             std::vector<int> expertOrder;
@@ -4442,7 +4551,8 @@ namespace fastllm {
             Data **weights, const int32_t *indices, const int32_t *gpuIndices,
             int topk, int layer, const float *routeScores, float swigluLimit,
             const std::function<void()> &submitGpu, int activationQuantBlock = 32,
-            double *cpuElapsedUs = nullptr, bool canonical = false) {
+            double *cpuElapsedUs = nullptr, bool canonical = false,
+            const uint8_t *const *upWeights = nullptr) {
         HostMoePlacementScope placement(canonical || weights[2]->hostMoeUnbound);
         const bool scoredBfloat = routeScores != nullptr;
         // Either projection may require GGUF activation packing. A native gate
@@ -4506,11 +4616,15 @@ namespace fastllm {
                 return;
             }
         }
+        work.preparedCanonicalInput = nullptr;
         work.realInput.resize(GetDataBytes(gateAct, 1, hidden));
         work.gateUpOutput.resize(count * inter * 2);
         work.swigluOutput.resize(count * inter);
         work.downInput.resize(count * downBytes);
-        if (scoredBfloat && activationQuantBlock == 32 &&
+        if (canonical && scoredBfloat && activationQuantBlock == 32 && gateAct == kGgufQ8K && hidden % QK_K == 0) {
+            PackQ8KInput(work.q8kInputWorkers, pool, config->threads, input, false,
+                         work.realInput.data(), 1, hidden, work.realInput.size());
+        } else if (scoredBfloat && activationQuantBlock == 32 &&
             gateAct >= DataType::DATA_GGUF_FORMAT && gateAct < DataType::DATA_GGUF_FORMAT_END) {
             QuantizeNumasV41Input(work.realInput.data(), gateAct, 1, hidden,
                 reinterpret_cast<const uint8_t *>(input), DataType::FLOAT32);
@@ -4559,8 +4673,14 @@ namespace fastllm {
             context.rotated = rotatedFormat; context.transform = 0; context.totalWorkers = config->threads;
             if (rotatedFormat) work.expandInput.resize(size_t(count) * hidden * 2 * sizeof(float));
             context.rotatedInput = reinterpret_cast<float *>(work.expandInput.data());
-            struct ResetCanonical { NumasMoeDecodeContext &c; ~ResetCanonical() { c.canonical = false; c.rotated = false; c.transform = 0; } } reset{context};
-            context.weights = weights; context.experts = &experts;
+            struct ResetCanonical {
+                NumasMoeDecodeContext &c;
+                ~ResetCanonical() {
+                    c.canonical = false; c.rotated = false; c.transform = 0;
+                    c.upWeights = nullptr;
+                }
+            } reset{context};
+            context.weights = weights; context.upWeights = upWeights; context.experts = &experts;
             context.outputRoutes = &routes;
             context.input = work.realInput.data(); context.sharedInput = nullptr;
             context.downInput = work.downInput.data();
@@ -4587,14 +4707,19 @@ namespace fastllm {
             const int prepareBlock = rotatedFormat ? 128 : DeepSeekV4QuantizedPrepareBlock(downAct, inter, activationQuantBlock);
             const bool floating = downAct == FLOAT32 || downAct == FLOAT16 || downAct == BFLOAT16;
             if (prepareBlock || (floating && inter % activationQuantBlock == 0)) {
+                const int blk = prepareBlock ? prepareBlock : activationQuantBlock;
+                const int activeCnt = std::max(1, std::min(config->threads, count * (inter / blk)));
                 work.scoredPrepareWorkers.resize(config->threads);
-                for (int t = 0; t < config->threads; ++t) {
+                work.activeDecodeWorkers.resize(activeCnt);
+                for (int t = 0; t < activeCnt; ++t) {
+                    work.activeDecodeWorkers[t] = t;
                     auto &worker = work.scoredPrepareWorkers[t];
-                    worker.context = &context; worker.worker = t; worker.workers = config->threads;
-                    worker.block = prepareBlock ? prepareBlock : activationQuantBlock;
+                    worker.context = &context; worker.worker = t; worker.workers = activeCnt;
+                    worker.block = blk;
                     worker.activationQuantBlock = activationQuantBlock; worker.swigluLimit = swigluLimit;
                 }
-                runWorkers(work.scoredPrepareWorkers, false);
+                runWorkers(work.scoredPrepareWorkers, false,
+                           activeCnt < config->threads ? &work.activeDecodeWorkers : nullptr);
             } else {
                 for (int i = 0; i < count; ++i) {
                     PrepareDeepSeekV4DownInput(work.gateUpOutput.data() + (size_t)i * inter * 2,
@@ -4618,14 +4743,16 @@ namespace fastllm {
                 auto &owned = work.hybridDecodeQueues[node];
                 if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
                 auto &q = *owned;
-                q.weights = weights; q.routes = &routes; q.indices = indices; q.groups = nullptr;
+                q.weights = weights; q.upWeights = nullptr; q.routes = &routes; q.indices = indices; q.groups = nullptr;
                 q.input = work.realInput.data(); q.inputType = gateAct;
                 q.downInput = work.downInput.data(); q.downType = downAct;
                 q.gateUp = work.gateUpOutput.data(); q.swiglu = work.swigluOutput.data();
                 q.output = output; q.downBytes = downBytes;
                 q.hidden = hidden; q.inter = inter; q.node = node; q.nodes = config->numaCnt;
-                for (const auto &worker : config->numaToCpuDict[node])
+                for (const auto &worker : config->numaToCpuDict[node]) {
                     work.hybridDecodeWorkers[worker.first].queue = &q;
+                    work.hybridDecodeWorkers[worker.first].staticTask = -1;
+                }
             }
             for (int stage = 0; stage < 2; ++stage) {
                 for (int node = 0; node < config->numaCnt; ++node) {
@@ -4780,13 +4907,14 @@ namespace fastllm {
     }
 
     static bool ValidateCanonicalV41Experts(Data **weights, int weightsBatch,
-            const int32_t *indices, int topk) {
+            const int32_t *indices, int topk, const int32_t *owners = nullptr) {
         if (!weights || !indices || topk <= 0 ||
             weightsBatch < 4 || weightsBatch % 2 || !weights[2] || !weights[3]) return false;
         const int hidden = weights[2]->dims.size() == 2 ? weights[2]->dims[1] : 0;
         const int inter = weights[3]->dims.size() == 2 ? weights[3]->dims[1] : 0;
         if (hidden <= 0 || hidden % 256 || inter <= 0 || inter % 256) return false;
         for (int r = 0; r < topk; ++r) {
+            if (owners && owners[r] >= 0) continue;
             const int e = indices[r] + 1;
             if (e <= 0 || 2 * e + 1 >= weightsBatch) return false;
             for (int part = 0; part < 2; ++part) {
@@ -4805,12 +4933,13 @@ namespace fastllm {
 
     bool HostMoeCanonicalV41Decode(const float *input, float *output,
             Data **weights, int weightsBatch, const int32_t *indices,
-            const float *scores, int topk, float swigluLimit) {
+            const float *scores, int topk, float swigluLimit,
+            const uint8_t *const *upWeights) {
         if (!input || !output || !scores ||
             !ValidateCanonicalV41Experts(weights, weightsBatch, indices, topk)) return false;
         std::vector<int32_t> owners(topk, -1);
         NumasMoeDecodeExpertsImpl(input, output, weights, indices, owners.data(), topk,
-            0, scores, swigluLimit, {}, 32, nullptr, true);
+            0, scores, swigluLimit, {}, 32, nullptr, true, upWeights);
         return true;
     }
 
@@ -8848,15 +8977,17 @@ namespace fastllm {
             auto &owned = work.hybridDecodeQueues[node];
             if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
             auto &q = *owned;
-            q.weights = weights; q.groups = &groups;
+            q.weights = weights; q.upWeights = nullptr; q.groups = &groups;
             q.scoredExact = false; q.rotated = false;
             q.input = work.expandInput.data(); q.inputType = gateAct; q.inputBytes = inputBytes;
             q.downInput = work.downInput.data(); q.downType = downAct; q.downBytes = downBytes;
             q.gateUp = work.gateUpOutput.data(); q.swiglu = work.swigluOutput.data();
             q.output = work.downOutput.data();
             q.hidden = hidden; q.inter = inter; q.node = node; q.nodes = config->numaCnt;
-            for (const auto &worker : config->numaToCpuDict[node])
+            for (const auto &worker : config->numaToCpuDict[node]) {
                 work.hybridDecodeWorkers[worker.first].queue = &q;
+                work.hybridDecodeWorkers[worker.first].staticTask = -1;
+            }
         }
         for (int phase = 0; phase < 2; ++phase) {
             for (int node = 0; node < config->numaCnt; ++node) {
@@ -8994,7 +9125,8 @@ namespace fastllm {
         Data **weights, const int32_t *indices, const int32_t *gpuIndices,
         const float *scores, int topk, int layer, float swigluLimit,
         int activationQuantBlock, const std::function<void()> &submitted, double *cpuElapsedUs,
-        const float *canonicalInput = nullptr) {
+        const float *canonicalInput = nullptr, bool reusePreparedInput = false,
+        const uint8_t *const *upWeights = nullptr) {
         const bool canonical = canonicalInput != nullptr;
         const bool rotated = weights[2]->dataType == EXL3;
         HostMoePlacementScope placement(canonical || weights[2]->hostMoeUnbound);
@@ -9017,6 +9149,11 @@ namespace fastllm {
             ++groups.back().rows;
             experts.emplace_back(expert, scores[routes[i]]);
         }
+        // Schedule the most expensive expert groups first. Their rowOffset
+        // still points into the stable route table; no projection or sum
+        // changes precision, source row or destination.
+        if (canonical && groups.size() > 1 && groups.size() != routes.size())
+            SortMoeGroups(groups);
         const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], count = routes.size();
         const DataType gateAct = canonical ? weights[2]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[2], 1);
         const DataType downAct = canonical ? weights[3]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[3], 1);
@@ -9054,62 +9191,89 @@ namespace fastllm {
         } reset{context};
         const bool batchInput = activationQuantBlock == 32 &&
             gateAct >= DATA_GGUF_FORMAT && gateAct < DATA_GGUF_FORMAT_END;
-        work.inputFloat32.resize(size_t(batchInput ? rows : 1) * hidden);
-        work.realInput.resize(rows * inputBytes);
+        const bool reuseInput = canonical && reusePreparedInput && batchInput &&
+            work.preparedCanonicalInput == canonicalInput &&
+            work.preparedCanonicalRows == rows &&
+            work.preparedCanonicalHidden == hidden &&
+            work.preparedCanonicalGateAct == gateAct &&
+            work.realInput.size() >= size_t(rows) * inputBytes;
         work.gateUpOutput.resize((size_t)count * 2 * inter);
         work.swigluOutput.resize((size_t)count * inter);
         work.downInput.resize(count * downBytes);
         if (rotated) work.expandInput.resize(size_t(count) * 2 * hidden * sizeof(float));
-        for (int row = 0; row < rows; ++row) {
-            auto *values = work.inputFloat32.data() + (batchInput ? size_t(row) * hidden : 0);
-            for (int c = 0; c < hidden; ++c)
-                values[c] = canonical ? RoundFloat32ToBFloat16RNE(canonicalInput[(size_t)row * hidden + c]) :
-                    BFloat16BitsToFloat32(input[(size_t)row * hidden + c]);
-            if (batchInput) continue;
-            if (!rotated && activationQuantBlock == 32)
-                QuantizeNumasV41Input(work.realInput.data() + row * inputBytes, gateAct, 1, hidden,
-                    reinterpret_cast<const uint8_t *>(values), FLOAT32);
-            else
-                RunMultiThreadConvertFromFloat32(work.realInput.data() + row * inputBytes,
-                    gateAct, values, 1, hidden, pool);
+        if (!reuseInput) {
+            work.preparedCanonicalInput = nullptr;
+            work.realInput.resize(rows * inputBytes);
+            if (canonical && batchInput && gateAct == kGgufQ8K && hidden % QK_K == 0) {
+                PackQ8KInput(work.q8kInputWorkers, pool, config->threads, canonicalInput, true,
+                             work.realInput.data(), rows, hidden, inputBytes);
+            } else {
+                work.inputFloat32.resize(size_t(batchInput ? rows : 1) * hidden);
+                for (int row = 0; row < rows; ++row) {
+                    auto *values = work.inputFloat32.data() + (batchInput ? size_t(row) * hidden : 0);
+                    for (int c = 0; c < hidden; ++c)
+                        values[c] = canonical ? RoundFloat32ToBFloat16RNE(canonicalInput[(size_t)row * hidden + c]) :
+                            BFloat16BitsToFloat32(input[(size_t)row * hidden + c]);
+                    if (batchInput) continue;
+                    if (!rotated && activationQuantBlock == 32)
+                        QuantizeNumasV41Input(work.realInput.data() + row * inputBytes, gateAct, 1, hidden,
+                            reinterpret_cast<const uint8_t *>(values), FLOAT32);
+                    else
+                        RunMultiThreadConvertFromFloat32(work.realInput.data() + row * inputBytes,
+                            gateAct, values, 1, hidden, pool);
+                }
+                // Reuse the existing per-row workers once for the entire batch.
+                // Quantization boundaries and rounding stay identical to decode;
+                // calling with one row at a time had disabled all parallelism here.
+                if (batchInput)
+                    QuantizeNumasV41Input(work.realInput.data(), gateAct, rows, hidden,
+                        reinterpret_cast<const uint8_t *>(work.inputFloat32.data()), FLOAT32);
+            }
+            if (canonical && batchInput) {
+                work.preparedCanonicalInput = canonicalInput;
+                work.preparedCanonicalRows = rows;
+                work.preparedCanonicalHidden = hidden;
+                work.preparedCanonicalGateAct = gateAct;
+            }
         }
-        // Reuse the existing per-row workers once for the entire batch.
-        // Quantization boundaries and rounding stay identical to decode;
-        // calling with one row at a time had disabled all parallelism here.
-        if (batchInput)
-            QuantizeNumasV41Input(work.realInput.data(), gateAct, rows, hidden,
-                reinterpret_cast<const uint8_t *>(work.inputFloat32.data()), FLOAT32);
+        const bool staticSingleExpert = groups.size() == 1;
         work.hybridDecodeQueues.resize(config->numaCnt);
         work.hybridDecodeWorkers.resize(config->threads);
         for (int node = 0; node < config->numaCnt; ++node) {
             auto &owned = work.hybridDecodeQueues[node];
             if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
             auto &q = *owned;
-            q.weights = weights; q.groups = &groups; q.routes = &routes; q.scoredExact = true; q.topk = topk;
+            q.weights = weights; q.upWeights = upWeights; q.groups = &groups; q.routes = &routes; q.scoredExact = true; q.topk = topk;
             q.canonical = canonical; q.rotated = rotated;
             q.rotatedInput = reinterpret_cast<float *>(work.expandInput.data());
             q.input = work.realInput.data(); q.inputType = gateAct; q.inputBytes = inputBytes;
             q.downInput = work.downInput.data(); q.downType = downAct; q.downBytes = downBytes;
             q.gateUp = work.gateUpOutput.data(); q.swiglu = work.swigluOutput.data(); q.output = output;
             q.hidden = hidden; q.inter = inter; q.node = node; q.nodes = config->numaCnt;
-            for (const auto &worker : config->numaToCpuDict[node]) work.hybridDecodeWorkers[worker.first].queue = &q;
+            const auto &nodeWorkers = config->numaToCpuDict[node];
+            for (int r = 0; r < (int)nodeWorkers.size(); ++r) {
+                auto &w = work.hybridDecodeWorkers[nodeWorkers[r].first];
+                w.queue = &q;
+                w.staticTask = staticSingleExpert ? r : -1;
+            }
         }
-        auto runWorkers = [&](auto &workers, bool gate) {
+        auto runWorkers = [&](auto &workers, bool gate, int activeCount = -1) {
+            const int nThreads = activeCount > 0 ? std::min(activeCount, config->threads) : config->threads;
             const double start = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0;
             if (cpuElapsedUs) workUs += start - hostStart;
             const auto interval = pool->curActivateThreadInterval;
             const bool serial = interval.first != 0 || interval.second < config->threads;
-            for (auto &worker : workers) worker.measureTime = cpuElapsedUs != nullptr;
-            for (int t = 0; t < config->threads; ++t) {
+            for (int t = 0; t < nThreads; ++t) workers[t].measureTime = cpuElapsedUs != nullptr;
+            for (int t = 0; t < nThreads; ++t) {
                 if (serial) workers[t].Run();
                 else pool->PushOp(t, &workers[t]);
             }
             try { if (gate && submitted) submitted(); }
-            catch (...) { if (!serial) for (int t = 0; t < config->threads; ++t) pool->Wait(t); throw; }
-            if (!serial) for (int t = 0; t < config->threads; ++t) pool->Wait(t);
+            catch (...) { if (!serial) for (int t = 0; t < nThreads; ++t) pool->Wait(t); throw; }
+            if (!serial) for (int t = 0; t < nThreads; ++t) pool->Wait(t);
             if (cpuElapsedUs) {
                 double completed = start;
-                for (const auto &worker : workers) completed = std::max(completed, worker.completedUs);
+                for (int t = 0; t < nThreads; ++t) completed = std::max(completed, workers[t].completedUs);
                 workUs += completed - start;
                 hostStart = NumasProfileNowMs() * 1000;
             }
@@ -9133,7 +9297,8 @@ namespace fastllm {
             for (auto &owned : work.hybridDecodeQueues) {
                 auto &q = *owned; q.phase = phase;
                 q.units = groups.size() * (phase == 0 ? 2 * inter : hidden) / config->numaCnt / (rotated ? 16 : 4);
-                q.tasks = std::min(q.units, 3 * (int)config->numaToCpuDict[q.node].size());
+                const int blocks = staticSingleExpert ? 1 : (canonical && groups.size() > 1 ? 5 : 3);
+                q.tasks = std::min(q.units, blocks * (int)config->numaToCpuDict[q.node].size());
                 q.next.store(0, std::memory_order_relaxed);
             }
             runWorkers(work.hybridDecodeWorkers, phase == 0);
@@ -9141,14 +9306,16 @@ namespace fastllm {
                 const int prepareBlock = rotated ? 128 : DeepSeekV4QuantizedPrepareBlock(downAct, inter, activationQuantBlock);
                 const bool floating = downAct == FLOAT32 || downAct == FLOAT16 || downAct == BFLOAT16;
                 if (prepareBlock || (floating && inter % activationQuantBlock == 0)) {
+                    const int blk = prepareBlock ? prepareBlock : activationQuantBlock;
+                    const int activeCnt = std::max(1, std::min(config->threads, count * (inter / blk)));
                     work.scoredPrepareWorkers.resize(config->threads);
-                    for (int t = 0; t < config->threads; ++t) {
+                    for (int t = 0; t < activeCnt; ++t) {
                         auto &worker = work.scoredPrepareWorkers[t];
-                        worker.context = &context; worker.worker = t; worker.workers = config->threads;
-                        worker.block = prepareBlock ? prepareBlock : activationQuantBlock;
+                        worker.context = &context; worker.worker = t; worker.workers = activeCnt;
+                        worker.block = blk;
                         worker.activationQuantBlock = activationQuantBlock; worker.swigluLimit = swigluLimit;
                     }
-                    runWorkers(work.scoredPrepareWorkers, false);
+                    runWorkers(work.scoredPrepareWorkers, false, activeCnt);
                 } else {
                     for (int i = 0; i < count; ++i)
                         PrepareDeepSeekV4DownInput(work.gateUpOutput.data() + (size_t)i * inter * 2,
@@ -9166,11 +9333,12 @@ namespace fastllm {
 
     bool HostMoeCanonicalV41Batch(const float *input, float *output, int rows,
             Data **weights, int weightsBatch, const int32_t *indices,
-            const float *scores, float swigluLimit) {
-        if (!input || !output || !scores ||
-            !ValidateCanonicalV41Experts(weights, weightsBatch, indices, rows)) return false;
-        NumasMoePackedVerifyBatchExact(nullptr, output, rows, weights, indices, nullptr,
-            scores, 1, 0, swigluLimit, 32, {}, nullptr, input);
+            const float *scores, float swigluLimit, int topk, const int32_t *owners,
+            bool reusePreparedInput, const uint8_t *const *upWeights) {
+        if (!input || !output || !scores || rows <= 0 || topk <= 0 || rows > INT_MAX / topk ||
+            !ValidateCanonicalV41Experts(weights, weightsBatch, indices, rows * topk, owners)) return false;
+        NumasMoePackedVerifyBatchExact(nullptr, output, rows, weights, indices, owners,
+            scores, topk, 0, swigluLimit, 32, {}, nullptr, input, reusePreparedInput, upWeights);
         return true;
     }
 
