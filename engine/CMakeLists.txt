@@ -236,7 +236,7 @@ target_compile_definitions(dsv41_engine PUBLIC USE_CUDA USE_NUMAS PRIVATE
     FASTLLM_ENABLE_DSV4_WOA_DEEPGEMM_SM120
     FASTLLM_USE_MAYA_EXL3)
 target_compile_options(dsv41_engine PRIVATE
-    "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-pthread;-ffunction-sections;-fdata-sections>"
+    "$<$<COMPILE_LANGUAGE:CXX>:$<$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>:-march=native>;-pthread;-ffunction-sections;-fdata-sections>"
     "$<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>")
 target_link_libraries(dsv41_engine PUBLIC fastllm::host PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl dl pthread)
 target_link_options(dsv41_engine PRIVATE -Wl,--gc-sections -Wl,--no-undefined)
@@ -342,7 +342,7 @@ set_property(SOURCE
     APPEND PROPERTY COMPILE_OPTIONS "-mavx512bf16;-mavx512f;-mavx512bw;-mavx512vl;-mamx-tile;-mamx-bf16")
 set_property(SOURCE
     src/devices/cpu/avx512bf16.cpp
-    APPEND PROPERTY COMPILE_OPTIONS "-mavx512bf16;-mavx512f;-mavx512bw;-mavx512vl")
+    APPEND PROPERTY COMPILE_OPTIONS "-mavx512bf16;-mavx512f;-mavx512bw;-mavx512vl;-mf16c")
 set_property(SOURCE
     src/devices/cpu/avx512f.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl")

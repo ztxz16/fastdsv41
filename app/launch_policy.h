@@ -1,7 +1,7 @@
 #pragma once
-#include "launch_v1.h"
+#include <fastllm_runtime/hub/launch_v1.h>
 namespace fhlaunch {
-struct DeepSeek {
+struct DeepSeek : LaunchDefaults {
     static constexpr const char *name="fastdsv41", *method="dspark", *port="--port";
     static constexpr bool modelId=false;
     static constexpr int sm=120;
