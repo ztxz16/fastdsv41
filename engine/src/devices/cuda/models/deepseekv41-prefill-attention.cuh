@@ -50,7 +50,7 @@ __global__ void V41PrefillCandidates(const int32_t *compressed, int32_t *output,
     output[size_t(token) * width + c] = id;
 }
 
-static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
+static bool V41TrySm7xPrefillAttention(const Data &q, const Data &chunk,
                                       const Data *ring, const Data *compressed,
                                       const Data *indices, const Data &sink,
                                       int window, int start, float scale,
@@ -63,7 +63,7 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
         q.multiDeviceData || chunk.multiDeviceData || sink.multiDeviceData ||
         chunk.dataDeviceIds != q.dataDeviceIds || sink.dataDeviceIds != q.dataDeviceIds ||
         !std::isfinite(scale) || scale <= 0 || scale > 1 ||
-        FastllmCudaGraphIsCapturing() || !V41IsSm75()) return false;
+        FastllmCudaGraphIsCapturing() || !V41IsSm7x()) return false;
     if (ring && (ring->multiDeviceData || ring->dims[0] != 1 || ring->dataDeviceIds != q.dataDeviceIds)) return false;
     const bool hasCompressed = compressed && indices;
     if (hasCompressed && (compressed->multiDeviceData || indices->multiDeviceData ||
@@ -117,7 +117,7 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
     // A single tiny, non-FP16 query must not force the preceding
     // tiles (or every other token in the chunk) back to scalar math.
     int *fallbackRows = unsafe + 1;
-    if (!FastllmCudaSm75PrefillAttention(q, latent, selected, scale, output, &sink, fallbackRows))
+    if (!FastllmCudaSm7xPrefillAttention(q, latent, selected, scale, output, &sink, fallbackRows))
         return false;
     V41SparseAttentionKernel<__nv_bfloat16, kAttnHeadsPerBlock, true, 1, true>
         <<<dim3(rows, heads / kAttnHeadsPerBlock), kAttnThreads, 0, cudaStreamPerThread>>>(
@@ -130,5 +130,5 @@ static bool V41TrySm75PrefillAttention(const Data &q, const Data &chunk,
             static_cast<const float *>(sink.cudaData), rows, heads, 512, window, cap, top, start,
             scale, static_cast<__nv_bfloat16 *>(output.cudaData), ringMode, ringPacked ? ring->dims[2] : 0,
             cmpMode, cmpPacked ? compressed->dims[2] : 0, nullptr, fallbackRows);
-    return V41CheckLaunch("Sm75PrefillRows");
+    return V41CheckLaunch("Sm7xPrefillRows");
 }

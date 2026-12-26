@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cstdint>
 #include "../fastllm-hybrid-prefill.cuh"
 #include <algorithm>
@@ -7,8 +8,9 @@
 #include <map>
 
 namespace {
-// SM75 sparse prefill. BF16 operands are packed losslessly, with FP32
+// SM7x sparse prefill. BF16 operands are packed losslessly, with FP32
 // dot products and a three-component FP16 probability expansion plus residual.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 700
 __device__ __forceinline__ void GlmMma1688(float *d, uint32_t a0, uint32_t a1, uint32_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile(
@@ -23,6 +25,7 @@ __device__ __forceinline__ uint32_t GlmHalfPair(const half *x) {
 __device__ __forceinline__ uint32_t GlmHalfPair(half a, half b) {
     return uint32_t(__half_as_ushort(a)) | (uint32_t(__half_as_ushort(b)) << 16);
 }
+#endif
 __global__ void GlmPackVectors(const __nv_bfloat16 *x, half *out, int *exponents, int *bad,
                               const float *sink = nullptr, int heads = 0, int *fallbackRows = nullptr) {
     const int v = blockIdx.x, tid = threadIdx.x;
@@ -57,24 +60,101 @@ __global__ void GlmPackVectors(const __nv_bfloat16 *x, half *out, int *exponents
     if (!valid)
         atomicExch(fallbackRows ? fallbackRows + v / heads : bad, 1);
 }
-constexpr int kGlmPrefillSharedBytes =
-    (32 * 520 + 16 * 520 + 3 * 32 * 24) * 2 + (2 * 32 * 16 + 32 * 24 + 32 * 3) * 4 + 16 * 2 * 4;
+constexpr int GlmPrefillSharedBytes(int splits) {
+    return (32 * 520 + 16 * 520 + 3 * 32 * 24) * 2 + (splits * 32 * 16 + 32 * 24 + 32 * 3) * 4 + 16 * 2 * 4;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// WMMA fragment layout is opaque on Volta. Publish each warp's 16x16 tile
+// through aligned shared memory before applying per-head scales/rounding.
+namespace wm = nvcuda::wmma;
+using GlmAcc = wm::fragment<wm::accumulator, 16, 16, 16, float>;
+using GlmA = wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major>;
+__device__ __forceinline__ void GlmVoltaQK(const half *queries, const half *keys, float *score,
+                                          int group, int split) {
+    GlmAcc dots;
+    wm::fill_fragment(dots, 0.f);
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        GlmA a;
+        wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+        wm::load_matrix_sync(a, queries + group * 16 * 520 + split * 128 + k, 520);
+        wm::load_matrix_sync(b, keys + split * 128 + k, 520);
+        wm::mma_sync(dots, a, b, dots);
+    }
+    wm::store_matrix_sync(score + (split * 2 + group) * 256, dots, 16, wm::mem_row_major);
+}
+
+// The score planes are dead after softmax. Reuse them for one PV tile
+// per warp; no output fragments or full-sized partials spill to global memory.
+__device__ __forceinline__ void GlmVoltaPV(const half *prob, const half *keys, const float *residual,
+                                          const float *alpha, float *tile, float *out,
+                                          int group, int column, int lane) {
+    GlmA a[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+        wm::load_matrix_sync(a[j], prob + (j * 32 + group * 16) * 24, 24);
+    const int h = group * 16 + lane / 16;
+    bool nonzero = false;
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+        nonzero |= residual[(h + 2 * r) * 24 + lane % 16] != 0.f;
+    const bool adjust = __any_sync(0xffffffff, nonzero);
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+        wm::load_matrix_sync(b, keys + column + n * 16, 520);
+        GlmAcc v[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            wm::fill_fragment(v[j], 0.f);
+            wm::mma_sync(v[j], a[j], b, v[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < GlmAcc::num_elements; ++j)
+            v[0].x[j] += (v[1].x[j] + v[2].x[j] * (1.f / 2048.f)) * (1.f / 2048.f);
+        wm::store_matrix_sync(tile, v[0], 16, wm::mem_row_major);
+        __syncwarp();
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+            out[n * 8 + r] = out[n * 8 + r] * alpha[h + r * 2] + tile[lane + r * 32];
+        __syncwarp();
+        if (adjust) {
+#pragma unroll 1
+            for (int k = 0; k < 16; ++k) {
+                const float x = __half2float(keys[k * 520 + column + n * 16 + lane % 16]);
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    out[n * 8 + r] = fmaf(residual[(h + r * 2) * 24 + k], x, out[n * 8 + r]);
+            }
+        }
+    }
+}
+#endif
 __global__ void __launch_bounds__(256)
     GlmPrefillAttention(const half *q, const half *kv, const int *qexp, const int *kexp, const int *indices,
                         int count, int cap, int heads, float scale, __nv_bfloat16 *out,
                         const float *sink, const int *fallbackRows) {
     if (fallbackRows && fallbackRows[blockIdx.y]) return;
-    extern __shared__ unsigned char bytes[];
+    extern __shared__ __align__(32) unsigned char bytes[];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int splits = 4;
+#else
+    constexpr int splits = 2;
+#endif
     half *queries = reinterpret_cast<half *>(bytes);
     half *keys = queries + 32 * 520;
     half *prob = keys + 16 * 520;
     float *score = reinterpret_cast<float *>(prob + 3 * 32 * 24);
-    float *residual = score + 2 * 32 * 16;
+    float *residual = score + splits * 32 * 16;
     float *state = residual + 32 * 24;
     int *ids = reinterpret_cast<int *>(state + 32 * 3);
     int *exps = ids + 16;
     const int token = blockIdx.y, head = blockIdx.x * 32, tid = threadIdx.x, warp = tid / 32, lane = tid % 32,
-              g = lane / 4, t = lane % 4, hg = warp / 4, vg = warp % 4;
+              hg = warp / 4, vg = warp % 4;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 700
+    const int g = lane / 4, t = lane % 4;
+#endif
     indices += size_t(token) * count;
     q += size_t(token) * heads * 512;
     qexp += size_t(token) * heads;
@@ -87,7 +167,11 @@ __global__ void __launch_bounds__(256)
         state[32 + tid] = sink ? 1.f : 0.f;
         state[64 + tid] = 0.f;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float acc[64] = {};
+#else
     float acc[16][4] = {};
+#endif
     uint4 staged[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -118,6 +202,9 @@ __global__ void __launch_bounds__(256)
                             : make_uint4(0, 0, 0, 0);
         }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        GlmVoltaQK(queries, keys, score, hg, vg);
+#else
         float dots[4] = {};
         const int split = warp % 2, cgroup = (warp / 2) % 2;
 #pragma unroll
@@ -131,6 +218,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int z = 0; z < 4; z++)
             score[split * 32 * 16 + (hg * 16 + g + (z / 2) * 8) * 16 + cgroup * 8 + t * 2 + z % 2] = dots[z];
+#endif
         __syncthreads();
         // Eight threads per head maintain its online softmax state.
         int h = tid / 8, c0 = tid % 8;
@@ -139,10 +227,10 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int j = 0; j < 2; j++) {
             int c = c0 + j * 8;
-            float v = ids[c] >= 0 ? ldexpf(score[h * 16 + c] + score[32 * 16 + h * 16 + c],
-                                           -queryExponent - exps[c]) *
-                                        scale
-                                  : -INFINITY;
+            const int at = h * 16 + c;
+            float dot = score[at] + score[32 * 16 + at];
+            if constexpr (splits == 4) dot += score[64 * 16 + at] + score[96 * 16 + at];
+            float v = ids[c] >= 0 ? ldexpf(dot, -queryExponent - exps[c]) * scale : -INFINITY;
             values[j] = v;
             m = fmaxf(m, v);
         }
@@ -176,6 +264,9 @@ __global__ void __launch_bounds__(256)
             state[64 + h] = alpha;
         }
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        GlmVoltaPV(prob, keys, residual, state + 64, score + warp * 256, acc, hg, vg * 128, lane);
+#else
 #pragma unroll
         for (int n = 0; n < 16; n++)
             for (int z = 0; z < 4; z++)
@@ -215,8 +306,19 @@ __global__ void __launch_bounds__(256)
                                  __half2float(keys[c * 520 + vg * 128 + n * 8 + t * 2 + z % 2]), acc[n][z]);
             }
         }
+#endif
         __syncthreads();
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#pragma unroll
+    for (int n = 0; n < 8; ++n)
+        for (int r = 0; r < 8; ++r) {
+            const int h = hg * 16 + lane / 16 + r * 2, d = vg * 128 + n * 16 + lane % 16;
+            const float denominator = state[32 + h];
+            out[(size_t(token) * heads + head + h) * 512 + d] =
+                __float2bfloat16_rn(denominator > 0 ? acc[n * 8 + r] * (1.f / 1024.f) / denominator : 0.f);
+        }
+#else
 #pragma unroll
     for (int n = 0; n < 16; n++)
         for (int z = 0; z < 4; z++) {
@@ -225,16 +327,18 @@ __global__ void __launch_bounds__(256)
             out[(size_t(token) * heads + head + h) * 512 + d] =
                 __float2bfloat16_rn(denominator > 0 ? acc[n][z] * (1.f / 1024.f) / denominator : 0.f);
         }
+#endif
 }
 
 } // namespace
 
 // Callers validate shapes, strides and devices. Input buffers must survive a
 // late packing failure so the caller can recompute every row in fallback.
-bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::Data &latent,
+bool FastllmCudaSm7xPrefillAttention(const fastllm::Data &query, const fastllm::Data &latent,
                                     const fastllm::Data &indices, float scale, fastllm::Data &output,
                                     const fastllm::Data *sink, int *fallbackRows) {
-    if (FastllmCudaRuntimeArch() != 75 || query.dims[1] < 128 || !std::isfinite(scale) || scale <= 0 ||
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 70 && arch != 75) || query.dims[1] < 128 || !std::isfinite(scale) || scale <= 0 ||
         scale > 1)
         return false;
     if (output.cudaData) {
@@ -251,7 +355,8 @@ bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
         return false;
-    // Do not admit a kernel JITed from a pre-Turing PTX fallback body.
+    const int shared = GlmPrefillSharedBytes(arch == 70 ? 4 : 2);
+    // The shared layout depends on the compiled image, not just the device.
     static std::mutex mutex;
     static std::map<int, bool> available;
     {
@@ -261,9 +366,10 @@ bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::
         if (it == available.end()) {
             cudaFuncAttributes attr{};
             const bool ready =
-                cudaFuncGetAttributes(&attr, GlmPrefillAttention) == cudaSuccess && attr.ptxVersion >= 75 &&
+                cudaFuncGetAttributes(&attr, GlmPrefillAttention) == cudaSuccess &&
+                (arch == 70 ? attr.ptxVersion == 70 : attr.ptxVersion >= 75) &&
                 cudaFuncSetAttribute(GlmPrefillAttention, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     kGlmPrefillSharedBytes) == cudaSuccess;
+                                     shared) == cudaSuccess;
             it = available.emplace(device, ready).first;
         }
         if (!it->second)
@@ -322,7 +428,7 @@ bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query, const fastllm::
             if (invalid)
                 return false;
         }
-        GlmPrefillAttention<<<dim3(heads / 32, n), 256, kGlmPrefillSharedBytes, stream>>>(
+        GlmPrefillAttention<<<dim3(heads / 32, n), 256, shared, stream>>>(
             q, kv, qe, ke, static_cast<const int *>(indices.cudaData) + size_t(first) * count, count,
             capacity, heads, scale,
             static_cast<__nv_bfloat16 *>(output.cudaData) + size_t(first) * heads * 512,

@@ -7373,7 +7373,7 @@ bool FastllmCudaGlm5NextHybridSparseAttention(const fastllm::Data &query,
         query.dataDeviceIds != latent.dataDeviceIds || query.dataDeviceIds != indices.dataDeviceIds ||
         !V41IsSm75()) return false;
     const int tokens = query.dims[1], heads = query.dims[2], count = indices.dims[2];
-    if (tokens >= 128 && FastllmCudaSm75PrefillAttention(
+    if (tokens >= 128 && FastllmCudaSm7xPrefillAttention(
             query, latent, indices, scale, output)) return true;
     // Bound scratch independently of prompt length. Keep the reference dot,
     // denominator and PV accumulation order, including every BF16 boundary.
@@ -7769,7 +7769,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
 #endif
 
     if (!legacyAttention && !referenceMath &&
-        V41TrySm75PrefillAttention(q, chunkKV, hasRing ? ringKV : nullptr,
+        V41TrySm7xPrefillAttention(q, chunkKV, hasRing ? ringKV : nullptr,
             hasCmp ? compressedKV : nullptr, hasCmp ? cmpIdx : nullptr, attnSink,
             windowSize, startPos, softmaxScale, ringMode, cmpMode, output)) return true;
     if (FastllmCudaGetThreadError()) return false;
@@ -8647,6 +8647,7 @@ struct V41FullDecodePlan {
     std::shared_ptr<void> attentionWorkspace;
     size_t attentionWorkspaceBytes = 0;
     bool tiledScalar = false;
+    bool reuseCoefficients = false;
 #endif
 #ifdef FASTLLM_ENABLE_DSV41_FLASHMLA
     std::shared_ptr<FastllmV41MlaWorkspace> mla;
@@ -9437,6 +9438,11 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
         // sequential layers just like the FP16 backend; OOM keeps scalar replay.
         p->tiledScalar = true;
         p->attentionWorkspaceBytes = size_t(c.batch) * keys * ((512 + c.heads) * sizeof(float) + sizeof(int32_t));
+        // Share the online softmax across PV tiles only with enough warps
+        // to amortize the extra pass. Keep short decode on the single pass.
+        p->reuseCoefficients = c.batch >= 4 && c.heads >= 32 && keys >= 128;
+        if (p->reuseCoefficients)
+            p->attentionWorkspaceBytes += size_t(c.batch) * c.heads * (keys * sizeof(float2) + sizeof(float));
     }
     if (p->attentionWorkspaceBytes) {
         void *storage = nullptr;
@@ -10429,8 +10435,10 @@ static bool V41RunAttention(V41FullDecodePlan *p, bool allIndices) {
             const int keys = c.window + (c.ratio ? c.topK : 0);
             const size_t count = size_t(c.batch) * keys;
             auto *rows = static_cast<float *>(p->attentionWorkspace.get());
-            auto *scores = rows + count * 512;
-            auto *valid = reinterpret_cast<int32_t *>(scores + count * c.heads);
+            auto *coeff = reinterpret_cast<float2 *>(rows + count * 512);
+            auto *scores = p->reuseCoefficients ? reinterpret_cast<float *>(coeff + count * c.heads) : rows + count * 512;
+            auto *inv = scores + count * c.heads;
+            auto *valid = reinterpret_cast<int32_t *>(inv + (p->reuseCoefficients ? c.batch * c.heads : 0));
             V41Sm75QuantizedAttention params{};
             params.window = params.windowCount = c.window;
             params.topWidth = keys - c.window;
@@ -10438,9 +10446,17 @@ static bool V41RunAttention(V41FullDecodePlan *p, bool allIndices) {
                 params, rows, valid, p->attention);
             V41Sm75QuantizedAttentionScores<true, 4, 16><<<dim3((keys + 15) / 16, (c.heads + 3) / 4, c.batch),
                 128, 0, cudaStreamPerThread>>>(static_cast<const __nv_bfloat16 *>(b.q), rows, valid, keys, c.heads, scores);
-            V41Sm75QuantizedAttentionValues<true><<<dim3(c.heads, 8, c.batch), 64, 0, cudaStreamPerThread>>>(
-                rows, valid, scores, static_cast<const float *>(b.sink), keys, c.heads,
-                c.softmaxScale, static_cast<__nv_bfloat16 *>(b.output));
+            const auto *sink = static_cast<const float *>(b.sink);
+            auto *output = static_cast<__nv_bfloat16 *>(b.output);
+            if (p->reuseCoefficients) {
+                V41Sm75QuantizedAttentionCoefficients<<<dim3(c.heads, c.batch), 32, 0, cudaStreamPerThread>>>(
+                    valid, scores, sink, keys, c.heads, c.softmaxScale, coeff, inv);
+                V41Sm75QuantizedAttentionValues<true, true, 2, 8><<<dim3((c.heads + 1) / 2, 8, c.batch),
+                    64, 0, cudaStreamPerThread>>>(rows, valid, scores, sink, keys, c.heads, c.softmaxScale, output, coeff, inv);
+            } else {
+                V41Sm75QuantizedAttentionValues<true><<<dim3(c.heads, 8, c.batch), 64, 0, cudaStreamPerThread>>>(
+                    rows, valid, scores, sink, keys, c.heads, c.softmaxScale, output);
+            }
             return V41CheckLaunch("FullDecodeTiledScalarAttention");
         }
 #endif

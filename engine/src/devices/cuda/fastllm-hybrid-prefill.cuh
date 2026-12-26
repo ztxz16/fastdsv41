@@ -22,7 +22,7 @@ bool FastllmCudaHybridBf16Gemm(const __nv_bfloat16 *input,
         int inputStride = 0);
 // With fallbackRows, a true result still requires the caller to fill
 // flagged query rows. An invalid shared KV always rejects the whole call.
-bool FastllmCudaSm75PrefillAttention(const fastllm::Data &query,
+bool FastllmCudaSm7xPrefillAttention(const fastllm::Data &query,
         const fastllm::Data &latent, const fastllm::Data &indices,
         float scale, fastllm::Data &output, const fastllm::Data *sink = nullptr,
         int *fallbackRows = nullptr);
