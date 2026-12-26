@@ -486,6 +486,7 @@ struct NativeMoeMailbox {
     };
     struct Layer {
         bool mixedMma = false;
+        bool batchBlock32 = false;
         NativeMoeControl *host = nullptr, *mapped = nullptr;
         float *hostData = nullptr, *mappedData = nullptr;
         std::shared_ptr<ComputeScratch> compute;
@@ -857,11 +858,11 @@ struct NativeMoeMailbox {
     void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout) {
         auto &box = *w.host;
         const bool probe = w.fullGraph ? w.probe.Due(w.cost.calls, w.table, w.timed) : w.cost.PeriodicProbe();
-        const bool grouped = GroupedCosts(w);
+        const bool grouped = GroupedCosts(w) || w.batchBlock32;
         fastllm::VerifyPlan plan{box.staged(), box.gpu(), box.stagedExperts, box.stagedSlots};
         using Upload = fastllm::VerifyPlan::Upload;
         if (CompressedBatch(w)) plan.upload = Upload::BatchExperts;
-        else if (layout.deepSeekV41 && layout.weightType == fastllm::DATA_GGUF_FORMAT && !group.exchange)
+        else if (w.batchBlock32 || (layout.deepSeekV41 && layout.weightType == fastllm::DATA_GGUF_FORMAT && !group.exchange))
             plan.upload = Upload::BatchRoutes;
         if (!fastllm::PlanVerification(w.cost, grouped, probe, layout.experts, w.routes,
                                        box.ids(), box.resident(), plan))
@@ -898,7 +899,8 @@ struct NativeMoeMailbox {
                 true, 32, {}, nullptr, group.cpuDecodeReady);
             const int units = grouped ? plan.misses - w.staged : cpuRoutes;
             const double elapsed = HybridNowUs() - begin;
-            if (plan.upload != Upload::Pipelined && cpuRoutes < int(w.cost.decodeCpu.size())) w.cost.ObserveDecodeCpu(cpuRoutes, elapsed);
+            if (!w.batchBlock32 && plan.upload != Upload::Pipelined && cpuRoutes < int(w.cost.decodeCpu.size()))
+                w.cost.ObserveDecodeCpu(cpuRoutes, elapsed);
             else w.cost.cpuExpert.Observe(elapsed / units);
         }
         ++w.cost.calls;
@@ -1212,8 +1214,12 @@ struct NativeMoeMailbox {
             layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0 &&
             w.hidden % 64 == 0 && layout.inter % 32 == 0 && input.dataType == fastllm::BFLOAT16 &&
             prop.major == 12 && prop.minor == 0;
+        // Volta verifies grouped rows on the host, but the GPU still
+        // pays per-route work after uploading all unique misses.
+        w.batchBlock32 = w.rows > 1 && !group.exchange && prop.major == 7 && prop.minor == 0 &&
+            layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0;
         // Per-route measurements from the eager path have different units.
-        if (measured != layers.end() && !GroupedCosts(w)) w.cost = measured->second->cost;
+        if (measured != layers.end() && !GroupedCosts(w) && !w.batchBlock32) w.cost = measured->second->cost;
         WarmupGGUF(w,layout);
         const auto launch = fastllm::cuda::RecordCopyConfiguration(layout.recordStride, kMaxTopK, prop);
         if (layout.weightType==fastllm::EXL3) {
@@ -1292,7 +1298,7 @@ struct NativeMoeMailbox {
                     ReadNativeBatchPlan<<<1, 256, 0, cudaStreamPerThread>>>(w.mapped,
                         static_cast<const int32_t *>(index.cudaData), w.slots + w.routes,
                         w.slots + 2 * w.routes, w.rows, topk, !w.standard && NativeBatchSortRoutes(layout),
-                        NativeBatchTileRows(layout, w.rows), w.mixedMma ? w.slots + 3 * w.routes : nullptr);
+                        NativeBatchTileRows(layout, w.rows), (w.mixedMma || w.batchBlock32) ? w.slots + 3 * w.routes : nullptr);
                     if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess) return false;
                     residentFork.assign(deps, deps + count);
                 }
@@ -1303,7 +1309,7 @@ struct NativeMoeMailbox {
             const int32_t *stagedExperts = w.rows > 1 ? w.mapped->stagedExperts : w.slots + 3 * topk;
             const int32_t *stagedSlots = w.rows > 1 ? w.mapped->stagedSlots : w.slots + 4 * topk;
             const int32_t *stagedCount = w.rows > 1 ? &w.mapped->stagedCount : w.slots + 5 * topk;
-            if (exlPlan || w.mixedMma) {
+            if (exlPlan || w.mixedMma || w.batchBlock32) {
                 stagedExperts = w.slots + 3 * w.routes;
                 stagedSlots = stagedExperts + kMaxTopK;
                 stagedCount = stagedSlots + kMaxTopK;

@@ -29,22 +29,27 @@ namespace fastllm {
     // Repeated routes pay for one upload. Only shift work to PCIe if the
     // observed CPU completion time would drop enough to cover the transfer.
     static int BatchMisses(const MoeDecodeOverlapScheduler &cost, int hits,
-                           int routes, const std::vector<int> &reuse, bool probe, bool perRoute) {
+                           int routes, const std::vector<int> &reuse, bool probe, bool perRoute, bool groupedCpu) {
         if (reuse.empty()) return 0;
         if (!cost.cpuExpert.initialized) return 0;
         if (!cost.copiedExpert.initialized || !cost.stagedExpert.initialized)
             return 1;
         const int initialRoutes = routes;
         const double resident = cost.residentExpert.us * hits;
-        double best = std::max(resident, cost.DecodeCpuUs(routes));
+        // A grouped CPU verifier streams one weight record per distinct
+        // expert. Account separately for per-route GPU projections.
+        const auto cpuUs = [&](int moved) {
+            return groupedCpu ? (int(reuse.size()) - moved) * cost.cpuExpert.us : cost.DecodeCpuUs(routes);
+        };
+        double best = std::max(resident, cpuUs(0));
         int selected = 0;
         const int limit = std::min(int(reuse.size()), MoeDecodeScheduler::maxExperts);
         for (int i = 0; i < limit; ++i) {
             routes -= reuse[i];
             const double upload = (i + 1) * cost.copiedExpert.us;
             const double process = (perRoute ? initialRoutes - routes : i + 1) * cost.stagedExpert.us;
-            const double finish = std::max(cost.DecodeCpuUs(routes), std::max(upload, resident) + process);
-            if (finish < 0.90 * best) {
+            const double finish = std::max(cpuUs(i + 1), std::max(upload, resident) + process);
+            if (finish < (groupedCpu ? .97 : .90) * best) {
                 selected = i + 1;
                 best = finish;
             }
@@ -88,7 +93,7 @@ namespace fastllm {
             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
         if (out.upload != VerifyPlan::Upload::Pipelined)
             out.count = BatchMisses(cost, out.hits, activeRoutes - out.hits, reuse, probe,
-                                    out.upload == VerifyPlan::Upload::BatchRoutes);
+                                    out.upload == VerifyPlan::Upload::BatchRoutes, grouped);
         else out.count = grouped ? cost.SelectGroupedMisses(missed.size(), out.hits, MoeDecodeScheduler::maxExperts, probe)
                            : std::min(MoeDecodeScheduler::maxExperts, cost.SelectMisses(missed.size(), out.hits, reuse.data(), probe));
         out.stagedRoutes = 0;

@@ -112,6 +112,15 @@ static void routes() {
     cost.stagedExpert = {30, true};
     assert(PlanVerification(cost, false, false, 4, 8, ids, hit, p));
     assert(p.count == 1 && p.stagedRoutes == 3 && experts[0] == 3);
+
+    // Three CPU groups, six routes. An upload saves only one CPU group
+    // and requires three GPU projections, even when the weights are shared.
+    cost.cpuExpert = {75, true};
+    cost.copiedExpert = {160, true};
+    assert(PlanVerification(cost, true, false, 4, 8, ids, hit, p) && !p.count);
+    cost.copiedExpert = {100, true};
+    assert(PlanVerification(cost, true, false, 4, 8, ids, hit, p));
+    assert(p.count == 1 && p.stagedRoutes == 3 && experts[0] == 3);
 }
 
 static void prefillBudget() {
