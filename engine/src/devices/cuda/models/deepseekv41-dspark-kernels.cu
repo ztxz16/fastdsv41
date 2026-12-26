@@ -695,9 +695,10 @@ namespace {
                     const float x = (j == step ? value : logits[j]);
                     if (!isnan(x)) survival *= 1.f / (1.f + expf(-x));
                 }
-                // Near the boundary let the original host sigmoid decide.
-                // A skipped score always has zero survival on the host.
-                logits[step] = survival < 0.4999f ? -FLT_MAX : value;
+                // Keep scores down to 0.04 survival so AdaptiveDraftWindow can
+                // choose optimal throughput-maximizing prefixes instead of
+                // truncating at 0.5, while still skipping hopeless tails.
+                logits[step] = survival < 0.04f ? -FLT_MAX : value;
             }
         }
     }

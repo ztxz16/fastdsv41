@@ -1653,7 +1653,7 @@ namespace fastllm {
             const bool exl3 = !v41DsparkMoeWeights.empty() && v41DsparkMoeWeights.front().size() > 2 &&
                 v41DsparkMoeWeights.front()[2] && v41DsparkMoeWeights.front()[2]->dataType == EXL3;
             const bool externalGguf = v41DsparkTpDevices.size() <= 1 && weight.dicts.count("dspark_external_gguf");
-            if (exl3 || externalGguf) {
+            if (exl3) {
                 // Hybrid verification of a rejected suffix still moves expert weights.
                 // Keep the longest prefix with at least even odds of surviving.
                 float survival = 1.0f;
@@ -1661,6 +1661,26 @@ namespace fastllm {
                     survival *= dspark.confidence[i];
                     if (survival < 0.5f) { count = i; break; }
                 }
+            } else if (externalGguf) {
+                // Only this serial external draft shares timing across requests.
+                // A skipped Markov step emits zero confidence and a placeholder ID;
+                // the window may never extend into that suffix.
+                std::lock_guard<std::mutex> lock(v41DsparkAdaptiveMutex);
+                if (!v41DsparkAdaptiveWindow) {
+                    v41DsparkAdaptiveWindow = std::make_shared<AdaptiveDraftWindow>();
+                    flrt::draft::WindowPolicy policy;
+                    policy.capColdStep = false;
+                    policy.initialSlope = 0.075;
+                    policy.residualLimit = 0.05;
+                    v41DsparkAdaptiveWindow->flrt::draft::AdaptiveDraftWindow<>::Reset(
+                        v41DsparkTokens, 1, policy);
+                }
+                dspark.adaptiveWindow = v41DsparkAdaptiveWindow;
+                for (int i = 0; i < count; ++i) {
+                    if (dspark.confidence[i] <= 0.f) { count = i; break; }
+                }
+                count = dspark.adaptiveWindow->BlockWidth(1, count, [&](int, int i) { return dspark.confidence[i]; });
+                if (count == 1 && dspark.confidence[0] < 0.14f) count = 0;
             } else {
                 if (!dspark.adaptiveWindow) {
                     dspark.adaptiveWindow = std::make_shared<AdaptiveDraftWindow>();
@@ -1982,7 +2002,10 @@ namespace fastllm {
                 auto &scratch = scratches[i];
                 const int drafts = draftCounts[i], startPos = segments[i].startPos;
                 const int accepted = scratch.acceptedDrafts;
-                if (window) window->ObservePrefix(state.dspark->confidence, drafts, accepted);
+                if (window) {
+                    std::lock_guard<std::mutex> lock(v41DsparkAdaptiveMutex);
+                    window->ObservePrefix(state.dspark->confidence, drafts, accepted);
+                }
                 DsparkCommitPrefix(state, scratch, startPos, accepted + 1, drafts + 1);
                 ret[i] = scratch.tokens[0];
                 for (int j = 1; j <= accepted; ++j)
@@ -2009,7 +2032,10 @@ namespace fastllm {
             DsparkGenerateDrafts(draftStates, draftAnchors, draftConfigs);
             if (numSegments == 1 && draftStates.size() == 1) StageDsparkVerify(*segments.front().state, scratches.front());
             finishStep();
-            if (window && !draftStates.empty()) window->ObserveTime(draftCounts[0], DsNowMs() - roundStart);
+            if (window && !draftStates.empty()) {
+                std::lock_guard<std::mutex> lock(v41DsparkAdaptiveMutex);
+                window->ObserveTime(draftCounts[0], DsNowMs() - roundStart);
+            }
             return ret;
         }
 

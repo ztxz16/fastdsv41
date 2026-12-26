@@ -688,6 +688,8 @@ namespace fastllm {
             return v41DsparkAdaptive && maxBatch == 1 && executionMode == ExecutionMode::Hybrid &&
                 v41AttentionDP == 1 && v41DsparkTokens > 1 && v41DsparkTokens < 8;
         }
+        std::shared_ptr<AdaptiveDraftWindow> v41DsparkAdaptiveWindow;
+        std::mutex v41DsparkAdaptiveMutex;
         std::vector<int> v41DsparkTargetLayerIds;
         std::vector<int> v41DsparkTpDevices;
         std::shared_ptr<void> v41DsparkHeadWorkspace;
