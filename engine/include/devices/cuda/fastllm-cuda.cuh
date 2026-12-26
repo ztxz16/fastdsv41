@@ -2498,6 +2498,7 @@ struct FastllmCudaMoeGGUFCacheView {
     const void *preparedQ8Input = nullptr;
     bool exactSubwarp = false; // Qwen verification; other callers retain warp kernels.
     float swigluLimit = 0.f;
+    int maxGroups = 0; // Optional tighter upper bound on non-empty expert groups (e.g. staged branch).
 };
 bool FastllmCudaMoeGGUFCacheNeedsPreparation(const fastllm::Data &input,
     const FastllmCudaMoeGGUFCacheView &view, int topk);

@@ -32,42 +32,71 @@ struct NativeMoeControl {
     int32_t stagedExperts[kMaxTopK], stagedSlots[kMaxTopK];
 };
 
+__device__ __forceinline__ void NativePublishStoreV41Q8(float x, block_q8_1 &q, int lane) {
+    float maximum = fabsf(x);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, mask));
+    maximum = fmaxf(maximum, 1e-4f);
+    const unsigned bits = __float_as_uint(maximum * (1.0f / 448.0f));
+    const int exponent = int((bits >> 23) & 255) - 127 + int((bits & 0x7fffff) != 0);
+    const float fp8Scale = exp2f(float(exponent));
+    const float rounded = __bfloat162float(__float2bfloat16_rn(
+        float(__nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / fp8Scale)))) * fp8Scale));
+    float qMax = fabsf(rounded);
+    float qSum = rounded;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        qMax = fmaxf(qMax, __shfl_xor_sync(0xffffffffu, qMax, mask));
+        qSum += __shfl_xor_sync(0xffffffffu, qSum, mask);
+    }
+    const float qScale = qMax / 127.f;
+    q.qs[lane] = qMax == 0.f ? 0 : int8_t(roundf(rounded / qScale));
+    if (lane == 0) *reinterpret_cast<__half2 *>(&q) = __floats2half2_rn(qScale, qSum);
+}
+
 __global__ void PublishNativeMoe(NativeMoeControl *box, float *hostInput,
         const __nv_bfloat16 *input, const int32_t *indices, const float *scores,
         const int32_t *keys, const int32_t *slotKeys, int32_t *slots,
         unsigned long long *hits, unsigned long long *misses,
-        int base, int experts, int hidden, int topk, bool publish = false) {
-    // Publish adjacent values together to amortize mapped-host store traffic.
-    // Keep the per-thread system fences and block-wide publication ordering.
-    if ((reinterpret_cast<uintptr_t>(input) & 7u) == 0 &&
-        (reinterpret_cast<uintptr_t>(hostInput) & 15u) == 0) {
-        for (int c = threadIdx.x * 4; c < hidden; c += blockDim.x * 4) {
-            if (c + 3 < hidden) {
-                const uint2 packed = *reinterpret_cast<const uint2 *>(input + c);
-                const auto *p = reinterpret_cast<const __nv_bfloat162 *>(&packed);
-                const float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
-                *reinterpret_cast<float4 *>(hostInput + c) = make_float4(a.x, a.y, b.x, b.y);
-            } else {
-                for (int j = c; j < hidden; ++j) hostInput[j] = __bfloat162float(input[j]);
-            }
+        int base, int experts, int hidden, int topk, bool publish = false,
+        block_q8_1 *q8Out = nullptr) {
+    // CTA 0 publishes the host payload and route metadata; extra CTAs prepare
+    // the GPU's FP8-rounded Q8_1 activation concurrently with PCIe writes.
+    if (blockIdx.x) {
+        const int c = int(blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        if (c < hidden) {
+            const float x = __bfloat162float(input[c]);
+            NativePublishStoreV41Q8(x, q8Out[c >> 5], c & 31);
         }
-    } else {
-        for (int c = threadIdx.x; c < hidden; c += blockDim.x)
-            hostInput[c] = __bfloat162float(input[c]);
+        return;
     }
+    // Resolve route residency first so full-graph single-token layers with
+    // zero CPU routes skip the 20 KB mapped-host PCIe activation write.
+    __shared__ int needHostInput;
     if (threadIdx.x < 32) {
         const int r = threadIdx.x, e = r < topk ? indices[r] : -1;
+        const bool valid = r < topk && e >= 0 && e < experts;
         const int key = base + e;
-        const int slot = e >= 0 && e < experts ?
+        const int slot = valid ?
             fastllm::cuda::moe_admission::LoadAdmission(keys + key) : -1;
-        const bool resident = slot >= 0 && slotKeys[slot] == key;
-        const unsigned mask = __ballot_sync(0xffffffff, r < topk && resident);
-        if (!r) { *hits += __popc(mask); *misses += topk - __popc(mask); }
+        const bool resident = valid && slot >= 0 && slotKeys[slot] == key;
+        const unsigned activeMask = __ballot_sync(0xffffffff, valid);
+        const unsigned mask = __ballot_sync(0xffffffff, resident);
+        const int numActive = __popc(activeMask);
+        const int numHits = __popc(mask);
+        if (!r) { *hits += numHits; *misses += topk - numHits; }
+        int selected = 0;
+        if (publish) {
+            selected = box->stagedByHits[numHits];
+        }
+        if (!r) {
+            needHostInput = (!publish || (numActive - numHits > selected)) ? 1 : 0;
+        }
         if (r < topk) {
             box->ids()[r] = e; box->scores()[r] = scores[r];
             box->resident()[r] = slots[r] = resident ? slot : -1;
             if (publish) {
-                const int selected = box->stagedByHits[__popc(mask)];
                 const int at = fastllm::cuda::dsv41_cache::NativeStagedSlot(mask, r, selected);
                 box->staged()[r] = slots[topk + r] = at;
                 box->gpu()[r] = slots[2 * topk + r] = resident || at >= 0 ? e : -1;
@@ -77,6 +106,27 @@ __global__ void PublishNativeMoe(NativeMoeControl *box, float *hostInput,
                 }
                 if (!r) box->stagedCount = slots[5 * topk] = selected;
             }
+        }
+    }
+    __syncthreads();
+    if (needHostInput) {
+        // Publish adjacent values together to amortize mapped-host store traffic.
+        // Keep the per-thread system fences and block-wide publication ordering.
+        if ((reinterpret_cast<uintptr_t>(input) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(hostInput) & 15u) == 0) {
+            for (int c = threadIdx.x * 4; c < hidden; c += blockDim.x * 4) {
+                if (c + 3 < hidden) {
+                    const uint2 packed = *reinterpret_cast<const uint2 *>(input + c);
+                    const auto *p = reinterpret_cast<const __nv_bfloat162 *>(&packed);
+                    const float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
+                    *reinterpret_cast<float4 *>(hostInput + c) = make_float4(a.x, a.y, b.x, b.y);
+                } else {
+                    for (int j = c; j < hidden; ++j) hostInput[j] = __bfloat162float(input[j]);
+                }
+            }
+        } else {
+            for (int c = threadIdx.x; c < hidden; c += blockDim.x)
+                hostInput[c] = __bfloat162float(input[c]);
         }
     }
     __threadfence_system();
@@ -221,37 +271,72 @@ __global__ void PublishNativeBatchMoe(NativeMoeControl *box, uint16_t *hostInput
         const uint16_t *input, const int32_t *indices, const float *scores,
         const int32_t *keys, const int32_t *slotKeys, int32_t *slots, int32_t *routeMap,
         unsigned long long *hits, unsigned long long *misses,
-        int base, int experts, int hidden, int rows, int topk, int tileRows, bool sorted, uint8_t *packed) {
+        int base, int experts, int hidden, int rows, int topk, int tileRows, bool sorted,
+        uint8_t *packed, block_q8_1 *q8Out = nullptr) {
     // CTA 0 publishes only the BF16 host payload and the route metadata.
     // Independent CTAs pack the GPU operand while the host writes drain.
-    // The CPU never reads packed; GPU consumers wait for this whole node.
+    // The CPU never reads packed/q8Out; GPU consumers wait for this whole node.
     if (blockIdx.x) {
-        const int col = int(blockIdx.x - 1) * blockDim.x + threadIdx.x;
-        if (col < rows * hidden) {
+        const size_t col = size_t(blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        if (col < size_t(rows) * hidden) {
             const float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(input)[col]);
-            dsv41::storeMX(packed + size_t(col / hidden) * 2 * hidden, hidden, col % hidden, x);
+            if (q8Out) {
+                NativePublishStoreV41Q8(x, q8Out[col >> 5], int(col & 31));
+            } else {
+                dsv41::storeMX(packed + size_t(col / hidden) * 2 * hidden, hidden, int(col % hidden), x);
+            }
         }
         return;
     }
-    // Coalesce writes to the mapped BF16 input before the CTA publication barrier.
-    const size_t elements = size_t(rows) * hidden;
-    if (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(hostInput)) & 15u) == 0 &&
-        elements % 8 == 0) {
-        for (size_t i = threadIdx.x; i < elements / 8; i += blockDim.x)
-            reinterpret_cast<uint4 *>(hostInput)[i] = reinterpret_cast<const uint4 *>(input)[i];
-    } else {
-        for (size_t i = threadIdx.x; i < elements; i += blockDim.x) hostInput[i] = input[i];
-    }
+    // Resolve route residency first so verify rows whose routed experts are
+    // all GPU-resident skip mapped-host PCIe activation copies.
+    __shared__ unsigned rowMissMask;
+    if (!threadIdx.x) rowMissMask = 0u;
+    __syncthreads();
     for (int r = threadIdx.x; r < rows * topk; r += blockDim.x) {
         const int expert = indices[r], key = base + expert;
-        int slot = expert >= 0 && expert < experts ?
+        const bool valid = expert >= 0 && expert < experts;
+        int slot = valid ?
             fastllm::cuda::moe_admission::LoadAdmission(keys + key) : -1;
         if (slot >= 0 && slotKeys[slot] != key) slot = -1;
         const int at = sorted ? NativeBatchRouteRank(indices, r, rows, topk, tileRows) : r;
         slots[at] = slot;
         routeMap[at] = sorted ? r % (tileRows * topk) : r;
         box->ids()[r] = expert; box->resident()[r] = slot; box->scores()[r] = scores[r];
+        if (valid && slot < 0 && rows <= 32) {
+            atomicOr(&rowMissMask, 1u << (r / topk));
+        }
         atomicAdd(slot >= 0 ? hits : misses, 1ULL);
+    }
+    __syncthreads();
+    // Coalesce writes to the mapped BF16 input before the CTA publication barrier.
+    const bool partialCopy = (rows <= 32 && packed == nullptr);
+    const unsigned missMask = rowMissMask;
+    if (!partialCopy) {
+        const size_t elements = size_t(rows) * hidden;
+        if (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(hostInput)) & 15u) == 0 &&
+            elements % 8 == 0) {
+            for (size_t i = threadIdx.x; i < elements / 8; i += blockDim.x)
+                reinterpret_cast<uint4 *>(hostInput)[i] = reinterpret_cast<const uint4 *>(input)[i];
+        } else {
+            for (size_t i = threadIdx.x; i < elements; i += blockDim.x) hostInput[i] = input[i];
+        }
+    } else if (missMask != 0u) {
+        const bool vec8 = (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(hostInput)) & 15u) == 0) &&
+            ((hidden & 7) == 0);
+        const size_t rowVecs = size_t(hidden) >> 3;
+        for (int row = 0; row < rows; ++row) {
+            if (((missMask >> row) & 1u) == 0u) continue;
+            const uint16_t *srcRow = input + size_t(row) * hidden;
+            uint16_t *dstRow = hostInput + size_t(row) * hidden;
+            if (vec8) {
+                const uint4 *s = reinterpret_cast<const uint4 *>(srcRow);
+                uint4 *d = reinterpret_cast<uint4 *>(dstRow);
+                for (size_t i = threadIdx.x; i < rowVecs; i += blockDim.x) d[i] = s[i];
+            } else {
+                for (int i = threadIdx.x; i < hidden; i += blockDim.x) dstRow[i] = srcRow[i];
+            }
+        }
     }
     __threadfence_system(); __syncthreads();
     if (!threadIdx.x) atomicExch_system(&box->published, 1u);
@@ -432,6 +517,7 @@ struct NativeMoeMailbox {
             standard = !layout.deepSeekV41 && !layout.glm5;
             hidden = layout.hidden; topk = selected; rows = inputRows; routes = rows * topk;
             const bool devicePlan = !standard && (layout.weightType == fastllm::EXL3 ||
+                layout.weightType == fastllm::DATA_GGUF_FORMAT ||
                 (layout.deepSeekV41 && layout.planarMxfp4 && layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0));
             const int uploadWords = devicePlan ? 2 * kMaxTopK + 1 : 0;
             const int slotWords = rows > 1 ? 3 * routes + uploadWords : 5 * routes + 1;
@@ -524,7 +610,14 @@ struct NativeMoeMailbox {
     }
 
     bool CompressedBatch(const Layer &w) const {
-        return group.LayerLayout(w.table).weightType == fastllm::EXL3 && !group.exchange;
+        if (group.exchange) return false;
+        const auto &layout = group.LayerLayout(w.table);
+        if (layout.weightType == fastllm::EXL3) return true;
+        if (layout.deepSeekV41 && layout.weightType == fastllm::DATA_GGUF_FORMAT) {
+            return FastllmCudaV41GGUFGroupedType(layout.gateGgmlType) &&
+                   FastllmCudaV41GGUFGroupedType(layout.downGgmlType);
+        }
+        return false;
     }
 
     void Observe(Layer &w, bool synchronize = true) {
@@ -958,6 +1051,7 @@ struct NativeMoeMailbox {
         if (w.sharedQ8Input) view.preparedQ8Input = w.compute->ggufWorkspace[0].cudaData;
         // The resident, staged and CPU branches own disjoint routes.
         view.preserveMissing = true;
+        if (!resident) view.maxGroups = std::min(w.routes, kMaxTopK);
         return FastllmCudaMoeV41CanonicalGGUFCacheCompute(w.compute->quantized,
             view, scores, w.topk, layout.swigluLimit, w.compute->partial);
     }
@@ -1135,18 +1229,27 @@ struct NativeMoeMailbox {
         if (!fastllm::GraphCaptureScope::Allowed() || cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return nullptr;
         bool ok = [&] {
             const bool packOnPublish = w.mixedMma && w.rows <= 8 && w.hidden % 256 == 0;
-            const int blocks = 1 + (packOnPublish ? w.rows * w.hidden / 256 : 0);
+            // Keep Publish as a single CTA for GGUF so CTA 0 wakes the CPU worker
+            // immediately without competing against Q8_1 CTAs; still skip the
+            // redundant V41QuantizeActivationKernel pass because V41CacheQuantize
+            // applies the exact same FP8 block-32 boundary directly on input.
+            const bool directGgufQ8 = !w.standard && !w.mixedMma && w.sharedQ8Input &&
+                layout.weightType == fastllm::DATA_GGUF_FORMAT &&
+                input.dataType == fastllm::BFLOAT16 &&
+                w.hidden > 0 && (w.hidden % 32) == 0;
+            const int singleThreads = w.hidden >= 4096 ? 512 : 256;
+            const int batchBlocks = 1 + (packOnPublish ? w.rows * w.hidden / 256 : 0);
             if (w.standard) { if (!PublishStandard(w, layout, input, index, score)) return false; }
-            else if (w.rows > 1) PublishNativeBatchMoe<<<blocks, 256, 0, cudaStreamPerThread>>>(w.mapped,
+            else if (w.rows > 1) PublishNativeBatchMoe<<<batchBlocks, 256, 0, cudaStreamPerThread>>>(w.mapped,
                 reinterpret_cast<uint16_t *>(w.mappedData), static_cast<const uint16_t *>(input.cudaData),
                 static_cast<const int32_t *>(index.cudaData), static_cast<const float *>(score.cudaData),
                 cache.keyToSlot, cache.slotKeys, w.slots, w.routeMap, cache.hitCount, cache.totalMissCount,
                 table * layout.experts, layout.experts, w.hidden, w.rows, topk, NativeBatchTileRows(layout, w.rows), NativeBatchSortRoutes(layout),
-                packOnPublish ? static_cast<uint8_t *>(w.compute->quantized.cudaData) : nullptr);
-            else PublishNativeMoe<<<1, w.hidden >= 4096 ? 512 : 256, 0, cudaStreamPerThread>>>(w.mapped, w.mappedData,
+                packOnPublish ? static_cast<uint8_t *>(w.compute->quantized.cudaData) : nullptr, nullptr);
+            else PublishNativeMoe<<<1, singleThreads, 0, cudaStreamPerThread>>>(w.mapped, w.mappedData,
                 static_cast<const __nv_bfloat16 *>(input.cudaData), static_cast<const int32_t *>(index.cudaData),
                 static_cast<const float *>(score.cudaData), cache.keyToSlot, cache.slotKeys, w.slots,
-                cache.hitCount, cache.totalMissCount, table * layout.experts, layout.experts, w.hidden, topk, true);
+                cache.hitCount, cache.totalMissCount, table * layout.experts, layout.experts, w.hidden, topk, true, nullptr);
             // Shared and routed experts read the same immutable activation.
             // Keep publication first in node order, but fork shared work from
             // the graph root. The child completion joins both branches.
@@ -1161,24 +1264,25 @@ struct NativeMoeMailbox {
             if (w.mixedMma) {
                 if (!packOnPublish && !dsv41::packInput(input.cudaData, w.compute->quantized.cudaData, w.rows, w.hidden))
                     return false;
-            } else if (!w.standard && !PrepareCacheInput(layout, input, w.compute->quantized)) return false;
+            } else if (!w.standard && !directGgufQ8 && !PrepareCacheInput(layout, input, w.compute->quantized)) return false;
             if (cudaEventRecordWithFlags(w.begin, cudaStreamPerThread, cudaEventRecordExternal) != cudaSuccess) return false;
             // Both graph branches consume one immutable quantized activation.
             // Record it before saving the fork dependencies so staged misses
             // cannot read a previous token while resident kernels are running.
             if (w.sharedQ8Input) {
                 const auto prepare = w.standard ? FastllmCudaMoeGGUFPrepareQ8Input : FastllmCudaV41GGUFPrepareQ8Input;
-                if (!prepare(w.compute->quantized, w.compute->ggufWorkspace[0].cudaData,
+                if (!prepare(directGgufQ8 ? input : w.compute->quantized, w.compute->ggufWorkspace[0].cudaData,
                         w.compute->ggufWorkspace[0].GetBytes())) return false;
             }
             if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, &graph, &deps, &count) != cudaSuccess) return false;
             std::vector<cudaGraphNode_t> fork(deps, deps + count);
             std::vector<cudaGraphNode_t> residentFork = fork;
-            // EXL3 uses unsorted slots and separate workspaces. Its resident
-            // branch can start as soon as the activation is ready. Keep the
-            // plan ahead of resident CTA waves for the other layouts.
+            // EXL3 and GGUF use unsorted slots and separate workspaces. Their
+            // resident branch can start as soon as the activation is ready. Keep
+            // the plan ahead of resident CTA waves for the other layouts.
             const bool exlPlan = w.rows > 1 && !w.standard && !group.exchange &&
-                layout.weightType == fastllm::EXL3 && !NativeBatchSortRoutes(layout);
+                (layout.weightType == fastllm::EXL3 || layout.weightType == fastllm::DATA_GGUF_FORMAT) &&
+                !NativeBatchSortRoutes(layout);
             if (w.rows > 1) {
                 WaitNativeMoe<<<1, 1, 0, cudaStreamPerThread>>>(&w.mapped->planned);
                 if (exlPlan) {

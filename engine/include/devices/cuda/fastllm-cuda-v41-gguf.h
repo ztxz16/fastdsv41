@@ -48,6 +48,7 @@ bool FastllmCudaMoeV41CanonicalGGUFCacheCompute(
     int topk, float swigluLimit, float *perExpert);
 size_t FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(int hidden, int inter);
 size_t FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(int hidden, int inter, int rows, int topk);
+bool FastllmCudaV41GGUFGroupedType(int type);
 bool FastllmCudaV41GGUFSupported(int gateType, int downType);
 bool FastllmCudaV41GGUFNumaSupported(int gateType, int downType, int numaGateType, int numaDownType);
 

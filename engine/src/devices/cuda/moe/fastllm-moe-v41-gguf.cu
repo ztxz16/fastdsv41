@@ -198,7 +198,8 @@ __device__ const uint8_t *V41Weight(const FastllmCudaMoeGGUFCacheView &view,
     if (view.recordPointers)
         return view.recordPointers[slot] + (gate ? 0 : view.downOffset);
     const size_t offset = view.slotOffsets ? view.slotOffsets[slot] : size_t(slot)*view.recordStride;
-    return view.records + offset + (gate ? 0 : view.downOffset);
+    return reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(view.records) + uintptr_t(offset) + (gate ? 0 : view.downOffset));
 }
 
 __device__ int V41Route(const uint8_t *const *, int route) { return route; }
@@ -468,6 +469,1466 @@ void V41IQ2BatchProject(int type, const block_q8_1 *input, __nv_bfloat16 *output
         IQ2_BATCH(IQ2_XXS) IQ2_BATCH(IQ2_XS) IQ2_BATCH(IQ2_S)
 #undef IQ2_BATCH
 #undef IQ2_LAUNCH
+    }
+}
+
+// Single-CTA CSR grouping for small IQ1_S route sets (decode and verify windows).
+// Reads record pointers directly from the cache view without an extra key kernel.
+template <int N>
+__global__ void V41IQ1SmallPlan(FastllmCudaMoeGGUFCacheView view,
+        int *entries, uint64_t *records, int *starts, int *groups, int count) {
+    __shared__ uint64_t sKeys[N];
+    __shared__ int sEntries[N];
+    __shared__ int sOrder[N];
+    __shared__ int sHeads[N];
+    const int i = threadIdx.x;
+    uint64_t key = i < count ? reinterpret_cast<uint64_t>(V41Weight(view, nullptr, i, 0, true)) : UINT64_MAX;
+    int entry = i < count ? i : -1;
+    int order = i;
+#pragma unroll
+    for (int width = 2; width <= N; width *= 2) {
+#pragma unroll
+        for (int distance = width / 2; distance > 0; distance /= 2) {
+            uint64_t peerKey;
+            int peerEntry, peerOrder;
+            if (distance < 32) {
+                peerKey = __shfl_xor_sync(0xffffffffu, (unsigned long long)key, distance);
+                peerEntry = __shfl_xor_sync(0xffffffffu, entry, distance);
+                peerOrder = __shfl_xor_sync(0xffffffffu, order, distance);
+            } else {
+                sKeys[i] = key;
+                sEntries[i] = entry;
+                sOrder[i] = order;
+                __syncthreads();
+                peerKey = sKeys[i ^ distance];
+                peerEntry = sEntries[i ^ distance];
+                peerOrder = sOrder[i ^ distance];
+                __syncthreads();
+            }
+            const bool smaller = peerKey < key || (peerKey == key && peerOrder < order);
+            const bool keepSmall = ((i & width) == 0) == ((i & distance) == 0);
+            if (smaller == keepSmall) {
+                key = peerKey;
+                entry = peerEntry;
+                order = peerOrder;
+            }
+        }
+    }
+    sKeys[i] = key;
+    if (i < count) entries[i] = entry;
+    __syncthreads();
+    const int head = (i < count && key != 0 && (i == 0 || key != sKeys[i - 1])) ? 1 : 0;
+    sHeads[i] = head;
+    __syncthreads();
+    int id = head;
+#pragma unroll
+    for (int offset = 1; offset < N; offset *= 2) {
+        const int val = (i >= offset) ? sHeads[i - offset] : 0;
+        __syncthreads();
+        id += val;
+        sHeads[i] = id;
+        __syncthreads();
+    }
+    if (head) {
+        records[id - 1] = key;
+        starts[id - 1] = i;
+    }
+    if (i == count - 1) {
+        *groups = id;
+        starts[id] = count;
+    }
+}
+
+// Single-route fast path: loads each Q8_1 block once into registers and shares
+// it across Gate and Up without intermediate grid arrays or multi-token state.
+__device__ __forceinline__ void V41IQ1SGateSingle(
+        const block_iq1_s * __restrict__ wGate,
+        const block_iq1_s * __restrict__ wUp,
+        const block_q8_1 * __restrict__ xPtr,
+        int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int r0, float score, float limit, float (&sAct)[6][32]) {
+    float sumG = 0.0f, sumU = 0.0f;
+    for (int b = 0; b < blocks256; ++b) {
+        const block_q8_1 &xb = xPtr[b * 8 + iqs];
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = get_int_b4(xb.qs, j);
+        const float2 ds = __half22float2(xb.ds);
+
+        const block_iq1_s *bqG = wGate + b;
+        const uint32_t qsG = (uint32_t)get_int_b2(bqG->qs, iqs);
+        const int qhG = bqG->qh[iqs];
+        const float dG = __half2float(bqG->d);
+        int sumiG = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q = (qsG >> (8u * (unsigned)l)) & 0xffu;
+            const int grid = iqGrid[q | (((qhG >> (3 * l)) & 0x07) << 8)];
+            sumiG = ggml_cuda_dp4a((grid >> 0) & 0x0F0F0F0F, u[2 * l + 0], sumiG);
+            sumiG = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u[2 * l + 1], sumiG);
+        }
+        const float d1qG = dG * (((qhG >> 11) & 0x0E) + 1);
+        const float deltaG = -1.0f + IQ1S_DELTA - (qhG & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        sumG += d1qG * (ds.x * sumiG + ds.y * deltaG);
+
+        const block_iq1_s *bqU = wUp + b;
+        const uint32_t qsU = (uint32_t)get_int_b2(bqU->qs, iqs);
+        const int qhU = bqU->qh[iqs];
+        const float dU = __half2float(bqU->d);
+        int sumiU = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q = (qsU >> (8u * (unsigned)l)) & 0xffu;
+            const int grid = iqGrid[q | (((qhU >> (3 * l)) & 0x07) << 8)];
+            sumiU = ggml_cuda_dp4a((grid >> 0) & 0x0F0F0F0F, u[2 * l + 0], sumiU);
+            sumiU = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u[2 * l + 1], sumiU);
+        }
+        const float d1qU = dU * (((qhU >> 11) & 0x0E) + 1);
+        const float deltaU = -1.0f + IQ1S_DELTA - (qhU & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        sumU += d1qU * (ds.x * sumiU + ds.y * deltaU);
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        sumG += __shfl_xor_sync(0xffffffffu, sumG, mask, 8);
+        sumU += __shfl_xor_sync(0xffffffffu, sumU, mask, 8);
+    }
+    if (iqs == 0) {
+        float gv = __bfloat162float(__float2bfloat16_rn(sumG));
+        float uv = __bfloat162float(__float2bfloat16_rn(sumU));
+        if (limit > 0.0f) {
+            gv = fminf(gv, limit);
+            uv = fmaxf(-limit, fminf(uv, limit));
+        }
+        float h = (gv / (1.0f + expf(-gv))) * uv * score;
+        sAct[0][r0] = __bfloat162float(__float2bfloat16_rn(h));
+    }
+}
+
+// Two-route fast path: keeps 4 accumulators in registers with zero loop guards.
+__device__ __forceinline__ void V41IQ1SGateMulti2(
+        const block_iq1_s * __restrict__ wGate,
+        const block_iq1_s * __restrict__ wUp,
+        const block_q8_1 * __restrict__ x0,
+        const block_q8_1 * __restrict__ x1,
+        int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int r0, float score0, float score1,
+        float limit, float (&sAct)[6][32]) {
+    float sumG0 = 0.0f, sumG1 = 0.0f, sumU0 = 0.0f, sumU1 = 0.0f;
+    for (int b = 0; b < blocks256; ++b) {
+        const block_q8_1 &xb0 = x0[b * 8 + iqs];
+        const block_q8_1 &xb1 = x1[b * 8 + iqs];
+        const float2 ds0 = __half22float2(xb0.ds);
+        const float2 ds1 = __half22float2(xb1.ds);
+        {
+            const block_iq1_s *bq = wGate + b;
+            const uint32_t qs = (uint32_t)get_int_b2(bq->qs, iqs);
+            const int qh = bq->qh[iqs];
+            const float d1q = __half2float(bq->d) * (((qh >> 11) & 0x0E) + 1);
+            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+            int s0 = 0, s1 = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+                const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+                const int g0 = (grid >> 0) & 0x0F0F0F0F;
+                const int g1 = (grid >> 4) & 0x0F0F0F0F;
+                s0 = ggml_cuda_dp4a(g0, get_int_b4(xb0.qs, 2 * l + 0), s0);
+                s0 = ggml_cuda_dp4a(g1, get_int_b4(xb0.qs, 2 * l + 1), s0);
+                s1 = ggml_cuda_dp4a(g0, get_int_b4(xb1.qs, 2 * l + 0), s1);
+                s1 = ggml_cuda_dp4a(g1, get_int_b4(xb1.qs, 2 * l + 1), s1);
+            }
+            sumG0 += d1q * (ds0.x * s0 + ds0.y * delta);
+            sumG1 += d1q * (ds1.x * s1 + ds1.y * delta);
+        }
+        {
+            const block_iq1_s *bq = wUp + b;
+            const uint32_t qs = (uint32_t)get_int_b2(bq->qs, iqs);
+            const int qh = bq->qh[iqs];
+            const float d1q = __half2float(bq->d) * (((qh >> 11) & 0x0E) + 1);
+            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+            int s0 = 0, s1 = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+                const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+                const int g0 = (grid >> 0) & 0x0F0F0F0F;
+                const int g1 = (grid >> 4) & 0x0F0F0F0F;
+                s0 = ggml_cuda_dp4a(g0, get_int_b4(xb0.qs, 2 * l + 0), s0);
+                s0 = ggml_cuda_dp4a(g1, get_int_b4(xb0.qs, 2 * l + 1), s0);
+                s1 = ggml_cuda_dp4a(g0, get_int_b4(xb1.qs, 2 * l + 0), s1);
+                s1 = ggml_cuda_dp4a(g1, get_int_b4(xb1.qs, 2 * l + 1), s1);
+            }
+            sumU0 += d1q * (ds0.x * s0 + ds0.y * delta);
+            sumU1 += d1q * (ds1.x * s1 + ds1.y * delta);
+        }
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        sumG0 += __shfl_xor_sync(0xffffffffu, sumG0, mask, 8);
+        sumG1 += __shfl_xor_sync(0xffffffffu, sumG1, mask, 8);
+        sumU0 += __shfl_xor_sync(0xffffffffu, sumU0, mask, 8);
+        sumU1 += __shfl_xor_sync(0xffffffffu, sumU1, mask, 8);
+    }
+    if (iqs == 0) {
+        float gv0 = __bfloat162float(__float2bfloat16_rn(sumG0));
+        float uv0 = __bfloat162float(__float2bfloat16_rn(sumU0));
+        float gv1 = __bfloat162float(__float2bfloat16_rn(sumG1));
+        float uv1 = __bfloat162float(__float2bfloat16_rn(sumU1));
+        if (limit > 0.0f) {
+            gv0 = fminf(gv0, limit);
+            uv0 = fmaxf(-limit, fminf(uv0, limit));
+            gv1 = fminf(gv1, limit);
+            uv1 = fmaxf(-limit, fminf(uv1, limit));
+        }
+        sAct[0][r0] = __bfloat162float(__float2bfloat16_rn((gv0 / (1.0f + expf(-gv0))) * uv0 * score0));
+        sAct[1][r0] = __bfloat162float(__float2bfloat16_rn((gv1 / (1.0f + expf(-gv1))) * uv1 * score1));
+    }
+}
+
+// Multi-route path (active in 3..6): decodes Gate then Up sequentially so peak
+// decoded grid registers stay at 8 ints instead of 16, avoiding local spills
+// and enabling 4 CTAs/SM occupancy on SM120.
+__device__ __forceinline__ void V41IQ1SGateMulti(
+        const block_iq1_s * __restrict__ wGate,
+        const block_iq1_s * __restrict__ wUp,
+        const block_q8_1 *const * __restrict__ xPtrs,
+        int active, int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int r0, const float * __restrict__ sScores,
+        float limit, float (&sAct)[6][32]) {
+    float sumG[6] = {}, sumU[6] = {};
+    for (int b = 0; b < blocks256; ++b) {
+        {
+            const block_iq1_s *bq = wGate + b;
+            const uint32_t qs = (uint32_t)get_int_b2(bq->qs, iqs);
+            const int qh = bq->qh[iqs];
+            int g0[4], g1[4];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+                const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+                g0[l] = (grid >> 0) & 0x0F0F0F0F;
+                g1[l] = (grid >> 4) & 0x0F0F0F0F;
+            }
+            const float d1q = __half2float(bq->d) * (((qh >> 11) & 0x0E) + 1);
+            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+#pragma unroll
+            for (int t = 0; t < 6; ++t) {
+                if (t < active) {
+                    const block_q8_1 &xb = xPtrs[t][b * 8 + iqs];
+                    int sumi = 0;
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        sumi = ggml_cuda_dp4a(g0[l], get_int_b4(xb.qs, 2 * l + 0), sumi);
+                        sumi = ggml_cuda_dp4a(g1[l], get_int_b4(xb.qs, 2 * l + 1), sumi);
+                    }
+                    const float2 ds = __half22float2(xb.ds);
+                    sumG[t] += d1q * (ds.x * sumi + ds.y * delta);
+                }
+            }
+        }
+        {
+            const block_iq1_s *bq = wUp + b;
+            const uint32_t qs = (uint32_t)get_int_b2(bq->qs, iqs);
+            const int qh = bq->qh[iqs];
+            int g0[4], g1[4];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+                const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+                g0[l] = (grid >> 0) & 0x0F0F0F0F;
+                g1[l] = (grid >> 4) & 0x0F0F0F0F;
+            }
+            const float d1q = __half2float(bq->d) * (((qh >> 11) & 0x0E) + 1);
+            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+#pragma unroll
+            for (int t = 0; t < 6; ++t) {
+                if (t < active) {
+                    const block_q8_1 &xb = xPtrs[t][b * 8 + iqs];
+                    int sumi = 0;
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        sumi = ggml_cuda_dp4a(g0[l], get_int_b4(xb.qs, 2 * l + 0), sumi);
+                        sumi = ggml_cuda_dp4a(g1[l], get_int_b4(xb.qs, 2 * l + 1), sumi);
+                    }
+                    const float2 ds = __half22float2(xb.ds);
+                    sumU[t] += d1q * (ds.x * sumi + ds.y * delta);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                sumG[t] += __shfl_xor_sync(0xffffffffu, sumG[t], mask, 8);
+                sumU[t] += __shfl_xor_sync(0xffffffffu, sumU[t], mask, 8);
+            }
+        }
+    }
+    if (iqs == 0) {
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                float gv = __bfloat162float(__float2bfloat16_rn(sumG[t]));
+                float uv = __bfloat162float(__float2bfloat16_rn(sumU[t]));
+                if (limit > 0.0f) {
+                    gv = fminf(gv, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                float h = (gv / (1.0f + expf(-gv))) * uv * sScores[t];
+                sAct[t][r0] = __bfloat162float(__float2bfloat16_rn(h));
+            }
+        }
+    }
+}
+
+// Each CTA computes one 32-channel FP8/Q8 block of Gate+Up+SwiGLU+Score for an
+// expert group and writes Q8_1 activations directly, removing intermediate BF16 traffic.
+template <int StaticColumns>
+__global__ __launch_bounds__(256, 4)
+void V41IQ1SGroupedGateQ8(const block_q8_1 * __restrict__ input, block_q8_1 * __restrict__ qGate,
+        FastllmCudaMoeGGUFCacheView view, const float * __restrict__ scores, int topk,
+        int columns, int inter, size_t rowBytes, float limit,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]);
+    __shared__ uint32_t iqGrid[2048];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sRoutes[6];
+    __shared__ float sScores[6];
+    __shared__ float sAct[6][32];
+    for (int i = threadIdx.x; i < 2048; i += 256) iqGrid[i] = fastllm_iq1_grid_packed[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int warp = threadIdx.x >> 5;
+    const int wlane = threadIdx.x & 31;
+    const int row = blockIdx.x * 32 + r0;
+    const int gateRow = V41WeightRow(view, row, 2 * inter, true);
+    const int upRow = V41WeightRow(view, row + inter, 2 * inter, true);
+    const auto *wGate = reinterpret_cast<const block_iq1_s *>(weight + size_t(gateRow) * rowBytes);
+    const auto *wUp = reinterpret_cast<const block_iq1_s *>(weight + size_t(upRow) * rowBytes);
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            const int origRoute = V41Route(view, route);
+            sRoutes[threadIdx.x] = route;
+            sScores[threadIdx.x] = scores[origRoute];
+            sX[threadIdx.x] = input + size_t(origRoute / topk) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            V41IQ1SGateSingle(wGate, wUp, sX[0], blocks256, iqGrid, iqs, r0, sScores[0], limit, sAct);
+        } else if (active == 2) {
+            V41IQ1SGateMulti2(wGate, wUp, sX[0], sX[1], blocks256, iqGrid, iqs, r0, sScores[0], sScores[1], limit, sAct);
+        } else {
+            V41IQ1SGateMulti(wGate, wUp, sX, active, blocks256, iqGrid, iqs, r0, sScores, limit, sAct);
+        }
+        __syncthreads();
+        if (warp < active) {
+            const float x = V41Fp8Boundary(sAct[warp][wlane]);
+            V41StoreQ8(x, qGate[size_t(sRoutes[warp]) * (inter / 32) + blockIdx.x], wlane);
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void V41IQ1SDownSingle(
+        const block_iq1_s * __restrict__ wDown,
+        const block_q8_1 * __restrict__ xPtr,
+        int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int row, int hidden, int dstRoute,
+        float * __restrict__ perExpert) {
+    float sum = 0.0f;
+    for (int b = 0; b < blocks256; ++b) {
+        const block_iq1_s *bq1 = wDown + b;
+        const uint32_t qs = (uint32_t)get_int_b2(bq1->qs, iqs);
+        const int qh = bq1->qh[iqs];
+        const float d = __half2float(bq1->d);
+        const block_q8_1 &xb = xPtr[b * 8 + iqs];
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+            const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+            sumi = ggml_cuda_dp4a((grid >> 0) & 0x0F0F0F0F, get_int_b4(xb.qs, 2 * l + 0), sumi);
+            sumi = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, get_int_b4(xb.qs, 2 * l + 1), sumi);
+        }
+        const float d1q = d * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        const float2 ds = __half22float2(xb.ds);
+        sum += d1q * (ds.x * sumi + ds.y * delta);
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, mask, 8);
+    }
+    if (iqs == 0) {
+        perExpert[size_t(dstRoute) * hidden + row] =
+            __bfloat162float(__float2bfloat16_rn(sum));
+    }
+}
+
+__device__ __forceinline__ void V41IQ1SDownMulti2(
+        const block_iq1_s * __restrict__ wDown,
+        const block_q8_1 * __restrict__ x0,
+        const block_q8_1 * __restrict__ x1,
+        int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int row, int hidden, int dst0, int dst1,
+        float * __restrict__ perExpert) {
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int b = 0; b < blocks256; ++b) {
+        const block_iq1_s *bq1 = wDown + b;
+        const uint32_t qs = (uint32_t)get_int_b2(bq1->qs, iqs);
+        const int qh = bq1->qh[iqs];
+        const float d1q = __half2float(bq1->d) * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        const block_q8_1 &xb0 = x0[b * 8 + iqs];
+        const block_q8_1 &xb1 = x1[b * 8 + iqs];
+        int s0 = 0, s1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+            const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+            const int g0 = (grid >> 0) & 0x0F0F0F0F;
+            const int g1 = (grid >> 4) & 0x0F0F0F0F;
+            s0 = ggml_cuda_dp4a(g0, get_int_b4(xb0.qs, 2 * l + 0), s0);
+            s0 = ggml_cuda_dp4a(g1, get_int_b4(xb0.qs, 2 * l + 1), s0);
+            s1 = ggml_cuda_dp4a(g0, get_int_b4(xb1.qs, 2 * l + 0), s1);
+            s1 = ggml_cuda_dp4a(g1, get_int_b4(xb1.qs, 2 * l + 1), s1);
+        }
+        const float2 ds0 = __half22float2(xb0.ds);
+        const float2 ds1 = __half22float2(xb1.ds);
+        sum0 += d1q * (ds0.x * s0 + ds0.y * delta);
+        sum1 += d1q * (ds1.x * s1 + ds1.y * delta);
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, mask, 8);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, mask, 8);
+    }
+    if (iqs == 0) {
+        perExpert[size_t(dst0) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum0));
+        perExpert[size_t(dst1) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum1));
+    }
+}
+
+__device__ __forceinline__ void V41IQ1SDownMulti(
+        const block_iq1_s * __restrict__ wDown,
+        const block_q8_1 *const * __restrict__ xPtrs,
+        int active, int blocks256, const uint32_t * __restrict__ iqGrid,
+        int iqs, int row, int hidden, const int * __restrict__ sDst,
+        float * __restrict__ perExpert) {
+    float sum[6] = {};
+    for (int b = 0; b < blocks256; ++b) {
+        const block_iq1_s *bq1 = wDown + b;
+        const uint32_t qs = (uint32_t)get_int_b2(bq1->qs, iqs);
+        const int qh = bq1->qh[iqs];
+        const float d = __half2float(bq1->d);
+        int g0[4], g1[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q = (qs >> (8u * (unsigned)l)) & 0xffu;
+            const int grid = iqGrid[q | (((qh >> (3 * l)) & 0x07) << 8)];
+            g0[l] = (grid >> 0) & 0x0F0F0F0F;
+            g1[l] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        const float d1q = d * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                const block_q8_1 &xb = xPtrs[t][b * 8 + iqs];
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sumi = ggml_cuda_dp4a(g0[l], get_int_b4(xb.qs, 2 * l + 0), sumi);
+                    sumi = ggml_cuda_dp4a(g1[l], get_int_b4(xb.qs, 2 * l + 1), sumi);
+                }
+                const float2 ds = __half22float2(xb.ds);
+                sum[t] += d1q * (ds.x * sumi + ds.y * delta);
+            }
+        }
+    }
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], mask, 8);
+        }
+    }
+    if (iqs == 0) {
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                perExpert[size_t(sDst[t]) * hidden + row] =
+                    __bfloat162float(__float2bfloat16_rn(sum[t]));
+            }
+        }
+    }
+}
+
+template <int StaticColumns>
+__global__ __launch_bounds__(256, 4)
+void V41IQ1SGroupedDown(const block_q8_1 * __restrict__ qGate, float * __restrict__ perExpert,
+        FastllmCudaMoeGGUFCacheView view, int columns, int hidden, size_t rowBytes,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]) + view.downOffset;
+    __shared__ uint32_t iqGrid[2048];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sDst[6];
+    for (int i = threadIdx.x; i < 2048; i += 256) iqGrid[i] = fastllm_iq1_grid_packed[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + r0;
+    const int downRow = V41WeightRow(view, row, hidden, false);
+    const auto *wDown = reinterpret_cast<const block_iq1_s *>(weight + size_t(downRow) * rowBytes);
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            sDst[threadIdx.x] = V41Route(view, route);
+            sX[threadIdx.x] = qGate + size_t(route) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            V41IQ1SDownSingle(wDown, sX[0], blocks256, iqGrid, iqs, row, hidden, sDst[0], perExpert);
+        } else if (active == 2) {
+            V41IQ1SDownMulti2(wDown, sX[0], sX[1], blocks256, iqGrid, iqs, row, hidden, sDst[0], sDst[1], perExpert);
+        } else {
+            V41IQ1SDownMulti(wDown, sX, active, blocks256, iqGrid, iqs, row, hidden, sDst, perExpert);
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+__global__ void V41ZeroMissingPartials(float *output, int hidden, size_t count,
+        const int32_t *routeMap, const int32_t *validSlots) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const int route = i / hidden;
+        if (validSlots[route] < 0) {
+            const size_t dst = size_t(routeMap ? routeMap[route] : route) * hidden + i % hidden;
+            output[dst] = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void V41IQ1MDecodeSubblock(
+        const block_iq1_m * __restrict__ bq1, int iqs,
+        const uint32_t * __restrict__ iqGrid,
+        int (&g0)[4], int (&g1)[4], unsigned &negMask,
+        float &dW, int &sc0, int &sc1) {
+    const uint32_t qs_packed = (uint32_t)get_int_b4(bq1->qs, iqs);
+    negMask = 0u;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int qhl = bq1->qh[2 * iqs + (l >> 1)] >> (4 * (l & 1));
+        const unsigned q = (qs_packed >> (8u * (unsigned)l)) & 0xffu;
+        const int grid = iqGrid[q | ((qhl & 0x07) << 8)];
+        g0[l] = (grid >> 0) & 0x0F0F0F0F;
+        g1[l] = (grid >> 4) & 0x0F0F0F0F;
+        if (qhl & 0x08) negMask |= (1u << l);
+    }
+    const uint16_t *sc = (const uint16_t *)bq1->scales;
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    dW = __half2float(scale.f16);
+    const int tmp = sc[iqs >> 1] >> (6 * (iqs & 1));
+    sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+}
+
+__device__ __forceinline__ float V41IQ1MDotDecoded(
+        const int (&g0)[4], const int (&g1)[4], unsigned negMask,
+        float dW, int sc0, int sc1, const block_q8_1 &xb) {
+    int sumi0 = 0, sumi1 = 0;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(xb.qs, 2 * l + 0);
+        const int u1 = get_int_b4(xb.qs, 2 * l + 1);
+        const float delta = -1.0f + IQ1M_DELTA - ((negMask >> l) & 1u) * (2.0f * IQ1M_DELTA);
+        int sumy = ggml_cuda_dp4a(u0, 0x01010101, 0);
+        sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+        if (l < 2) {
+            sumi0 = ggml_cuda_dp4a(g0[l], u0, sumi0);
+            sumi0 = ggml_cuda_dp4a(g1[l], u1, sumi0);
+            sumf0 += delta * sumy;
+        } else {
+            sumi1 = ggml_cuda_dp4a(g0[l], u0, sumi1);
+            sumi1 = ggml_cuda_dp4a(g1[l], u1, sumi1);
+            sumf1 += delta * sumy;
+        }
+    }
+    return (dW * __low2float(xb.ds)) * ((sumi0 + sumf0) * sc0 + (sumi1 + sumf1) * sc1);
+}
+
+template <int StaticColumns>
+__global__ __launch_bounds__(256, 3)
+void V41IQ1MGroupedGateQ8(const block_q8_1 * __restrict__ input, block_q8_1 * __restrict__ qGate,
+        FastllmCudaMoeGGUFCacheView view, const float * __restrict__ scores, int topk,
+        int columns, int inter, size_t rowBytes, float limit,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]);
+    __shared__ uint32_t iqGrid[2048];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sRoutes[6];
+    __shared__ float sScores[6];
+    __shared__ float sAct[6][32];
+    for (int i = threadIdx.x; i < 2048; i += 256) iqGrid[i] = fastllm_iq1_grid_packed[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int warp = threadIdx.x >> 5;
+    const int wlane = threadIdx.x & 31;
+    const int row = blockIdx.x * 32 + r0;
+    const int gateRow = V41WeightRow(view, row, 2 * inter, true);
+    const int upRow = V41WeightRow(view, row + inter, 2 * inter, true);
+    const auto *wGate = reinterpret_cast<const block_iq1_m *>(weight + size_t(gateRow) * rowBytes);
+    const auto *wUp = reinterpret_cast<const block_iq1_m *>(weight + size_t(upRow) * rowBytes);
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            const int origRoute = V41Route(view, route);
+            sRoutes[threadIdx.x] = route;
+            sScores[threadIdx.x] = scores[origRoute];
+            sX[threadIdx.x] = input + size_t(origRoute / topk) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sumG = 0.0f, sumU = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                sumG += vec_dot_iq1_m_q8_1_grid(wGate, x0 + b * 8, b, iqs, iqGrid);
+                sumU += vec_dot_iq1_m_q8_1_grid(wUp, x0 + b * 8, b, iqs, iqGrid);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+                sumG += __shfl_xor_sync(0xffffffffu, sumG, mask, 8);
+                sumU += __shfl_xor_sync(0xffffffffu, sumU, mask, 8);
+            }
+            if (iqs == 0) {
+                float gv = __bfloat162float(__float2bfloat16_rn(sumG));
+                float uv = __bfloat162float(__float2bfloat16_rn(sumU));
+                if (limit > 0.0f) {
+                    gv = fminf(gv, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                float h = (gv / (1.0f + expf(-gv))) * uv * sScores[0];
+                sAct[0][r0] = __bfloat162float(__float2bfloat16_rn(h));
+            }
+        } else {
+            float sumG[6] = {}, sumU[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                int g0[4], g1[4], sc0, sc1;
+                unsigned negMask;
+                float dW;
+                V41IQ1MDecodeSubblock(wGate + b, iqs, iqGrid, g0, g1, negMask, dW, sc0, sc1);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sumG[t] += V41IQ1MDotDecoded(g0, g1, negMask, dW, sc0, sc1, sX[t][b * 8 + iqs]);
+                }
+                V41IQ1MDecodeSubblock(wUp + b, iqs, iqGrid, g0, g1, negMask, dW, sc0, sc1);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sumU[t] += V41IQ1MDotDecoded(g0, g1, negMask, dW, sc0, sc1, sX[t][b * 8 + iqs]);
+                }
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        sumG[t] += __shfl_xor_sync(0xffffffffu, sumG[t], mask, 8);
+                        sumU[t] += __shfl_xor_sync(0xffffffffu, sumU[t], mask, 8);
+                    }
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        float gv = __bfloat162float(__float2bfloat16_rn(sumG[t]));
+                        float uv = __bfloat162float(__float2bfloat16_rn(sumU[t]));
+                        if (limit > 0.0f) {
+                            gv = fminf(gv, limit);
+                            uv = fmaxf(-limit, fminf(uv, limit));
+                        }
+                        float h = (gv / (1.0f + expf(-gv))) * uv * sScores[t];
+                        sAct[t][r0] = __bfloat162float(__float2bfloat16_rn(h));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < active) {
+            const float x = V41Fp8Boundary(sAct[warp][wlane]);
+            V41StoreQ8(x, qGate[size_t(sRoutes[warp]) * (inter / 32) + blockIdx.x], wlane);
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+template <int StaticColumns>
+__global__ __launch_bounds__(256, 4)
+void V41IQ1MGroupedDown(const block_q8_1 * __restrict__ qGate, float * __restrict__ perExpert,
+        FastllmCudaMoeGGUFCacheView view, int columns, int hidden, size_t rowBytes,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]) + view.downOffset;
+    __shared__ uint32_t iqGrid[2048];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sDst[6];
+    for (int i = threadIdx.x; i < 2048; i += 256) iqGrid[i] = fastllm_iq1_grid_packed[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + r0;
+    const int downRow = V41WeightRow(view, row, hidden, false);
+    const auto *wDown = reinterpret_cast<const block_iq1_m *>(weight + size_t(downRow) * rowBytes);
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            sDst[threadIdx.x] = V41Route(view, route);
+            sX[threadIdx.x] = qGate + size_t(route) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sum = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                sum += vec_dot_iq1_m_q8_1_grid(wDown, x0 + b * 8, b, iqs, iqGrid);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, mask, 8);
+            if (iqs == 0) {
+                perExpert[size_t(sDst[0]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum));
+            }
+        } else {
+            float sum[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                int g0[4], g1[4], sc0, sc1;
+                unsigned negMask;
+                float dW;
+                V41IQ1MDecodeSubblock(wDown + b, iqs, iqGrid, g0, g1, negMask, dW, sc0, sc1);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sum[t] += V41IQ1MDotDecoded(g0, g1, negMask, dW, sc0, sc1, sX[t][b * 8 + iqs]);
+                }
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], mask, 8);
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        perExpert[size_t(sDst[t]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum[t]));
+                    }
+                }
+            }
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+template <ggml_type Type, int StaticColumns, bool Packed>
+__global__ __launch_bounds__(256, 3)
+void V41IQ2GroupedGateQ8(const block_q8_1 * __restrict__ input, block_q8_1 * __restrict__ qGate,
+        FastllmCudaMoeGGUFCacheView view, const float * __restrict__ scores, int topk,
+        int columns, int inter, size_t rowBytes, float limit,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]);
+    constexpr int GridSize = Type == GGML_TYPE_IQ2_XXS ? 256 : Type == GGML_TYPE_IQ2_XS ? 512 : 1024;
+    __shared__ uint64_t grid[GridSize];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sRoutes[6];
+    __shared__ float sScores[6];
+    __shared__ float sAct[6][32];
+    const uint64_t *source = Type == GGML_TYPE_IQ2_XXS ? iq2xxs_grid : Type == GGML_TYPE_IQ2_XS ? iq2xs_grid : iq2s_grid;
+    for (int i = threadIdx.x; i < GridSize; i += 256) grid[i] = source[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int warp = threadIdx.x >> 5;
+    const int wlane = threadIdx.x & 31;
+    const int row = blockIdx.x * 32 + r0;
+    const int gateRow = V41WeightRow(view, row, 2 * inter, true);
+    const int upRow = V41WeightRow(view, row + inter, 2 * inter, true);
+    const uint8_t *wGate = weight + (Packed ? size_t(gateRow / 4) * 4 * rowBytes : size_t(gateRow) * rowBytes);
+    const uint8_t *wUp = weight + (Packed ? size_t(upRow / 4) * 4 * rowBytes : size_t(upRow) * rowBytes);
+    const int gateSub = gateRow & 3, upSub = upRow & 3;
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            const int origRoute = V41Route(view, route);
+            sRoutes[threadIdx.x] = route;
+            sScores[threadIdx.x] = scores[origRoute];
+            sX[threadIdx.x] = input + size_t(origRoute / topk) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sumG = 0.0f, sumU = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                const block_q8_1 &xb = x0[b * 8 + iqs];
+                sumG += V41IQ2Decode<Type, Packed>(wGate, b, 2 * iqs, grid, gateSub)
+                    .template Dot<Type == GGML_TYPE_IQ2_XXS>(xb);
+                sumU += V41IQ2Decode<Type, Packed>(wUp, b, 2 * iqs, grid, upSub)
+                    .template Dot<Type == GGML_TYPE_IQ2_XXS>(xb);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+                sumG += __shfl_xor_sync(0xffffffffu, sumG, mask, 8);
+                sumU += __shfl_xor_sync(0xffffffffu, sumU, mask, 8);
+            }
+            if (iqs == 0) {
+                float gv = __bfloat162float(__float2bfloat16_rn(sumG));
+                float uv = __bfloat162float(__float2bfloat16_rn(sumU));
+                if (limit > 0.0f) {
+                    gv = fminf(gv, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                float h = (gv / (1.0f + expf(-gv))) * uv * sScores[0];
+                sAct[0][r0] = __bfloat162float(__float2bfloat16_rn(h));
+            }
+        } else {
+            float sumG[6] = {}, sumU[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                const auto gDec = V41IQ2Decode<Type, Packed>(wGate, b, 2 * iqs, grid, gateSub);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sumG[t] += gDec.template Dot<Type == GGML_TYPE_IQ2_XXS>(sX[t][b * 8 + iqs]);
+                }
+                const auto uDec = V41IQ2Decode<Type, Packed>(wUp, b, 2 * iqs, grid, upSub);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sumU[t] += uDec.template Dot<Type == GGML_TYPE_IQ2_XXS>(sX[t][b * 8 + iqs]);
+                }
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        sumG[t] += __shfl_xor_sync(0xffffffffu, sumG[t], mask, 8);
+                        sumU[t] += __shfl_xor_sync(0xffffffffu, sumU[t], mask, 8);
+                    }
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        float gv = __bfloat162float(__float2bfloat16_rn(sumG[t]));
+                        float uv = __bfloat162float(__float2bfloat16_rn(sumU[t]));
+                        if (limit > 0.0f) {
+                            gv = fminf(gv, limit);
+                            uv = fmaxf(-limit, fminf(uv, limit));
+                        }
+                        float h = (gv / (1.0f + expf(-gv))) * uv * sScores[t];
+                        sAct[t][r0] = __bfloat162float(__float2bfloat16_rn(h));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < active) {
+            const float x = V41Fp8Boundary(sAct[warp][wlane]);
+            V41StoreQ8(x, qGate[size_t(sRoutes[warp]) * (inter / 32) + blockIdx.x], wlane);
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+template <ggml_type Type, int StaticColumns, bool Packed>
+__global__ __launch_bounds__(256, 3)
+void V41IQ2GroupedDown(const block_q8_1 * __restrict__ qGate, float * __restrict__ perExpert,
+        FastllmCudaMoeGGUFCacheView view, int columns, int hidden, size_t rowBytes,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]) + view.downOffset;
+    constexpr int GridSize = Type == GGML_TYPE_IQ2_XXS ? 256 : Type == GGML_TYPE_IQ2_XS ? 512 : 1024;
+    __shared__ uint64_t grid[GridSize];
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sDst[6];
+    const uint64_t *source = Type == GGML_TYPE_IQ2_XXS ? iq2xxs_grid : Type == GGML_TYPE_IQ2_XS ? iq2xs_grid : iq2s_grid;
+    for (int i = threadIdx.x; i < GridSize; i += 256) grid[i] = source[i];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + r0;
+    const int downRow = V41WeightRow(view, row, hidden, false);
+    const uint8_t *wDown = weight + (Packed ? size_t(downRow / 4) * 4 * rowBytes : size_t(downRow) * rowBytes);
+    const int downSub = downRow & 3;
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            sDst[threadIdx.x] = V41Route(view, route);
+            sX[threadIdx.x] = qGate + size_t(route) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sum = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                sum += V41IQ2Decode<Type, Packed>(wDown, b, 2 * iqs, grid, downSub)
+                    .template Dot<Type == GGML_TYPE_IQ2_XXS>(x0[b * 8 + iqs]);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, mask, 8);
+            if (iqs == 0) {
+                perExpert[size_t(sDst[0]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum));
+            }
+        } else {
+            float sum[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                const auto dDec = V41IQ2Decode<Type, Packed>(wDown, b, 2 * iqs, grid, downSub);
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sum[t] += dDec.template Dot<Type == GGML_TYPE_IQ2_XXS>(sX[t][b * 8 + iqs]);
+                }
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], mask, 8);
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        perExpert[size_t(sDst[t]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum[t]));
+                    }
+                }
+            }
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+template <ggml_type Type>
+__device__ __forceinline__ float V41KQuantSubDot(
+        const void * __restrict__ w, const block_q8_1 * __restrict__ xBlock, int b, int iqs) {
+    if constexpr (Type == GGML_TYPE_IQ3_XXS) {
+        return vec_dot_iq3_xxs_q8_1(w, xBlock, b, 2 * iqs);
+    } else if constexpr (Type == GGML_TYPE_IQ3_S) {
+        return vec_dot_iq3_s_q8_1(w, xBlock, b, 2 * iqs);
+    } else if constexpr (Type == GGML_TYPE_Q2_K) {
+        return vec_dot_q2_K_q8_1(w, xBlock, b, iqs) + vec_dot_q2_K_q8_1(w, xBlock, b, iqs + 8);
+    } else if constexpr (Type == GGML_TYPE_Q3_K) {
+        return fastllm_gguf_q3_k::Dot(w, xBlock, b, iqs) + fastllm_gguf_q3_k::Dot(w, xBlock, b, iqs + 8);
+    } else {
+        return vec_dot_q4_K_q8_1(w, xBlock, b, 2 * iqs) + vec_dot_q4_K_q8_1(w, xBlock, b, 2 * iqs + 16);
+    }
+}
+
+template <ggml_type Type>
+__device__ __forceinline__ void V41KQuantSubDotMulti(
+        const void * __restrict__ w, const block_q8_1 *const * __restrict__ xPtrs,
+        int active, int b, int iqs, float (&sum)[6]) {
+    if constexpr (Type == GGML_TYPE_IQ3_XXS) {
+        const block_iq3_xxs *bq3 = static_cast<const block_iq3_xxs *>(w) + b;
+        const int q = 2 * iqs;
+        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, q), get_int_b2(bq3->qs, q + 1));
+        const uint8_t *q3 = reinterpret_cast<const uint8_t *>(&q3_packed);
+        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs);
+        int gl[4], gh[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int2 gp = make_int2(iq3xxs_grid[q3[2 * l + 0]], iq3xxs_grid[q3[2 * l + 1]]);
+            const int *signs = reinterpret_cast<const int *>(ksigns64 + ((aux32 >> (7 * l)) & 0x7F));
+            gl[l] = __vsub4(gp.x ^ signs[0], signs[0]);
+            gh[l] = __vsub4(gp.y ^ signs[1], signs[1]);
+        }
+        const int ls = aux32 >> 28;
+        const float dW = __half2float(bq3->d);
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                const block_q8_1 &xb = xPtrs[t][b * 8 + iqs];
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sumi = ggml_cuda_dp4a(gl[l], get_int_b4(xb.qs, 2 * l + 0), sumi);
+                    sumi = ggml_cuda_dp4a(gh[l], get_int_b4(xb.qs, 2 * l + 1), sumi);
+                }
+                sumi = (ls * sumi + sumi / 2) / 2;
+                sum[t] += (dW * __low2float(xb.ds)) * sumi;
+            }
+        }
+    } else if constexpr (Type == GGML_TYPE_IQ3_S) {
+        const block_iq3_s *bq3 = static_cast<const block_iq3_s *>(w) + b;
+        const int q = 2 * iqs;
+        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, q), get_int_b2(bq3->qs, q + 1));
+        const uint8_t *qs = reinterpret_cast<const uint8_t *>(&qs_packed);
+        const int qh = bq3->qh[iqs];
+        const int signs_packed_32 = get_int_b2(bq3->signs, iqs);
+        const uint8_t *signs_packed_8 = reinterpret_cast<const uint8_t *>(&signs_packed_32);
+        int gl[4], gh[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int l0 = 2 * l;
+            const int2 gp = make_int2(
+                iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            gl[l] = __vsub4(gp.x ^ signs0, signs0);
+            gh[l] = __vsub4(gp.y ^ signs1, signs1);
+        }
+        const int sc = 1 + 2 * ((bq3->scales[q / 4] >> ((q << 1) & 0x04)) & 0x0F);
+        const float dW = __half2float(bq3->d);
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) {
+                const block_q8_1 &xb = xPtrs[t][b * 8 + iqs];
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sumi = ggml_cuda_dp4a(gl[l], get_int_b4(xb.qs, 2 * l + 0), sumi);
+                    sumi = ggml_cuda_dp4a(gh[l], get_int_b4(xb.qs, 2 * l + 1), sumi);
+                }
+                sumi *= sc;
+                sum[t] += (dW * __low2float(xb.ds)) * sumi;
+            }
+        }
+    } else if constexpr (Type == GGML_TYPE_Q3_K) {
+        const auto &q = static_cast<const block_q3_K *>(w)[b];
+        const uint32_t low0 = get_int_b2(q.scales, 0);
+        const uint32_t low1 = get_int_b2(q.scales, 1);
+        const uint32_t high = get_int_b2(q.scales, 2);
+        const float dW = __half2float(q.d);
+#pragma unroll
+        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+            const int qq = iqs + halfIdx * 8;
+            const int offset = halfIdx * 4;
+            const int scaleOffset = halfIdx * 8 + (iqs >> 2);
+            const uint32_t lo = __byte_perm(low0, low1, (scaleOffset & 1) ? 0x7531 : 0x6420);
+            const uint32_t hi = __byte_perm(high, high, (scaleOffset & 1) ? 0x3131 : 0x2020);
+            const uint32_t factors = ((lo >> (halfIdx * 4)) & 0x0f0f0f0f) |
+                ((((hi >> (scaleOffset / 2)) & 0x00000303) |
+                  ((hi >> (scaleOffset / 2 + 2)) & 0x03030000)) << 4);
+            const uint32_t vl = get_int_b2(q.qs, qq);
+            const uint32_t vh = uint32_t(~get_int_b2(q.hmask, iqs)) >> offset;
+            int vals[4], sc[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = int((factors >> (8 * i)) & 255) - 32;
+                vals[i] = ((vl >> (2 * i)) & 0x03030303) | (((vh >> i) & 0x01010101) * 0xfc);
+            }
+#pragma unroll
+            for (int t = 0; t < 6; ++t) {
+                if (t < active) {
+                    const block_q8_1 *xb = xPtrs[t] + b * 8 + offset;
+                    float s = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        s += __low2float(xb[i].ds) * (ggml_cuda_dp4a(vals[i], get_int_b4(xb[i].qs, iqs), 0) * sc[i]);
+                    }
+                    sum[t] += dW * s;
+                }
+            }
+        }
+    } else if constexpr (Type == GGML_TYPE_Q4_K) {
+        const block_q4_K *bq4_K = static_cast<const block_q4_K *>(w) + b;
+        const uint16_t *scales = reinterpret_cast<const uint16_t *>(bq4_K->scales);
+#pragma unroll
+        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+            const int q = 2 * iqs + halfIdx * 16;
+            const int bq8_offset = QR4_K * ((q / 2) / (QI8_1 / 2));
+            const int *q4 = reinterpret_cast<const int *>(bq4_K->qs + 16 * bq8_offset + 4 * ((q / 2) % 4));
+            int v[2] = {q4[0], q4[4]};
+            uint16_t aux[2];
+            const int j = bq8_offset / 2;
+            if (j < 2) {
+                aux[0] = scales[j + 0] & 0x3f3f;
+                aux[1] = scales[j + 2] & 0x3f3f;
+            } else {
+                aux[0] = ((scales[j + 2] >> 0) & 0x0f0f) | ((scales[j - 2] & 0xc0c0) >> 2);
+                aux[1] = ((scales[j + 2] >> 4) & 0x0f0f) | ((scales[j - 0] & 0xc0c0) >> 2);
+            }
+            const uint8_t *sc = reinterpret_cast<const uint8_t *>(aux);
+            const uint8_t *m = sc + 2;
+#pragma unroll
+            for (int t = 0; t < 6; ++t) {
+                if (t < active) {
+                    const block_q8_1 *bq8_1 = xPtrs[t] + b * 8;
+                    int u[2 * QR4_K];
+                    float d8[QR4_K];
+#pragma unroll
+                    for (int i = 0; i < QR4_K; ++i) {
+                        const block_q8_1 *bq8i = bq8_1 + bq8_offset + i;
+                        d8[i] = __low2float(bq8i->ds);
+                        const int *q8 = reinterpret_cast<const int *>(bq8i->qs) + ((q / 2) % 4);
+                        u[2 * i + 0] = q8[0];
+                        u[2 * i + 1] = q8[4];
+                    }
+                    sum[t] += vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+                }
+            }
+        }
+    } else if constexpr (Type == GGML_TYPE_Q2_K) {
+        const block_q2_K *bq2_K = static_cast<const block_q2_K *>(w) + b;
+#pragma unroll
+        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+            const int q = iqs + halfIdx * 8;
+            const int bq8_offset = QR2_K * (q / QI8_1);
+            const int scale_offset = q - q % QI8_1 + (q % QI8_1) / (QI8_1 / 2);
+            const uint8_t *scales = bq2_K->scales + scale_offset;
+            const int v = get_int_b4(bq2_K->qs, q);
+#pragma unroll
+            for (int t = 0; t < 6; ++t) {
+                if (t < active) {
+                    const block_q8_1 *bq8_1 = xPtrs[t] + b * 8;
+                    int u[QR2_K];
+                    float d8[QR2_K];
+#pragma unroll
+                    for (int i = 0; i < QR2_K; ++i) {
+                        u[i] = get_int_b4(bq8_1[bq8_offset + i].qs, q % QI8_1);
+                        d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
+                    }
+                    sum[t] += vec_dot_q2_K_q8_1_impl_mmvq(v, u, scales, bq2_K->dm, d8);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            if (t < active) sum[t] += V41KQuantSubDot<Type>(w, xPtrs[t] + b * 8, b, iqs);
+        }
+    }
+}
+
+template <ggml_type Type, int StaticColumns>
+__global__ __launch_bounds__(256, 3)
+void V41KQuantGroupedGateQ8(const block_q8_1 * __restrict__ input, block_q8_1 * __restrict__ qGate,
+        FastllmCudaMoeGGUFCacheView view, const float * __restrict__ scores, int topk,
+        int columns, int inter, size_t rowBytes, float limit,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]);
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sRoutes[6];
+    __shared__ float sScores[6];
+    __shared__ float sAct[6][32];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int warp = threadIdx.x >> 5;
+    const int wlane = threadIdx.x & 31;
+    const int row = blockIdx.x * 32 + r0;
+    const int gateRow = V41WeightRow(view, row, 2 * inter, true);
+    const int upRow = V41WeightRow(view, row + inter, 2 * inter, true);
+    const uint8_t *wGate = weight + size_t(gateRow) * rowBytes;
+    const uint8_t *wUp = weight + size_t(upRow) * rowBytes;
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            const int origRoute = V41Route(view, route);
+            sRoutes[threadIdx.x] = route;
+            sScores[threadIdx.x] = scores[origRoute];
+            sX[threadIdx.x] = input + size_t(origRoute / topk) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sumG = 0.0f, sumU = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                sumG += V41KQuantSubDot<Type>(wGate, x0 + b * 8, b, iqs);
+                sumU += V41KQuantSubDot<Type>(wUp, x0 + b * 8, b, iqs);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+                sumG += __shfl_xor_sync(0xffffffffu, sumG, mask, 8);
+                sumU += __shfl_xor_sync(0xffffffffu, sumU, mask, 8);
+            }
+            if (iqs == 0) {
+                float gv = __bfloat162float(__float2bfloat16_rn(sumG));
+                float uv = __bfloat162float(__float2bfloat16_rn(sumU));
+                if (limit > 0.0f) {
+                    gv = fminf(gv, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                float h = (gv / (1.0f + expf(-gv))) * uv * sScores[0];
+                sAct[0][r0] = __bfloat162float(__float2bfloat16_rn(h));
+            }
+        } else {
+            float sumG[6] = {}, sumU[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                V41KQuantSubDotMulti<Type>(wGate, sX, active, b, iqs, sumG);
+                V41KQuantSubDotMulti<Type>(wUp, sX, active, b, iqs, sumU);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        sumG[t] += __shfl_xor_sync(0xffffffffu, sumG[t], mask, 8);
+                        sumU[t] += __shfl_xor_sync(0xffffffffu, sumU[t], mask, 8);
+                    }
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        float gv = __bfloat162float(__float2bfloat16_rn(sumG[t]));
+                        float uv = __bfloat162float(__float2bfloat16_rn(sumU[t]));
+                        if (limit > 0.0f) {
+                            gv = fminf(gv, limit);
+                            uv = fmaxf(-limit, fminf(uv, limit));
+                        }
+                        float h = (gv / (1.0f + expf(-gv))) * uv * sScores[t];
+                        sAct[t][r0] = __bfloat162float(__float2bfloat16_rn(h));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < active) {
+            const float x = V41Fp8Boundary(sAct[warp][wlane]);
+            V41StoreQ8(x, qGate[size_t(sRoutes[warp]) * (inter / 32) + blockIdx.x], wlane);
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+template <ggml_type Type, int StaticColumns>
+__global__ __launch_bounds__(256, 3)
+void V41KQuantGroupedDown(const block_q8_1 * __restrict__ qGate, float * __restrict__ perExpert,
+        FastllmCudaMoeGGUFCacheView view, int columns, int hidden, size_t rowBytes,
+        const uint64_t * __restrict__ records, const int * __restrict__ starts,
+        const int * __restrict__ entries, const int * __restrict__ groupCount) {
+    const int group = blockIdx.y;
+    if (group >= *groupCount) return;
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int blocks256 = columns / 256;
+    const int blocks32 = columns / 32;
+    const int begin = starts[group], end = starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(records[group]) + view.downOffset;
+    __shared__ const block_q8_1 *sX[6];
+    __shared__ int sDst[6];
+    const int r0 = threadIdx.x >> 3;
+    const int iqs = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + r0;
+    const int downRow = V41WeightRow(view, row, hidden, false);
+    const uint8_t *wDown = weight + size_t(downRow) * rowBytes;
+    for (int first = begin; first < end; first += 6) {
+        const int active = min(6, end - first);
+        if (threadIdx.x < active) {
+            const int route = entries[first + threadIdx.x];
+            sDst[threadIdx.x] = V41Route(view, route);
+            sX[threadIdx.x] = qGate + size_t(route) * blocks32;
+        }
+        __syncthreads();
+        if (active == 1) {
+            float sum = 0.0f;
+            const block_q8_1 *x0 = sX[0];
+            for (int b = 0; b < blocks256; ++b) {
+                sum += V41KQuantSubDot<Type>(wDown, x0 + b * 8, b, iqs);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, mask, 8);
+            if (iqs == 0) {
+                perExpert[size_t(sDst[0]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum));
+            }
+        } else {
+            float sum[6] = {};
+            for (int b = 0; b < blocks256; ++b) {
+                V41KQuantSubDotMulti<Type>(wDown, sX, active, b, iqs, sum);
+            }
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], mask, 8);
+                }
+            }
+            if (iqs == 0) {
+#pragma unroll
+                for (int t = 0; t < 6; ++t) {
+                    if (t < active) {
+                        perExpert[size_t(sDst[t]) * hidden + row] = __bfloat162float(__float2bfloat16_rn(sum[t]));
+                    }
+                }
+            }
+        }
+        if (first + 6 < end) __syncthreads();
+    }
+}
+
+void V41LaunchGroupedGateQ8(int type, const block_q8_1 *qInput, block_q8_1 *qGate,
+        const FastllmCudaMoeGGUFCacheView &view, const float *scores, int topk,
+        int hidden, int inter, float swigluLimit, int gridY,
+        const fastllm::moe_routes::Plan &grouped) {
+    const dim3 gateGrid(inter / 32, gridY);
+    const size_t gateRowBytes = ggml_row_size(static_cast<ggml_type>(type), hidden);
+    const bool packed = view.numaGateType >= 0 && view.numaGateType != view.gateType;
+    switch (type) {
+    case GGML_TYPE_IQ1_S:
+        if (hidden == 5120) {
+            V41IQ1SGroupedGateQ8<5120><<<gateGrid, 256, 0, cudaStreamPerThread>>>(
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        } else {
+            V41IQ1SGroupedGateQ8<0><<<gateGrid, 256, 0, cudaStreamPerThread>>>(
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        }
+        break;
+    case GGML_TYPE_IQ1_M:
+        if (hidden == 5120) {
+            V41IQ1MGroupedGateQ8<5120><<<gateGrid, 256, 0, cudaStreamPerThread>>>(
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        } else {
+            V41IQ1MGroupedGateQ8<0><<<gateGrid, 256, 0, cudaStreamPerThread>>>(
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        }
+        break;
+#define LAUNCH_IQ2_GATE(Type) case GGML_TYPE_##Type: \
+        if (packed) { \
+            if (hidden == 5120) V41IQ2GroupedGateQ8<GGML_TYPE_##Type, 5120, true><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+            else V41IQ2GroupedGateQ8<GGML_TYPE_##Type, 0, true><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        } else { \
+            if (hidden == 5120) V41IQ2GroupedGateQ8<GGML_TYPE_##Type, 5120, false><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+            else V41IQ2GroupedGateQ8<GGML_TYPE_##Type, 0, false><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+                qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        } break;
+    LAUNCH_IQ2_GATE(IQ2_XXS) LAUNCH_IQ2_GATE(IQ2_XS) LAUNCH_IQ2_GATE(IQ2_S)
+#undef LAUNCH_IQ2_GATE
+#define LAUNCH_KQ_GATE(Type) case GGML_TYPE_##Type: \
+        if (hidden == 5120) V41KQuantGroupedGateQ8<GGML_TYPE_##Type, 5120><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+            qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+            grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        else V41KQuantGroupedGateQ8<GGML_TYPE_##Type, 0><<<gateGrid, 256, 0, cudaStreamPerThread>>>( \
+            qInput, qGate, view, scores, topk, hidden, inter, gateRowBytes, swigluLimit, \
+            grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        break;
+    LAUNCH_KQ_GATE(IQ3_XXS) LAUNCH_KQ_GATE(IQ3_S) LAUNCH_KQ_GATE(Q2_K) LAUNCH_KQ_GATE(Q3_K) LAUNCH_KQ_GATE(Q4_K)
+#undef LAUNCH_KQ_GATE
+    }
+}
+
+void V41LaunchGroupedDown(int type, const block_q8_1 *qGate, float *perExpert,
+        const FastllmCudaMoeGGUFCacheView &view, int inter, int hidden, int gridY,
+        const fastllm::moe_routes::Plan &grouped) {
+    const dim3 downGrid(hidden / 32, gridY);
+    const size_t downRowBytes = ggml_row_size(static_cast<ggml_type>(type), inter);
+    const bool packed = view.numaDownType >= 0 && view.numaDownType != view.downType;
+    switch (type) {
+    case GGML_TYPE_IQ1_S:
+        if (inter == 2304) {
+            V41IQ1SGroupedDown<2304><<<downGrid, 256, 0, cudaStreamPerThread>>>(
+                qGate, perExpert, view, inter, hidden, downRowBytes,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        } else {
+            V41IQ1SGroupedDown<0><<<downGrid, 256, 0, cudaStreamPerThread>>>(
+                qGate, perExpert, view, inter, hidden, downRowBytes,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        }
+        break;
+    case GGML_TYPE_IQ1_M:
+        if (inter == 2304) {
+            V41IQ1MGroupedDown<2304><<<downGrid, 256, 0, cudaStreamPerThread>>>(
+                qGate, perExpert, view, inter, hidden, downRowBytes,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        } else {
+            V41IQ1MGroupedDown<0><<<downGrid, 256, 0, cudaStreamPerThread>>>(
+                qGate, perExpert, view, inter, hidden, downRowBytes,
+                grouped.records, grouped.starts, grouped.entries, grouped.groups);
+        }
+        break;
+#define LAUNCH_IQ2_DOWN(Type) case GGML_TYPE_##Type: \
+        if (packed) { \
+            if (inter == 2304) V41IQ2GroupedDown<GGML_TYPE_##Type, 2304, true><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+                qGate, perExpert, view, inter, hidden, downRowBytes, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+            else V41IQ2GroupedDown<GGML_TYPE_##Type, 0, true><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+                qGate, perExpert, view, inter, hidden, downRowBytes, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        } else { \
+            if (inter == 2304) V41IQ2GroupedDown<GGML_TYPE_##Type, 2304, false><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+                qGate, perExpert, view, inter, hidden, downRowBytes, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+            else V41IQ2GroupedDown<GGML_TYPE_##Type, 0, false><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+                qGate, perExpert, view, inter, hidden, downRowBytes, \
+                grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        } break;
+    LAUNCH_IQ2_DOWN(IQ2_XXS) LAUNCH_IQ2_DOWN(IQ2_XS) LAUNCH_IQ2_DOWN(IQ2_S)
+#undef LAUNCH_IQ2_DOWN
+#define LAUNCH_KQ_DOWN(Type) case GGML_TYPE_##Type: \
+        if (inter == 2304) V41KQuantGroupedDown<GGML_TYPE_##Type, 2304><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+            qGate, perExpert, view, inter, hidden, downRowBytes, \
+            grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        else V41KQuantGroupedDown<GGML_TYPE_##Type, 0><<<downGrid, 256, 0, cudaStreamPerThread>>>( \
+            qGate, perExpert, view, inter, hidden, downRowBytes, \
+            grouped.records, grouped.starts, grouped.entries, grouped.groups); \
+        break;
+    LAUNCH_KQ_DOWN(IQ3_XXS) LAUNCH_KQ_DOWN(IQ3_S) LAUNCH_KQ_DOWN(Q2_K) LAUNCH_KQ_DOWN(Q3_K) LAUNCH_KQ_DOWN(Q4_K)
+#undef LAUNCH_KQ_DOWN
     }
 }
 
@@ -750,9 +2211,86 @@ __global__ void V41CacheQuantize(const __nv_bfloat16 *input, block_q8_1 *output,
     const size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
     if (i >= elements) return;
     const int row = i / columns;
-    float x = slots && slots[row] < 0 ? 0.f : __bfloat162float(input[i]);
+    if (slots && slots[row] < 0) return;
+    float x = __bfloat162float(input[i]);
     x = V41Fp8Boundary(x);
     V41StoreQ8(x, output[i/32], i%32);
+}
+
+template<ggml_type Type, int RowsPerBlock, int StaticColumns, int VirtualWarps, int LaneWidth>
+__global__ void V41GGUFDirectDown(const block_q8_1 *input, float *output,
+        FastllmCudaMoeGGUFCacheView view, int columns, int rows, size_t rowBytes) {
+    if constexpr (StaticColumns) columns = StaticColumns;
+    const int route = blockIdx.y;
+    const uint8_t *weight = V41Weight(view, nullptr, route, 0, false);
+    const int firstRow = blockIdx.x * RowsPerBlock + threadIdx.x / LaneWidth;
+    const int dstRoute = V41Route(view, route);
+    if (!weight) {
+        if (!view.preserveMissing) {
+            for (int row = firstRow; row < rows && row < (blockIdx.x + 1) * RowsPerBlock; row += 256 / LaneWidth)
+                if (threadIdx.x % LaneWidth == 0) output[size_t(dstRoute) * rows + row] = 0.f;
+        }
+        return;
+    }
+    const auto *x = input + size_t(route) * (columns / 32);
+    extern __shared__ uint32_t activation[];
+    constexpr int gridWords = (Type == GGML_TYPE_IQ1_S || Type == GGML_TYPE_IQ1_M || Type == GGML_TYPE_IQ2_S) ? 2048 :
+        Type == GGML_TYPE_IQ2_XS ? 1024 : Type == GGML_TYPE_IQ2_XXS ? 512 : 2;
+    __shared__ uint64_t gridStorage[gridWords / 2];
+    auto *iqGrid = reinterpret_cast<uint32_t *>(gridStorage);
+    if constexpr (Type == GGML_TYPE_IQ1_S || Type == GGML_TYPE_IQ1_M) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x)
+            iqGrid[i] = fastllm_iq1_grid_packed[i];
+    } else if constexpr (Type == GGML_TYPE_IQ2_XXS || Type == GGML_TYPE_IQ2_XS || Type == GGML_TYPE_IQ2_S) {
+        const uint64_t *source = Type == GGML_TYPE_IQ2_S ? iq2s_grid : Type == GGML_TYPE_IQ2_XS ? iq2xs_grid : iq2xxs_grid;
+        for (int i = threadIdx.x; i < gridWords / 2; i += blockDim.x) gridStorage[i] = source[i];
+    }
+    for (int i = threadIdx.x; i < columns / 32 * int(sizeof(block_q8_1)) / 4; i += blockDim.x)
+        activation[i] = reinterpret_cast<const uint32_t *>(x)[i];
+    __syncthreads();
+    for (int row = firstRow; row < rows && row < (blockIdx.x + 1) * RowsPerBlock; row += 256 / LaneWidth) {
+        const int sourceRow = V41WeightRow(view, row, rows, false);
+        float value;
+        if constexpr (Type == GGML_TYPE_IQ2_XXS || Type == GGML_TYPE_IQ2_XS || Type == GGML_TYPE_IQ2_S) {
+            if (V41WeightPacked(view, false))
+                value = V41GGUFDot<Type, VirtualWarps, LaneWidth, true>(weight + size_t(sourceRow / 4) * 4 * rowBytes,
+                    reinterpret_cast<const block_q8_1 *>(activation), columns, iqGrid, sourceRow % 4);
+            else
+                value = V41GGUFDot<Type, VirtualWarps, LaneWidth>(weight + size_t(sourceRow) * rowBytes,
+                    reinterpret_cast<const block_q8_1 *>(activation), columns, iqGrid);
+        } else {
+            value = V41GGUFDot<Type, VirtualWarps, LaneWidth>(weight + size_t(sourceRow) * rowBytes,
+                reinterpret_cast<const block_q8_1 *>(activation), columns, iqGrid);
+        }
+        if (threadIdx.x % LaneWidth == 0)
+            output[size_t(dstRoute) * rows + row] = __bfloat162float(__float2bfloat16_rn(value));
+    }
+}
+
+void V41LaunchDirectSingleDown(int type, const block_q8_1 *input, float *output,
+        const FastllmCudaMoeGGUFCacheView &view, int columns, int rows, int routes) {
+    const size_t shared = size_t(columns / 32) * sizeof(block_q8_1);
+    const size_t rowBytes = ggml_row_size(static_cast<ggml_type>(type), columns);
+    switch (type) {
+#define DIRECT_DOWN(Type) case GGML_TYPE_##Type: { \
+        constexpr bool full = GGML_TYPE_##Type == GGML_TYPE_Q8_0 || GGML_TYPE_##Type == GGML_TYPE_Q2_0 || \
+            GGML_TYPE_##Type == GGML_TYPE_MXFP4 || GGML_TYPE_##Type == GGML_TYPE_IQ3_XXS; \
+        constexpr int lanes = full ? 32 : 16; \
+        constexpr int vwarps = full ? 4 : 8; \
+        constexpr int tile = 16; \
+        if (columns == 2304) { \
+            V41GGUFDirectDown<GGML_TYPE_##Type, tile, 2304, vwarps, lanes><<<dim3((rows + tile - 1) / tile, routes), 256, shared, cudaStreamPerThread>>>( \
+                input, output, view, columns, rows, rowBytes); \
+        } else { \
+            V41GGUFDirectDown<GGML_TYPE_##Type, tile, 0, vwarps, lanes><<<dim3((rows + tile - 1) / tile, routes), 256, shared, cudaStreamPerThread>>>( \
+                input, output, view, columns, rows, rowBytes); \
+        } break; }
+        DIRECT_DOWN(Q8_0) DIRECT_DOWN(Q2_0) DIRECT_DOWN(Q2_K) DIRECT_DOWN(Q3_K) DIRECT_DOWN(Q4_K)
+        DIRECT_DOWN(IQ1_S) DIRECT_DOWN(IQ1_M)
+        DIRECT_DOWN(IQ2_XXS) DIRECT_DOWN(IQ2_XS) DIRECT_DOWN(IQ2_S)
+        DIRECT_DOWN(IQ3_XXS) DIRECT_DOWN(IQ3_S) DIRECT_DOWN(MXFP4)
+#undef DIRECT_DOWN
+    }
 }
 __global__ void V41CachePartials(const __nv_bfloat16 *partial, float *output,
         int hidden, size_t count, const int32_t *routeMap, const int32_t *validSlots, bool preserveMissing) {
@@ -770,6 +2308,13 @@ __global__ void V41CacheScores(const float *scores, float *selected,
     const int r = blockIdx.x*blockDim.x + threadIdx.x;
     if (r < routes) selected[r] = scores[routeMap[r]];
 }
+}
+
+bool FastllmCudaV41GGUFGroupedType(int type) {
+    return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
+        type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+        type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+        type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K;
 }
 
 bool FastllmCudaV41GGUFSupported(int gateType, int downType) {
@@ -841,6 +2386,48 @@ bool FastllmCudaMoeV41CanonicalGGUFCacheCompute(
     auto *partial = gateData + size_t(routes)*inter;
     if (!view.preparedQ8Input && !view.q8InputPrepared &&
         !FastllmCudaV41GGUFPrepareQ8Input(input, localInput, view.workspaceBytes)) return false;
+    // Single-token decode has strictly distinct experts (no cross-token reuse).
+    // Avoid SmallPlan and 72-CTA wave tails by running high-parallelism direct
+    // Gate+SwiGLU (Tile=8, 32 threads/row, SMEM input) and direct FP32 Down (Tile=16).
+    if (rows == 1 && V41UseTunedGGUF(hidden, inter) && routes <= 65535) {
+        if (view.routeMap) {
+            auto *selectedScores = reinterpret_cast<float *>(partial + size_t(routes) * hidden);
+            V41CacheScores<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                scores, selectedScores, view.routeMap, routes);
+            scores = selectedScores;
+        }
+        ProjectGateActivation(view.gateType, qInput, gateData, view, nullptr, scores,
+            0, topk, routes, hidden, inter, swigluLimit);
+        V41CacheQuantize<<<(size_t(routes) * inter + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            gateData, qGate, inter, size_t(routes) * inter, view.routeSlots);
+        V41LaunchDirectSingleDown(view.downType, qGate, perExpert, view, inter, hidden, routes);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    // Group routes by expert with fused FP8/Q8 gate epilogue and direct
+    // BF16-rounded FP32 down output across all supported block-256 GGUF formats
+    // (including mixed gate/down combinations), avoiding intermediate buffers and empty routes.
+    if (FastllmCudaV41GGUFGroupedType(view.gateType) && FastllmCudaV41GGUFGroupedType(view.downType) && routes <= 65535) {
+        if (routes <= 32) {
+            V41IQ1SmallPlan<32><<<1, 32, 0, cudaStreamPerThread>>>(
+                view, grouped.entries, grouped.records, grouped.starts, grouped.groups, routes);
+        } else if (routes <= 64) {
+            V41IQ1SmallPlan<64><<<1, 64, 0, cudaStreamPerThread>>>(
+                view, grouped.entries, grouped.records, grouped.starts, grouped.groups, routes);
+        } else {
+            V41CacheGroupKeys<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                view, grouped.keys, grouped.routes, routes);
+            if (!grouped.Build(cudaStreamPerThread)) return false;
+        }
+        const int gridY = (view.maxGroups > 0 && view.maxGroups < routes) ? view.maxGroups : routes;
+        V41LaunchGroupedGateQ8(view.gateType, qInput, qGate, view, scores, topk,
+            hidden, inter, swigluLimit, gridY, grouped);
+        V41LaunchGroupedDown(view.downType, qGate, perExpert, view, inter, hidden, gridY, grouped);
+        if (!view.preserveMissing) {
+            V41ZeroMissingPartials<<<(size_t(routes) * hidden + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                perExpert, hidden, size_t(routes) * hidden, view.routeMap, view.routeSlots);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (view.routeMap) {
         auto *selectedScores = reinterpret_cast<float *>(partial + size_t(routes)*hidden);
         V41CacheScores<<<(routes+255)/256, 256, 0, cudaStreamPerThread>>>(

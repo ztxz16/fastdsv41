@@ -190,7 +190,7 @@ __device__ void Rows(const Matrix &w, void *const *pointers,
         }
         return;
     }
-    if constexpr (sizeof(Unit) < 16) {
+    if constexpr (sizeof(Unit) <= 16) {
         const size_t shardBytes = w.Bytes() / shards;
         if (!(shardBytes & 15)) {
             // Read the packed host rows contiguously and transpose in shared memory.
@@ -261,13 +261,28 @@ __device__ void PackedRows(const Matrix &w, void *const *pointers,
     const int perShard = groups / shards;
     for (int base = blockIdx.x * kWarpsPerBlock; base < groups; base += gridDim.x * kWarpsPerBlock) {
         const int active = min(kWarpsPerBlock, groups - base);
-        if (shards == 1) {
-            const auto *source = static_cast<const uint32_t *>(pointers[0]) + size_t(base) * words;
-            const int vectors = active * words / 4;
-            for (int i = threadIdx.x; i < vectors; i += blockDim.x)
-                reinterpret_cast<uint4 *>(tile)[i] = reinterpret_cast<const uint4 *>(source)[i];
-            for (int i = 4 * vectors + threadIdx.x; i < active * words; i += blockDim.x)
-                tile[i] = source[i];
+        const int firstShard = shards == 1 ? 0 : (base / perShard);
+        const int lastShard = shards == 1 ? 0 : ((base + active - 1) / perShard);
+        if (firstShard == lastShard) {
+            const auto *source = static_cast<const uint32_t *>(pointers[firstShard]) +
+                size_t(shards == 1 ? base : (base % perShard)) * words;
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(source);
+            if ((addr & 15u) == 0u) {
+                const int vectors = active * words / 4;
+                for (int i = threadIdx.x; i < vectors; i += blockDim.x)
+                    reinterpret_cast<uint4 *>(tile)[i] = reinterpret_cast<const uint4 *>(source)[i];
+                for (int i = 4 * vectors + threadIdx.x; i < active * words; i += blockDim.x)
+                    tile[i] = source[i];
+            } else if ((addr & 7u) == 0u) {
+                const int vectors = active * words / 2;
+                for (int i = threadIdx.x; i < vectors; i += blockDim.x)
+                    reinterpret_cast<uint2 *>(tile)[i] = reinterpret_cast<const uint2 *>(source)[i];
+                for (int i = 2 * vectors + threadIdx.x; i < active * words; i += blockDim.x)
+                    tile[i] = source[i];
+            } else {
+                for (int i = threadIdx.x; i < active * words; i += blockDim.x)
+                    tile[i] = source[i];
+            }
         } else {
             for (int i = threadIdx.x; i < active * words; i += blockDim.x) {
                 const int group = base + i / words;
@@ -330,6 +345,7 @@ static __global__ void Records(Record layout, void *const *pointers,
         } else if (Ordinary(w.type) == w.type) {
             const size_t alignment = part ? w.Bytes() / shards : w.rowBytes;
             if (!(alignment & 15)) Rows<uint4>(w, sources, output, shards, part == 0, tile);
+            else if (!(alignment & 7)) Rows<uint2>(w, sources, output, shards, part == 0, tile);
             else if (!(alignment & 3)) Rows<uint32_t>(w, sources, output, shards, part == 0, tile);
             else Rows<uint8_t>(w, sources, output, shards, part == 0, tile);
         } else {
