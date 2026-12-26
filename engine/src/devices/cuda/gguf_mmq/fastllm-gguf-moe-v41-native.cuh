@@ -51,15 +51,16 @@ static bool NativeV41Matrix(int type, const uint8_t *const *weights, int part,
     }
     switch (type) {
 #define NATIVE_MATRIX(T) case GGML_TYPE_##T: \
-        if (w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows) LaunchMatrix<GGML_TYPE_##T, 64, false, true>( \
-            weights, part, w, experts, columns, width, stream); \
-        else LaunchMatrix<GGML_TYPE_##T, 16, false, true>( \
-            weights, part, w, experts, columns, width, stream); break;
+        LaunchNativeMatrix<GGML_TYPE_##T>(weights, part, w, experts, columns, width, stream); break;
         NATIVE_MATRIX(IQ1_S) NATIVE_MATRIX(IQ1_M) NATIVE_MATRIX(Q2_0)
         NATIVE_MATRIX(Q3_K) NATIVE_MATRIX(Q4_K)
         NATIVE_MATRIX(IQ2_XXS) NATIVE_MATRIX(IQ2_XS) NATIVE_MATRIX(IQ2_S) NATIVE_MATRIX(IQ3_XXS)
 #undef NATIVE_MATRIX
         default: return false;
     }
+#ifdef DSV41_GGUF_LAB
+    extern void CaptureMatrix(int, const uint8_t *const *, int, const Workspace &, int, int, int, cudaStream_t);
+    if (streamed) CaptureMatrix(type, weights, part, w, experts, columns, width, stream);
+#endif
     return true;
 }

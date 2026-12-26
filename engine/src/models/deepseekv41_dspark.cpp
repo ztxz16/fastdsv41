@@ -1681,6 +1681,12 @@ namespace fastllm {
                 }
                 count = dspark.adaptiveWindow->BlockWidth(1, count, [&](int, int i) { return dspark.confidence[i]; });
                 if (count == 1 && dspark.confidence[0] < 0.14f) count = 0;
+#ifdef DSV41_GGUF_LAB
+                if (count > 0) {
+                    extern int LabPrefix(const float *, int);
+                    count = std::clamp(LabPrefix(dspark.confidence.data(), count), 0, count);
+                }
+#endif
             } else {
                 if (!dspark.adaptiveWindow) {
                     dspark.adaptiveWindow = std::make_shared<AdaptiveDraftWindow>();

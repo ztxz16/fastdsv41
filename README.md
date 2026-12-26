@@ -146,6 +146,18 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 "$BIN" "$FIRST_GGUF" --draft "$DRAFT_GG
 
 外接草稿的专家为原生 Block32 时，单卡单请求会尝试在专家预算内全驻留；超过预算的三分之一则保留按比例分配。混合主干按已注册的分组做交换，只有可恢复的原生 Block32 记录能释放独占的 NUMA 副本。其他格式仍保留主机副本。检查日志中的 `Block32 exchange target` / `draft`，不要把 GPU 槽数当作释放量。交换在预热后生效，不能按节省量压缩启动内存。用 `--exchange off` 保留主机副本（不关闭草稿驻留）。长上下文回放为近似路径，部署前请验证实际任务输出。
 
+### GGUF 快速迭代（开发工具，Linux / SM120）
+
+用私有 Ninja 构建目录（`BUILD_TESTING=ON`，推荐 `DSV41_PARALLEL_NVCC=ON`）。从源码根目录运行。将上例的 `"$BIN"` 换成 `bash bench/gguf.sh lab local-bench/sample`，其余参数不变。父目录须已存在，样本目录必须是新目录；换成 `-` 可只测策略。建议 `--warm` 用真实长提示，`--suite` 用固定的短贪心请求。首次编译、载入和预热后会自动跑原策略作为基线。
+
+- **算子**：在显式 warm 阶段保存第一组流式 GGUF 专家的 Gate/Up、Down 输入、权重和 FP32 参考结果。样本含模型和请求数据，仅限本机私用。若出现 `CAPTURE MISS`，该输入没有走完整的流式投影路径。退出 lab 后修改共享的 `fastllm-gguf-moe-matrix.cuh` 或其依赖，执行：
+  ```bash
+  bash bench/gguf.sh replay local-bench/sample/{gate,down}.gmm
+  ```
+  按样本实际类型单独编译，逐位比对有效行并输出 100 次 CUDA Event 均值，不加载模型。只测矩阵，不包括路由、传输、激活和归约。样本是局部切片，尤其开启 Fast Prefill 后，后层可能仅剩 128 行。不要从单个切片推算全模型吞吐。
+- **DSpark**：保持 lab 常驻，另一终端只改 `bench/gguf_policy.cpp`。输入 `check` 编译并重载策略，重放基线前 4096 个非空候选窗口（不跑模型）；`step` 还会跑完整短套件，`run` 复用当前策略，`quit` 退出。策略必须是无状态 CPU 函数，只能截短已有候选，不改草稿生成、验收或 CUDA Graph。看 `TRACE` 判断相同输入下的决策差异，`DIFF` 仅报告相对基线的首个 token 分叉，混推本身也可能分叉。
+- 一个构建目录只允许一个写入者。改动非策略代码须重启 lab，最终以正常构建的 `fastdsv41` 端到端复测为准。开发工具不随默认目标构建。
+
 ### EXL3 单卡混推
 
 1214 EXL3 2.9 bpw 仅含主模型和草稿时，启动前将 `FASTLLM_DSV41_ENGRAM_PATH` 指向同一版 1214 的完整原模型目录。不要混用旧版 Engram。双 NUMA、单张 72 GB SM120 的起点：
