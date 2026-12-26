@@ -65,9 +65,12 @@ bool FastllmCudaGGUFLinearAddPermuted(const fastllm::Data &input, fastllm::Data 
 bool FastllmCudaGGUFExtendedFromQ8(const void *input, const void *weight, void *output, int type, int rows,
                                    int columns, int outputRows, int storeMode, void *stream);
 
-// Small-batch grouped Q5_K WoA, with the ordinary four-warp GEMV reduction order.
+// Small-batch grouped Q5_K/Q8_0 WoA, with direct INT8 MMA for multi-token batches
+// and four-warp GEMV fallback for single-token or unaligned shapes.
 bool FastllmCudaGGUFGroupedGemv(const fastllm::Data &input, fastllm::Data &weight,
                               int groups, int rows, fastllm::Data &output);
+bool FastllmCudaGGUFGroupedDirectMma(const fastllm::Data &input, fastllm::Data &weight,
+                                     int groups, int rows, fastllm::Data &output);
 
 // Internal MMQ bridge; caller validates tensor layout, aliases and device ownership.
 bool FastllmCudaGGUFMMQShared(const fastllm::Data &input, fastllm::Data *const *weights,

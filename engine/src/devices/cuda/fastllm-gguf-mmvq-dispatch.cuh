@@ -9,7 +9,7 @@ void mul_mat_vec_q_cuda(
     const int ne2, const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0,
     cudaStream_t stream);
 
-void FastllmGgufQ5KGroupedGemv(const void *weights, const void *input,
+void FastllmGgufGroupedGemv(ggml_type type, const void *weights, const void *input,
         void *output, fastllm::DataType dtype, int groups, int columns, int rows,
         int padded, int tokens, cudaStream_t stream);
 

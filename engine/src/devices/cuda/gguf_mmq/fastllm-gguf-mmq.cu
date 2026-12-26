@@ -1373,8 +1373,16 @@ static bool matmul_shared(
             q6_verify_rows(rows) &&
             cols >= 256 && (cols % 256) == 0 && widths[j] > 0 && (widths[j] % 16) == 0 &&
             q6_verify_direct_supported(device);
-        const int minimum = (smallQ5[j] || q6DirectEligible) ? std::min(rows, 4) :
-            (cc >= 1200 ? kBlackwellMinMmqRows : kDefaultMinMmqRows);
+        const bool q8DirectEligible = !MatchQ8Projection && type == GGML_TYPE_Q8_0 && cc >= 800 &&
+            rows >= 2 && rows <= 32 && cols >= 128 && (cols % 128) == 0 &&
+            widths[j] >= 16 && (widths[j] % 16) == 0 && q8_verify_direct_supported(device);
+        const bool q5DirectEligible = !MatchQ8Projection && type == GGML_TYPE_Q5_K && cc >= 800 &&
+            rows >= 4 && rows <= 32 && cols >= 256 && (cols % 256) == 0 &&
+            widths[j] >= 16 && (widths[j] % 16) == 0 &&
+            (reinterpret_cast<uintptr_t>(weights[j]) & 7u) == 0u && q8_verify_direct_supported(device);
+        const int minimum = q8DirectEligible ? std::min(rows, 2) :
+            ((smallQ5[j] || q6DirectEligible || q5DirectEligible) ? std::min(rows, 4) :
+            (cc >= 1200 ? kBlackwellMinMmqRows : kDefaultMinMmqRows));
         if (rows < minimum) return false;
         output_cols = std::max(output_cols, widths[j]);
     }
@@ -1749,7 +1757,468 @@ static __global__ void __launch_bounds__(128) pack_q8_with_gate_pair(
 }
 #endif
 
+template <mmq_q8_1_ds_layout layout, typename InputType>
+static __global__ void quantize_grouped_mmq_q8_1(
+        const InputType * __restrict__ input, block_q8_1_mmq * __restrict__ quantized,
+        int groups, int cols, int tokens, int qRowStride) {
+    const int blocks128 = cols / 128;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b128 = blockIdx.x * 4 + warp;
+    if (b128 >= blocks128) return;
+    const int gr = blockIdx.y;
+    const int group = gr / qRowStride;
+    const int row = gr % qRowStride;
+    const int col = b128 * 128 + lane * 4;
+    float4 values = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (row < tokens) {
+        const InputType *src = input + (size_t(row) * groups + group) * cols + col;
+        values.x = mmq_io<InputType>::to_float(src[0]);
+        values.y = mmq_io<InputType>::to_float(src[1]);
+        values.z = mmq_io<InputType>::to_float(src[2]);
+        values.w = mmq_io<InputType>::to_float(src[3]);
+    }
+    float abs_max = fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                          fmaxf(fabsf(values.z), fabsf(values.w)));
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1)
+        abs_max = fmaxf(abs_max, __shfl_xor_sync(0xffffffffu, abs_max, mask, WARP_SIZE));
+    float sum = 0.0f;
+    if constexpr (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        sum = values.x + values.y + values.z + values.w;
+#pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, mask, WARP_SIZE);
+    }
+    float scale = abs_max / 127.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const char4 q = make_char4(
+        static_cast<int8_t>(roundf(values.x * inv)),
+        static_cast<int8_t>(roundf(values.y * inv)),
+        static_cast<int8_t>(roundf(values.z * inv)),
+        static_cast<int8_t>(roundf(values.w * inv)));
+    const size_t blkIdx = (size_t(group) * blocks128 + b128) * qRowStride + row;
+    reinterpret_cast<char4 *>(quantized[blkIdx].qs)[lane] = q;
+    if ((lane & 7) == 0) {
+        const int sub = lane >> 3;
+        if constexpr (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            scale = fmaxf(-65504.0f, fminf(65504.0f, scale));
+            sum = fmaxf(-65504.0f, fminf(65504.0f, sum));
+            quantized[blkIdx].ds4[sub] = make_half2(__float2half(scale), __float2half(sum));
+        } else {
+            quantized[blkIdx].d4[sub] = scale;
+        }
+    }
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, 4)
+q5_grouped_verify_direct(const char * __restrict__ baseWeight,
+                         const block_q8_1_mmq * __restrict__ baseInput,
+                         OutputType * __restrict__ output,
+                         int groups, int blocks256, int channels, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE) && __CUDA_ARCH__ >= 800
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int group = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const int quadBase = lane & ~3;
+    const int chanBase = blockIdx.x * 16;
+    const size_t rowStrideBytes = size_t(blocks256) * sizeof(block_q5_K);
+    const char *weight = baseWeight + size_t(group) * channels * rowStrideBytes;
+    const block_q8_1_mmq *input = baseInput + size_t(group) * (blocks256 * 2) * qRowStride;
+    const block_q5_K *w0Base = reinterpret_cast<const block_q5_K *>(weight + size_t(chanBase + row0) * rowStrideBytes);
+    const block_q5_K *w1Base = reinterpret_cast<const block_q5_K *>(weight + size_t(chanBase + row1) * rowStrideBytes);
+
+    float sum[RowTiles][4];
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[rt][j] = 0.0f;
+
+    auto load32_split = [&](const uint8_t *ptr, uint32_t &lo, uint32_t &hi) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2 *>(ptr) + kWord);
+        const uint32_t lx = __shfl_sync(0xffffffffu, v.x, quadBase + (kWord >> 1));
+        const uint32_t ly = __shfl_sync(0xffffffffu, v.y, quadBase + (kWord >> 1));
+        const uint32_t hx = __shfl_sync(0xffffffffu, v.x, quadBase + 2 + (kWord >> 1));
+        const uint32_t hy = __shfl_sync(0xffffffffu, v.y, quadBase + 2 + (kWord >> 1));
+        lo = (kWord & 1) ? ly : lx;
+        hi = (kWord & 1) ? hy : hx;
+    };
+
+    for (int block = warp; block < blocks256; block += Warps) {
+        const block_q5_K *b0 = w0Base + block;
+        const block_q5_K *b1 = w1Base + block;
+        const uint32_t h0 = __ldg(reinterpret_cast<const uint32_t *>(b0) + kWord);
+        const uint32_t h1 = __ldg(reinterpret_cast<const uint32_t *>(b1) + kWord);
+        const uint32_t dm0u = __shfl_sync(0xffffffffu, h0, quadBase + 0);
+        const uint32_t s00  = __shfl_sync(0xffffffffu, h0, quadBase + 1);
+        const uint32_t s01  = __shfl_sync(0xffffffffu, h0, quadBase + 2);
+        const uint32_t s02  = __shfl_sync(0xffffffffu, h0, quadBase + 3);
+        const uint32_t dm1u = __shfl_sync(0xffffffffu, h1, quadBase + 0);
+        const uint32_t s10  = __shfl_sync(0xffffffffu, h1, quadBase + 1);
+        const uint32_t s11  = __shfl_sync(0xffffffffu, h1, quadBase + 2);
+        const uint32_t s12  = __shfl_sync(0xffffffffu, h1, quadBase + 3);
+        const float2 dm0 = __half22float2(*reinterpret_cast<const half2 *>(&dm0u));
+        const float2 dm1 = __half22float2(*reinterpret_cast<const half2 *>(&dm1u));
+        uint32_t qh0_lo, qh0_hi, qh1_lo, qh1_hi;
+        load32_split(b0->qh, qh0_lo, qh0_hi);
+        load32_split(b1->qh, qh1_lo, qh1_hi);
+
+        auto runSub = [&](const mma_int_A_I16K8 &A, const block_q8_1_mmq *yBase, int subQ8,
+                          float d0, float m0, float d1, float m1) {
+#pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K8 B;
+                B.x[0] = __ldg(yQs + subQ8 * 8 + kWord);
+                B.x[1] = __ldg(yQs + subQ8 * 8 + 4 + kWord);
+                const float2 ds0 = __half22float2(__ldg(&yBlk[jEven + 0].ds4[subQ8]));
+                const float2 ds1 = __half22float2(__ldg(&yBlk[jEven + 1].ds4[subQ8]));
+                mma_int_C_I16J8 C;
+                C.mma_K8(A, B);
+                sum[rt][0] = __fmaf_rn(float(C.x[0]), d0 * ds0.x, __fmaf_rn(-m0, ds0.y, sum[rt][0]));
+                sum[rt][1] = __fmaf_rn(float(C.x[1]), d0 * ds1.x, __fmaf_rn(-m0, ds1.y, sum[rt][1]));
+                sum[rt][2] = __fmaf_rn(float(C.x[2]), d1 * ds0.x, __fmaf_rn(-m1, ds0.y, sum[rt][2]));
+                sum[rt][3] = __fmaf_rn(float(C.x[3]), d1 * ds1.x, __fmaf_rn(-m1, ds1.y, sum[rt][3]));
+            }
+        };
+
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint32_t q0_lo, q0_hi, q1_lo, q1_hi;
+            load32_split(b0->qs + c * 32, q0_lo, q0_hi);
+            load32_split(b1->qs + c * 32, q1_lo, q1_hi);
+            const int subE = c * 2;
+            const int subO = subE + 1;
+            const block_q8_1_mmq *yBase = input + (size_t(block) * 2 + (c >> 1)) * qRowStride;
+            float d0, m0, d1, m1;
+            q5k_extract_sc_mn(s00, s01, s02, subE, dm0.x, dm0.y, d0, m0);
+            q5k_extract_sc_mn(s10, s11, s12, subE, dm1.x, dm1.y, d1, m1);
+            mma_int_A_I16K8 A;
+            A.x[0] = int((q0_lo & 0x0F0F0F0Fu) | (((qh0_lo >> subE) & 0x01010101u) << 4));
+            A.x[2] = int((q0_hi & 0x0F0F0F0Fu) | (((qh0_hi >> subE) & 0x01010101u) << 4));
+            A.x[1] = int((q1_lo & 0x0F0F0F0Fu) | (((qh1_lo >> subE) & 0x01010101u) << 4));
+            A.x[3] = int((q1_hi & 0x0F0F0F0Fu) | (((qh1_hi >> subE) & 0x01010101u) << 4));
+            runSub(A, yBase, (c & 1) * 2, d0, m0, d1, m1);
+
+            q5k_extract_sc_mn(s00, s01, s02, subO, dm0.x, dm0.y, d0, m0);
+            q5k_extract_sc_mn(s10, s11, s12, subO, dm1.x, dm1.y, d1, m1);
+            A.x[0] = int(((q0_lo >> 4) & 0x0F0F0F0Fu) | (((qh0_lo >> subO) & 0x01010101u) << 4));
+            A.x[2] = int(((q0_hi >> 4) & 0x0F0F0F0Fu) | (((qh0_hi >> subO) & 0x01010101u) << 4));
+            A.x[1] = int(((q1_lo >> 4) & 0x0F0F0F0Fu) | (((qh1_lo >> subO) & 0x01010101u) << 4));
+            A.x[3] = int(((q1_hi >> 4) & 0x0F0F0F0Fu) | (((qh1_hi >> subO) & 0x01010101u) << 4));
+            runSub(A, yBase, (c & 1) * 2 + 1, d0, m0, d1, m1);
+        }
+    }
+
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+#pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+#pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[(size_t(r) * groups + group) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4 / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+#pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+#pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[(size_t(r) * groups + group) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, 4)
+q8_grouped_verify_direct(const char * __restrict__ baseWeight,
+                         const block_q8_1_mmq * __restrict__ baseInput,
+                         OutputType * __restrict__ output,
+                         int groups, int blocks128, int channels, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE) && __CUDA_ARCH__ >= 800
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int group = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const int chanBase = blockIdx.x * 16;
+    const size_t rowStrideBytes = size_t(blocks128) * 4 * sizeof(block_q8_0);
+    const char *weight = baseWeight + size_t(group) * channels * rowStrideBytes;
+    const block_q8_1_mmq *input = baseInput + size_t(group) * blocks128 * qRowStride;
+    const block_q8_0 *w0Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row0) * rowStrideBytes);
+    const block_q8_0 *w1Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row1) * rowStrideBytes);
+
+    float sum[RowTiles][4];
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[rt][j] = 0.0f;
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(weight) & 3u) == 0u;
+    if (aligned4) {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const uint32_t *p0 = reinterpret_cast<const uint32_t *>(w0Base + block * 4);
+            const uint32_t *p1 = reinterpret_cast<const uint32_t *>(w1Base + block * 4);
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t *g0 = p0 + g * 17;
+                const uint32_t *g1 = p1 + g * 17;
+                mma_int_A_I16K8 Ae;
+                float d0e, d0o, d1e, d1o;
+                q8_load_even_aligned(g0, lane, kWord, Ae.x[0], Ae.x[2], d0e, d0o);
+                q8_load_even_aligned(g1, lane, kWord, Ae.x[1], Ae.x[3], d1e, d1o);
+                const int subE = g * 2;
+                const int subO = g * 2 + 1;
+#pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Be;
+                    Be.x[0] = __ldg(yQs + subE * 8 + kWord);
+                    Be.x[1] = __ldg(yQs + subE * 8 + 4 + kWord);
+                    const float dBe0 = __ldg(&yBlk[jEven + 0].d4[subE]);
+                    const float dBe1 = __ldg(&yBlk[jEven + 1].d4[subE]);
+                    mma_int_C_I16J8 Ce;
+                    Ce.mma_K8(Ae, Be);
+                    sum[rt][0] = __fmaf_rn(float(Ce.x[0]), d0e * dBe0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Ce.x[1]), d0e * dBe1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Ce.x[2]), d1e * dBe0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Ce.x[3]), d1e * dBe1, sum[rt][3]);
+                }
+                mma_int_A_I16K8 Ao;
+                Ao.x[0] = int(__ldg(g0 + 9 + kWord));
+                Ao.x[1] = int(__ldg(g1 + 9 + kWord));
+                Ao.x[2] = int(__ldg(g0 + 13 + kWord));
+                Ao.x[3] = int(__ldg(g1 + 13 + kWord));
+#pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Bo;
+                    Bo.x[0] = __ldg(yQs + subO * 8 + kWord);
+                    Bo.x[1] = __ldg(yQs + subO * 8 + 4 + kWord);
+                    const float dBo0 = __ldg(&yBlk[jEven + 0].d4[subO]);
+                    const float dBo1 = __ldg(&yBlk[jEven + 1].d4[subO]);
+                    mma_int_C_I16J8 Co;
+                    Co.mma_K8(Ao, Bo);
+                    sum[rt][0] = __fmaf_rn(float(Co.x[0]), d0o * dBo0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Co.x[1]), d0o * dBo1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Co.x[2]), d1o * dBo0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Co.x[3]), d1o * dBo1, sum[rt][3]);
+                }
+            }
+        }
+    } else {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const block_q8_0 *w0Blk = w0Base + block * 4;
+            const block_q8_0 *w1Blk = w1Base + block * 4;
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const float d0 = __half2float(__ldg(&w0Blk[sub].d));
+                const float d1 = __half2float(__ldg(&w1Blk[sub].d));
+                mma_int_A_I16K8 A;
+                A.x[0] = q8_get_int_b2(w0Blk[sub].qs, kWord);
+                A.x[1] = q8_get_int_b2(w1Blk[sub].qs, kWord);
+                A.x[2] = q8_get_int_b2(w0Blk[sub].qs, kWord + 4);
+                A.x[3] = q8_get_int_b2(w1Blk[sub].qs, kWord + 4);
+#pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 B;
+                    B.x[0] = __ldg(yQs + sub * 8 + kWord);
+                    B.x[1] = __ldg(yQs + sub * 8 + 4 + kWord);
+                    const float dB0 = __ldg(&yBlk[jEven + 0].d4[sub]);
+                    const float dB1 = __ldg(&yBlk[jEven + 1].d4[sub]);
+                    mma_int_C_I16J8 C;
+                    C.mma_K8(A, B);
+                    sum[rt][0] = __fmaf_rn(float(C.x[0]), d0 * dB0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(C.x[1]), d0 * dB1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(C.x[2]), d1 * dB0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(C.x[3]), d1 * dB1, sum[rt][3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+#pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+#pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[(size_t(r) * groups + group) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4 / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+#pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+#pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[(size_t(r) * groups + group) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename T>
+static bool grouped_direct_mma_typed(const T *input, const void *weight, T *output,
+                                     ggml_type type, int groups, int cols, int rows,
+                                     int tokens, cudaStream_t stream) {
+    const int blocks128 = cols / 128;
+    const int qRowStride = ((tokens + 7) / 8) * 8;
+    const int rowTiles = qRowStride / 8;
+    if (rowTiles < 1 || rowTiles > 2) return false;
+    const size_t qCount = size_t(groups) * blocks128 * qRowStride;
+    block_q8_1_mmq *quantized = nullptr;
+    if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&quantized),
+                             qCount * sizeof(block_q8_1_mmq)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+        return false;
+    const dim3 qGrid((blocks128 + 3) / 4, groups * qRowStride);
+    const dim3 mGrid(rows / 16, groups);
+    if (type == GGML_TYPE_Q5_K) {
+        quantize_grouped_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, T><<<qGrid, 128, 0, stream>>>(
+            input, quantized, groups, cols, tokens, qRowStride);
+        const int blocks256 = cols / 256;
+        auto runQ5 = [&](auto wTag, auto rtTag) {
+            constexpr int W = decltype(wTag)::value, RT = decltype(rtTag)::value;
+            q5_grouped_verify_direct<T, W, RT><<<mGrid, dim3(32, 1, W), 0, stream>>>(
+                static_cast<const char *>(weight), quantized, output, groups, blocks256, rows, tokens, qRowStride);
+        };
+        if (blocks256 >= 4) {
+            if (rowTiles == 1) runQ5(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+            else runQ5(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        } else {
+            if (rowTiles == 1) runQ5(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+            else runQ5(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        }
+    } else {
+        quantize_grouped_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, T><<<qGrid, 128, 0, stream>>>(
+            input, quantized, groups, cols, tokens, qRowStride);
+        auto runQ8 = [&](auto wTag, auto rtTag) {
+            constexpr int W = decltype(wTag)::value, RT = decltype(rtTag)::value;
+            q8_grouped_verify_direct<T, W, RT><<<mGrid, dim3(32, 1, W), 0, stream>>>(
+                static_cast<const char *>(weight), quantized, output, groups, blocks128, rows, tokens, qRowStride);
+        };
+        if (blocks128 >= 4) {
+            if (rowTiles == 1) runQ8(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+            else runQ8(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        } else {
+            if (rowTiles == 1) runQ8(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+            else runQ8(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        }
+    }
+    FastllmCudaFree(quantized);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 } // namespace fastllm_gguf_mmq
+
+bool FastllmCudaGGUFGroupedDirectMma(const fastllm::Data &input, fastllm::Data &weight,
+                                     int groups, int rows, fastllm::Data &output) {
+#if defined(USE_ROCM)
+    return false;
+#else
+    using namespace fastllm_gguf_mmq;
+    const auto type = static_cast<ggml_type>(weight.ggmlType);
+    if ((type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q8_0) || input.dims.size() != 4 ||
+        groups <= 0 || groups > 65535 || input.dims[2] % groups || rows < 16 || rows % 16 ||
+        !input.cudaData || !weight.cudaData || !output.cudaData || weight.forceGGUFFp32Dequant) return false;
+    const int tokens = input.dims[0] * input.dims[1];
+    const int cols = input.dims[2] / groups * input.dims[3];
+    const int minTokens = type == GGML_TYPE_Q8_0 ? 2 : 4;
+    if (tokens < minTokens || tokens > 16 ||
+        (tokens <= kMaxMmvqRows && tokens < fastllm::FastllmCudaGetLinearExactBatchThreshold()))
+        return false;
+    if (type == GGML_TYPE_Q8_0) {
+        if (cols < 128 || (cols % 128) != 0) return false;
+    } else {
+        if (cols < 256 || (cols % 256) != 0 || (reinterpret_cast<uintptr_t>(weight.cudaData) & 7u) != 0u)
+            return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (cc < 800 || !int8_mma_available(cc) || !q8_verify_direct_supported(device)) return false;
+    const int qRowStride = ((tokens + 7) / 8) * 8;
+    if (int64_t(groups) * qRowStride > 65535) return false;
+    const auto stream = cudaStreamPerThread;
+    if (input.dataType == fastllm::BFLOAT16)
+        return grouped_direct_mma_typed(static_cast<const __nv_bfloat16 *>(input.cudaData),
+            weight.cudaData, static_cast<__nv_bfloat16 *>(output.cudaData), type, groups, cols, rows, tokens, stream);
+    if (input.dataType == fastllm::FLOAT16)
+        return grouped_direct_mma_typed(static_cast<const half *>(input.cudaData),
+            weight.cudaData, static_cast<half *>(output.cudaData), type, groups, cols, rows, tokens, stream);
+    if (input.dataType == fastllm::FLOAT32)
+        return grouped_direct_mma_typed(static_cast<const float *>(input.cudaData),
+            weight.cudaData, static_cast<float *>(output.cudaData), type, groups, cols, rows, tokens, stream);
+    return false;
+#endif
+}
 
 bool FastllmCudaGGUFWithGatePair(const fastllm::Data &input, const fastllm::Data *const *weights,
                                     fastllm::Data *const *outputs) {
