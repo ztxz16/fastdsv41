@@ -4,9 +4,17 @@
 #include <cmath>
 #include <cfloat>
 #include <cstdint>
+#include <climits>
 
 namespace {
 thread_local bool hybridPrefill = false;
+// One stream-ordered panel per single-GPU forward. Retiring a panel on
+// every GEMM can otherwise queue dozens of 128 MiB buffers behind the GPU.
+thread_local void *prefillPanel = nullptr;
+void ReleasePanel(void *ptr, cudaStream_t stream) {
+    if (ptr && !FastllmCudaFreeAfterStream(ptr, stream))
+        FastllmCudaFree(ptr);
+}
 
 // A conservative forward-error bound admits FP32 only when both BF16
 // rounding boundaries are out of reach, including the final FP32 rounding.
@@ -103,15 +111,28 @@ __global__ void PackHybridBf16(const __nv_bfloat16 *input, half *output, int *ex
         *reinterpret_cast<uint4 *>(output + size_t(row) * columns + col) = packed.raw;
     }
     if (!valid)
-        atomicExch(unsafe, 1);
+        atomicExch(unsafe ? unsafe : exponents + row, unsafe ? 1 : INT_MIN);
 }
 
 __global__ void FinishHybridBf16(const float *input, __nv_bfloat16 *output, const int *inputExponents,
-                                 const int *weightExponents, int rows, int width, int stride) {
+                                 const int *weightExponents, int rows, int width, int stride,
+                                 const __nv_bfloat16 *x, const __nv_bfloat16 *w, int columns, int inputStride) {
     const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i < size_t(rows) * width) {
-        output[(i / width) * stride + i % width] =
-            __float2bfloat16_rn(ldexpf(input[i], -inputExponents[i / width] - weightExponents[i % width]));
+        const int row = i / width, col = i % width;
+        const int xe = inputExponents[row], we = weightExponents[col];
+        float result;
+        if (xe == INT_MIN || we == INT_MIN) {
+            // A dot with an unrepresentable operand is recomputed from the
+            // original BF16 vectors, in exactly the scalar fallback's order.
+            result = 0.f;
+            for (int k = 0; k < columns; ++k)
+                result = __fmaf_rn(__bfloat162float(x[size_t(row) * inputStride + k]),
+                                   __bfloat162float(w[size_t(col) * columns + k]), result);
+        } else {
+            result = ldexpf(input[i], -xe - we);
+        }
+        output[size_t(row) * stride + col] = __float2bfloat16_rn(result);
     }
 }
 // Volta and Turing have no native BF16 tensor cores. A full-range fallback must also
@@ -165,7 +186,8 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
                    cublasHandle_t handle, cudaStream_t stream) {
     // On Volta grouped INT8 MMA is unavailable. Even short expert panels
     // benefit from exact packing; keep tiny decode rows on the scalar path.
-    const int minRows = rows < 128 && FastllmCudaRuntimeArch() == 70 ? 32 : 128;
+    const bool volta = FastllmCudaRuntimeArch() == 70;
+    const int minRows = volta ? 16 : 128;
     if (rows < minRows || columns < 128 || width < 128 || columns % 8 || width % 8 || inputStride % 8 ||
         (reinterpret_cast<uintptr_t>(input) % alignof(uint4)) ||
         (reinterpret_cast<uintptr_t>(weight) % alignof(uint4)))
@@ -188,29 +210,37 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
         const size_t inputBytes = tileRows * packedRow + sizeof(int);
         if (inputBytes >= budget) continue;
         const size_t panel = (budget - inputBytes) / (packedRow + tileRows * sizeof(float));
-        chunk = std::min({4096, width, int(panel / 8 * 8)});
+        chunk = std::min({volta ? 8192 : 4096, width, int(panel / 8 * 8)});
         if (chunk >= 128) break;
     }
     if (chunk < 128) return false;
     const size_t bytes =
         (tileRows + chunk) * packedRow + size_t(tileRows) * chunk * sizeof(float) + sizeof(int);
-    void *allocation = nullptr;
-    if (FastllmCudaTryMalloc(&allocation, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    const bool reuse = volta && hybridPrefill && stream == cudaStreamPerThread &&
+        FastllmCudaGetDeviceCount() == 1;
+    if (reuse && !prefillPanel &&
+        FastllmCudaTryMalloc(&prefillPanel, budget) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
         return false;
     struct Scratch {
         void *ptr;
         cudaStream_t stream;
-        ~Scratch() {
-            if (!FastllmCudaFreeAfterStream(ptr, stream))
-                FastllmCudaFree(ptr);
-        }
-    } scratch{allocation, stream};
+        ~Scratch() { ReleasePanel(ptr, stream); }
+    } scratch{nullptr, stream};
+    void *allocation = reuse ? prefillPanel : nullptr;
+    if (!allocation) {
+        if (FastllmCudaTryMalloc(&scratch.ptr, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+            return false;
+        allocation = scratch.ptr;
+    }
     auto *x = static_cast<half *>(allocation);
     auto *w = x + size_t(tileRows) * columns;
     auto *y = reinterpret_cast<float *>(w + size_t(chunk) * columns);
     auto *xe = reinterpret_cast<int *>(y + size_t(tileRows) * chunk);
-    auto *we = xe + tileRows, *unsafe = we + chunk;
-    FastllmCudaHybridCheck(cudaMemsetAsync(unsafe, 0, sizeof(int), stream));
+    auto *we = xe + tileRows;
+    // A host flag readback per expert serializes the weight-transfer stream.
+    // Volta marks individual vectors in the exponent arrays instead.
+    int *unsafe = volta ? nullptr : we + chunk;
+    if (unsafe) FastllmCudaHybridCheck(cudaMemsetAsync(unsafe, 0, sizeof(int), stream));
     for (int row = 0; row < rows; row += tileRows) {
         const int m = std::min(tileRows, rows - row);
         PackHybridBf16<<<m, 128, 0, stream>>>(input + size_t(row) * inputStride, x, xe, unsafe, columns, inputStride);
@@ -218,18 +248,20 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
             const int count = std::min(chunk, width - first);
             if (!row || chunk < width)
                 PackHybridBf16<<<count, 128, 0, stream>>>(weight + size_t(first) * columns, w, we, unsafe, columns, columns);
-            int invalid = 0;
-            FastllmCudaHybridCheck(cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
-            FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
-            // The caller recomputes the entire result, including earlier tiles.
-            if (invalid) return false;
+            if (unsafe) {
+                int invalid = 0;
+                FastllmCudaHybridCheck(cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
+                if (invalid) return false;
+            }
             const float one = 1, zero = 0;
             const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, count, m, columns, &one, w,
                                              CUDA_R_16F, columns, x, CUDA_R_16F, columns, &zero, y, CUDA_R_32F,
                                              count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (status != CUBLAS_STATUS_SUCCESS) return false;
             FinishHybridBf16<<<(size_t(m) * count + 255) / 256, 256, 0, stream>>>(
-                y, output + size_t(row) * outputStride + first, xe, we, m, count, outputStride);
+                y, output + size_t(row) * outputStride + first, xe, we, m, count, outputStride,
+                input + size_t(row) * inputStride, weight + size_t(first) * columns, columns, inputStride);
             FastllmCudaHybridCheck(cudaGetLastError());
         }
     }
@@ -240,6 +272,10 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
 
 bool FastllmCudaSetHybridPrefill(bool enabled) {
     const bool previous = hybridPrefill;
+    if (prefillPanel && previous && !enabled) {
+        ReleasePanel(prefillPanel, cudaStreamPerThread);
+        prefillPanel = nullptr;
+    }
     hybridPrefill = enabled;
     return previous;
 }

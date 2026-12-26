@@ -1,5 +1,6 @@
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "../engine/src/devices/cuda/fastllm-hybrid-prefill.cuh"
+#include "../engine/include/devices/cuda/fastllm-cuda-hybrid-prefill.h"
 #include <cassert>
 #include <vector>
 
@@ -8,6 +9,7 @@
 static bool denyScratch;
 static int attempts;
 static int arch;
+int FastllmCudaGetDeviceCount() { return 1; }
 int FastllmCudaRuntimeArch() { return arch; }
 FastllmCudaTryMallocResult FastllmCudaTryMalloc(void **p, size_t n) {
     ++attempts;
@@ -20,7 +22,7 @@ bool FastllmCudaFreeAfterStream(void *, cudaStream_t) { return false; }
 void FastllmCudaFree(void *p) { FastllmCudaHybridCheck(cudaFree(p)); }
 
 using B = __nv_bfloat16;
-static void run(cublasHandle_t handle, int rows, int cols, int width, bool wide, bool capture) {
+static void run(cublasHandle_t handle, int rows, int cols, int width, bool wide, bool capture, bool reused = false) {
     const int in = cols + 8, out = width + 7;
     std::vector<B> a(rows * in), b(width * cols), c(rows * out, B(-123.f));
     for (int i = 0; i < a.size(); ++i) a[i] = float(i % 5 - 2);
@@ -49,8 +51,8 @@ static void run(cublasHandle_t handle, int rows, int cols, int width, bool wide,
         FastllmCudaHybridCheck(cudaGraphExecDestroy(exec));
         FastllmCudaHybridCheck(cudaGraphDestroy(graph));
     }
-    const bool packed = rows >= (arch == 70 ? 32 : 128) && cols >= 128 && width >= 128;
-    assert(attempts == (!capture && packed ? 1 : 0));
+    const bool packed = rows >= (arch == 70 ? 16 : 128) && cols >= 128 && width >= 128;
+    assert(attempts == (!capture && packed && !reused ? 1 : 0));
     FastllmCudaHybridCheck(cudaMemcpy(c.data(), y, c.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < out; ++j) {
@@ -111,9 +113,21 @@ int main() {
         run(handle, 128, 128, 128, false, false);   // lossless packing
         run(handle, 128, 128, 128, true, false);    // unsafe exponent range
         run(handle, 128, 128, 128, false, true);    // capture and replay
+        run(handle, 15, 128, 128, false, false);
+        run(handle, 17, 128, 128, true, false);
         run(handle, 65, 128, 128, false, false);   // short expert panel
         run(handle, 65, 128, 128, true, false);
         longPrompt(handle);
+        if (arch == 70) {
+            {
+                FastllmCudaHybridPrefillScope prefill(true);
+                run(handle, 17, 128, 128, false, false);
+                run(handle, 125, 256, 384, true, false, true);
+                run(handle, 128, 128, 128, false, true);
+            }
+            // The outer scope owns the panel, not the thread or the graph.
+            run(handle, 128, 128, 128, false, false);
+        }
         denyScratch = true;
         run(handle, 128, 128, 128, false, false);
     }
