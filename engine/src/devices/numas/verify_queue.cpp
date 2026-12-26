@@ -80,7 +80,11 @@ namespace fastllm {
     }
 
     struct NumasMoeGemmSchedulerWorkspace {
-        std::vector<std::unique_ptr<std::atomic<int>>> next;
+        // Each shard repeatedly claims its own tasks. Keep the counters
+        // on distinct cache lines even when the arena packs small objects.
+        struct alignas(64) Cursor { std::atomic<int> next; };
+        std::unique_ptr<Cursor[]> cursors;
+        int capacity = 0;
         std::vector<MultiThreadNumasMoeGemmQueueOp> workers;
         std::vector<int> workerThreadIds;
     };
@@ -97,7 +101,10 @@ namespace fastllm {
         if (down)
             pipeline.Reset(numaConfig->numaCnt, contexts.front().groupedExperts->size(),
                            contexts.front().chunksPerExpert);
-        workspace.next.resize(numaConfig->numaCnt);
+        if (workspace.capacity < numaConfig->numaCnt) {
+            workspace.cursors = std::make_unique<NumasMoeGemmSchedulerWorkspace::Cursor[]>(numaConfig->numaCnt);
+            workspace.capacity = numaConfig->numaCnt;
+        }
         auto &workers = workspace.workers;
         auto &workerThreadIds = workspace.workerThreadIds;
         workers.clear();
@@ -111,16 +118,10 @@ namespace fastllm {
                 numaConfig->numaToCpuDict[nid];
             int workerCount = std::min(
                 (int)nodeThreads.size(), context.TaskCount());
-            if (!workspace.next[nid]) {
-                workspace.next[nid] =
-                    std::make_unique<std::atomic<int>>(workerCount);
-            } else {
-                workspace.next[nid]->store(
-                    workerCount, std::memory_order_relaxed);
-            }
+            auto &next = workspace.cursors[nid].next;
+            next.store(workerCount, std::memory_order_relaxed);
             for (int i = 0; i < workerCount; i++) {
-                workers.emplace_back(
-                    &context, workspace.next[nid].get(), i);
+                workers.emplace_back(&context, &next, i);
                 if (down) {
                     workers.back().pipeline = &pipeline;
                     workers.back().down = &(*down)[nid];
