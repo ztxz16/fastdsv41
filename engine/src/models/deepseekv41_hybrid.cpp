@@ -211,11 +211,12 @@ namespace fastllm {
                     for (size_t i = 2; compatible && i < table.size(); ++i)
                         compatible = table[i] && table[i]->dataType == draftType;
             }
-            // The native cache also has an Ampere/Ada path. An external
-            // block32 draft does not need the SM120 projection kernels.
+            // External block32 drafts can use the native expert cache without
+            // SM120 projections. On Turing use it only for single-GPU hybrid.
             const int arch = automaticDraft && draftBytes && (!tp || external) ? FastllmCudaRuntimeArch() : 0;
+            const bool legacyExternal = external && ((arch == 75 && !tp) || (arch >= 80 && arch < 90));
             const bool nativeDraft = draftType == NVFP4_BLOCK_32_E8M0 &&
-                (arch == 120 || (external && arch >= 80 && arch < 90));
+                (arch == 120 || legacyExternal);
             // An imported block32 draft is separate from the mixed GGUF
             // target. DSpark executes on the root, so charge only that rank.
             // Leave the proportional fallback for small or incompatible maps.
@@ -270,14 +271,17 @@ namespace fastllm {
                 const uint64_t budget = GetMoeCudaCacheDeviceBytes(0);
                 // Avoid borrowing a full record just to round a fraction.
                 // Aligned block32 records have no scale or padding overhead.
-                if (external && arch >= 80 && arch < 90 && record && record % 128 == 0) {
+                if (legacyExternal && record && record % 128 == 0) {
                     // Keep two thirds for verification. Below the full-residency
                     // threshold, seed the hot set with up to two draft windows
                     // instead of splitting purely by total model size.
                     const uint64_t routes = uint64_t(v41DsparkBlockSize + 1) * v41DsparkTopk * draftWeights.size();
                     const uint64_t hot = std::min(2 * routes, budget / 8 / record) * record;
-                    const uint64_t reserve = draftBytes <= budget / 3 ? draftBytes :
-                        std::max(uint64_t(budget * draftFraction), hot);
+                    // Turing uses the fixed hybrid draft graph. Buying the
+                    // entire draft at the expense of verifier hits costs more
+                    // than the saved draft misses; keep its hot set instead.
+                    const uint64_t reserve = arch != 75 && draftBytes <= budget / 3 ? draftBytes :
+                        std::min(draftBytes, std::max(uint64_t(budget * draftFraction), hot));
                     if (budget && reserve) {
                         draftBudgets[0] = reserve;
                         mainBudgets[0] = budget - reserve;
