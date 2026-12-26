@@ -1758,7 +1758,10 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     const bool canBorrowReservation =
         !streamOnly && slots > 0 && slots < group.totalRecords && !group.exchange &&
         !cache.borrowedRecords && !group.fullyResident && !group.tensorParallelRequested &&
-        !group.family && group.expertDevices.empty() && cache.prefillOwnerCount == 1 &&
+        // Only the leading GGUF group of a linked model may borrow scratch.
+        // Its peers retain fixed slots and never interpret elastic offsets.
+        (!group.family || group.family->front() == group.tableKeys.front()) &&
+        group.expertDevices.empty() && cache.prefillOwnerCount == 1 &&
         group.layout.deepSeekV41 && group.cpuDecodeReady && !Dsv41GpuCacheRequested() &&
         group.layout.weightType == fastllm::DATA_GGUF_FORMAT && !group.ggufSources.empty() &&
         !slotPlan.offsets.empty();
@@ -4252,7 +4255,9 @@ void FastllmCudaPrepareMoeReservation(const std::vector<std::vector<fastllm::Dat
         const auto it = TableRegistry().find(table[2]);
         if (it == TableRegistry().end() || it->second.layer != 0) continue;
         auto &group = *it->second.group;
-        if (!group.family) PrepareReservation(group, FastllmCudaGetDevice(), prefillBytes);
+        // A sibling may use the whole prefill arena. Revoke even for a short
+        // prompt; only a uniform GGUF model can budget prefill and loans together.
+        PrepareReservation(group, FastllmCudaGetDevice(), group.family ? SIZE_MAX : prefillBytes);
     }
 }
 
@@ -4261,7 +4266,7 @@ void FastllmCudaBorrowMoeReservation(const fastllm::Data *gate) {
     if (!fastllm::HasCudaReservation(device)) return;
     std::lock_guard<std::mutex> registry(RegistryMutex());
     const auto it = TableRegistry().find(gate);
-    if (it == TableRegistry().end() || it->second.group->family) return;
+    if (it == TableRegistry().end()) return;
     PrepareReservation(*it->second.group, device, 0);
 }
 
