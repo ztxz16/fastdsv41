@@ -412,6 +412,18 @@ namespace fastllm {
         bool v41MoeCudaGraphCompatible = true;
         void InitExecutionMode();
         void BeginHybridMoeStep(HybridMoeDecodeStep &, bool tp, bool single, int seqlen, bool verifying, int firstLayer = -1, int endLayer = -1);
+        bool CanGatherCpuEmbeddingRowBf16() const;
+        bool GatherCpuEmbeddingRowBf16(int tokenId, uint16_t *dstBf16) const;
+#ifdef USE_CUDA
+        uint16_t *v41SmallEmbedPinned = nullptr;
+        int v41SmallEmbedPinnedCap = 0;
+        int v41SmallEmbedDevice = -1;
+        void *v41SmallEmbedUploadDone = nullptr;
+        Data v41SmallEmbedStaging;
+        float *v41VerifyTop1Pinned = nullptr;
+        void *v41VerifyTop1Done = nullptr;
+        int v41VerifyTop1Device = -1;
+#endif
         bool RunGpuMoe(DeepSeekV41MoeContext &);
         bool RunHybridMoe(DeepSeekV41MoeContext &, HybridMoeDecodeStep *);
         bool moeExpertCacheAttempted = false;

@@ -39,11 +39,19 @@ bool FastllmCudaDsparkMarkovShardNormalizeTo(const float *scores, float *output,
 
 // Pass small request metadata by value without synchronizing the context stream.
 bool FastllmCudaDsparkSetPositionPair(void *dest, int position, int tokenOrCount);
+bool FastllmCudaDsparkSetPositionTriple(void *dest, int position, int anchor, int valid);
 // Full-window graph inputs. metadata is INT32 [positions for B, anchors for B];
 // the caller supplies valid token IDs and start position >= windowSize.
 bool FastllmCudaDeepSeekV41DraftInput(const fastllm::Data &embedding,
     const fastllm::Data &metadata, int noiseToken, int block, int hcMult, int windowSize,
     fastllm::Data &hidden, fastllm::Data &preMix, fastllm::Data &indices, fastllm::Data &tokens);
+// Single-request draft inputs from pre-staged BF16 anchor/noise rows (CPU embedding table).
+// metadata is INT32 [startPos, anchorToken, valid] with 1 <= valid <= windowSize.
+bool FastllmCudaDeepSeekV41DraftHostInput(const fastllm::Data &anchorRow,
+    const fastllm::Data &noiseRow, const fastllm::Data &metadata,
+    int block, int hcMult, int windowSize, int width,
+    fastllm::Data &hidden, fastllm::Data &preMix, fastllm::Data &indices, fastllm::Data &tokens);
+bool FastllmCudaV41ExpandRowsToHc(const void *srcBf16, void *dstBf16, int rows, int hcMult, int dim);
 bool FastllmCudaDeepSeekV41WindowStorePosition(const fastllm::Data &chunk, fastllm::Data &ring,
                                               int startPos, int windowSize, const int *devicePosition);
 // Fixed-capacity [batch, rows, dim] input; only each device-side accepted

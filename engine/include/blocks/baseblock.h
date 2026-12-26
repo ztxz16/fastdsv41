@@ -150,6 +150,7 @@ namespace fastllm {
             const std::map<int, void *> &events, std::vector<int> &tokens);
 #endif
 
+    bool ShouldPrintLogits();
     void LLMSamplingBlock (
         basellm *model,
         Data *hiddenStates,

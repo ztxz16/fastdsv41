@@ -34,6 +34,7 @@
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/fastllm-cuda-dspark.h"
 #endif
 #include "utils/hybrid_moe.h"
 #include "utils/hybrid_parallel.h"
@@ -1352,6 +1353,36 @@ namespace fastllm {
         v41CudaGraphSlots.clear();
         v41AttentionParallel.reset();
         v41ServingReservations.clear();
+#ifdef USE_CUDA
+        if (v41SmallEmbedUploadDone) {
+            const int prevDev = FastllmCudaGetDevice();
+            if (v41SmallEmbedDevice >= 0) FastllmCudaSetDevice(v41SmallEmbedDevice);
+            FastllmCudaEventSynchronize(v41SmallEmbedUploadDone);
+            FastllmCudaEventDestroy(v41SmallEmbedUploadDone);
+            v41SmallEmbedUploadDone = nullptr;
+            if (prevDev >= 0) FastllmCudaSetDevice(prevDev);
+        }
+        v41SmallEmbedDevice = -1;
+        if (v41SmallEmbedPinned) {
+            FastllmCudaHostFreeSafe(v41SmallEmbedPinned);
+            v41SmallEmbedPinned = nullptr;
+            v41SmallEmbedPinnedCap = 0;
+        }
+        v41SmallEmbedStaging.FreeSpace();
+        if (v41VerifyTop1Done) {
+            const int prevDev = FastllmCudaGetDevice();
+            if (v41VerifyTop1Device >= 0) FastllmCudaSetDevice(v41VerifyTop1Device);
+            FastllmCudaEventSynchronize(v41VerifyTop1Done);
+            FastllmCudaEventDestroy(v41VerifyTop1Done);
+            v41VerifyTop1Done = nullptr;
+            if (prevDev >= 0) FastllmCudaSetDevice(prevDev);
+        }
+        v41VerifyTop1Device = -1;
+        if (v41VerifyTop1Pinned) {
+            FastllmCudaHostFreeSafe(v41VerifyTop1Pinned);
+            v41VerifyTop1Pinned = nullptr;
+        }
+#endif
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         DiscardMoeExchange(weights);
         DiscardMoeExchange(v41DsparkMoeWeights);
@@ -1359,6 +1390,72 @@ namespace fastllm {
         ReleaseMoeCudaCache(weights);
         ReleaseMoeCudaCache(v41DsparkMoeWeights);
         engramTables.clear();
+    }
+
+    extern void Float32ToBFloat16(float *float32, uint16_t *bfloat16, int len);
+    extern void Float16ToBFloat16(uint16_t *float16, uint16_t *bfloat16, int len);
+
+    bool DeepSeekV41Model::CanGatherCpuEmbeddingRowBf16() const {
+        auto it = weight.weight.find("embed.weight");
+        if (it == weight.weight.end()) return false;
+        const Data &table = it->second;
+        if (table.dataDevice != DataDevice::CPU || !table.cpuData ||
+            table.isDiskWeight || table.multiDeviceData || GetLowMemMode() ||
+            table.dims.size() != 2 || table.dims[0] <= 0 || table.dims[1] != embed_dim)
+            return false;
+        if (table.dataType == DataType::DATA_GGUF_FORMAT) {
+            if (table.IsRepacked || table.ggmlType < 0 || table.ggmlType >= GGML_TYPE_COUNT)
+                return false;
+            const auto type = (ggml_type)table.ggmlType;
+            const int blk = ggml_blck_size(type);
+            return blk > 0 && embed_dim % blk == 0 && ggml_type_to_float(type) != nullptr;
+        }
+        return !table.isGGUFData && table.strides.size() == 2 &&
+            table.strides[0] == embed_dim && table.strides[1] == 1 &&
+            (table.dataType == DataType::BFLOAT16 || table.dataType == DataType::FLOAT32 ||
+             table.dataType == DataType::FLOAT16);
+    }
+
+    bool DeepSeekV41Model::GatherCpuEmbeddingRowBf16(int tokenId, uint16_t *dstBf16) const {
+        if (!dstBf16 || tokenId < 0) return false;
+        auto it = weight.weight.find("embed.weight");
+        if (it == weight.weight.end()) return false;
+        const Data &table = it->second;
+        const int dim = embed_dim;
+        if (table.dataDevice != DataDevice::CPU || !table.cpuData ||
+            table.isDiskWeight || table.multiDeviceData || GetLowMemMode() ||
+            table.dims.size() != 2 || tokenId >= table.dims[0] || table.dims[1] != dim)
+            return false;
+        if (table.dataType == DataType::DATA_GGUF_FORMAT) {
+            if (table.IsRepacked || table.ggmlType < 0 || table.ggmlType >= GGML_TYPE_COUNT)
+                return false;
+            const auto type = (ggml_type)table.ggmlType;
+            const int blk = ggml_blck_size(type);
+            const auto toFloat = ggml_type_to_float(type);
+            if (blk <= 0 || dim % blk != 0 || !toFloat) return false;
+            const size_t rowBytes = ggml_row_size(type, dim);
+            thread_local std::vector<float> scratch;
+            if (int(scratch.size()) < dim) scratch.resize(dim);
+            toFloat(table.cpuData + size_t(tokenId) * rowBytes, scratch.data(), dim);
+            Float32ToBFloat16(scratch.data(), dstBf16, dim);
+            return true;
+        }
+        if (table.isGGUFData || table.strides.size() != 2 ||
+            table.strides[0] != dim || table.strides[1] != 1) return false;
+        if (table.dataType == DataType::BFLOAT16) {
+            std::memcpy(dstBf16, reinterpret_cast<const uint16_t *>(table.cpuData) + size_t(tokenId) * dim,
+                        size_t(dim) * sizeof(uint16_t));
+            return true;
+        }
+        if (table.dataType == DataType::FLOAT32) {
+            Float32ToBFloat16(reinterpret_cast<float *>(table.cpuData) + size_t(tokenId) * dim, dstBf16, dim);
+            return true;
+        }
+        if (table.dataType == DataType::FLOAT16) {
+            Float16ToBFloat16(reinterpret_cast<uint16_t *>(table.cpuData) + size_t(tokenId) * dim, dstBf16, dim);
+            return true;
+        }
+        return false;
     }
 
     void DeepSeekV41Model::InitParams() {
@@ -5683,6 +5780,80 @@ namespace fastllm {
                    !V41ReferenceMathEnabled() && (!tp || (single && !f.pipeline && !f.prefill && !f.hasImageTokens)) &&
                    V41GatherHostEmbeddings(inputIds, weight["embed.weight"], seqlen, hc_mult, dim, hiddenStates, f.tpDevices)) {
             // Includes the repeat across HC lanes.
+        } else if (!inputEmbeds && executionMode == ExecutionMode::Hybrid && !tp && !f.pipeline &&
+                   !f.prefill && !f.hasImageTokens && !V41ReferenceMathEnabled() &&
+                   single && maxBatch == 1 && f.graphLock.owns_lock() &&
+                   seqlen >= 1 && seqlen <= 32 && inputIds.dataDevice == DataDevice::CPU &&
+                   inputIds.dataType == DataType::FLOAT32 && inputIds.cpuData != nullptr &&
+                   inputIds.Count(0) == (uint64_t)seqlen && !hiddenStates.isFake &&
+                   !hiddenStates.multiDeviceData && V41Executor().GetFirstDeviceType() == "cuda" &&
+                   CanGatherCpuEmbeddingRowBf16() && [&]() -> bool {
+            constexpr int kMaxSmallRows = 32;
+            const int curDev = FastllmCudaGetDevice();
+            if (curDev < 0 || FastllmCudaGraphIsCapturingFast()) return false;
+            if (v41SmallEmbedDevice >= 0 && v41SmallEmbedDevice != curDev) return false;
+            const int needElems = kMaxSmallRows * dim;
+            if (!v41SmallEmbedPinned || v41SmallEmbedPinnedCap < needElems) {
+                void *p = FastllmCudaTryHostMalloc(size_t(needElems) * sizeof(uint16_t));
+                if (!p) return false;
+                if (v41SmallEmbedUploadDone) FastllmCudaEventSynchronize(v41SmallEmbedUploadDone);
+                if (v41SmallEmbedPinned) FastllmCudaHostFreeSafe(v41SmallEmbedPinned);
+                v41SmallEmbedPinned = static_cast<uint16_t *>(p);
+                v41SmallEmbedPinnedCap = needElems;
+            }
+            if (!v41SmallEmbedUploadDone) {
+                v41SmallEmbedUploadDone = FastllmCudaEventCreate();
+                if (!v41SmallEmbedUploadDone) return false;
+                v41SmallEmbedDevice = curDev;
+            } else {
+                FastllmCudaEventSynchronize(v41SmallEmbedUploadDone);
+            }
+            const float *ids = reinterpret_cast<const float *>(inputIds.cpuData);
+            const int vocab = weight["embed.weight"].dims[0];
+            for (int r = 0; r < seqlen; ++r) {
+                const float v = ids[r];
+                if (!std::isfinite(v)) return false;
+                const int tokenId = int(v + 1e-9);
+                if (tokenId < 0 || tokenId >= vocab || float(tokenId) != v) return false;
+                if (!GatherCpuEmbeddingRowBf16(tokenId, v41SmallEmbedPinned + size_t(r) * dim))
+                    return false;
+            }
+            if (!v41SmallEmbedStaging.cudaData || v41SmallEmbedStaging.dataDevice != DataDevice::CUDA ||
+                v41SmallEmbedStaging.dataType != DataType::BFLOAT16 ||
+                v41SmallEmbedStaging.dims != std::vector<int>({kMaxSmallRows, dim}) ||
+                v41SmallEmbedStaging.dataDeviceIds != std::vector<int>{curDev}) {
+                if (FastllmCudaGraphMemoryPoolActive()) return false;
+                v41SmallEmbedStaging.dataType = DataType::BFLOAT16;
+                v41SmallEmbedStaging.UpdateUnitSize();
+                v41SmallEmbedStaging.Resize({kMaxSmallRows, dim});
+                v41SmallEmbedStaging.ToDevice(DataDevice::CUDA, {curDev}, false);
+                v41SmallEmbedStaging.Allocate(false);
+                if (!v41SmallEmbedStaging.cudaData) return false;
+            }
+            const std::vector<int> targetDims{1, seqlen, hc_mult, dim};
+            if (!hiddenStates.cudaData || hiddenStates.dataDevice != DataDevice::CUDA ||
+                hiddenStates.dataType != DataType::BFLOAT16 || hiddenStates.dims != targetDims ||
+                hiddenStates.dataDeviceIds != std::vector<int>{curDev}) {
+                if (FastllmCudaGraphMemoryPoolActive()) return false;
+                hiddenStates.dataType = DataType::BFLOAT16;
+                hiddenStates.UpdateUnitSize();
+                hiddenStates.Resize(targetDims);
+                hiddenStates.ToDevice(DataDevice::CUDA, {curDev}, false);
+                hiddenStates.Allocate(false);
+                if (!hiddenStates.cudaData) return false;
+            }
+            const size_t copyBytes = size_t(seqlen) * dim * sizeof(uint16_t);
+            if (!FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                    v41SmallEmbedStaging.cudaData, v41SmallEmbedPinned, copyBytes))
+                return false;
+            const bool expanded = FastllmCudaV41ExpandRowsToHc(
+                v41SmallEmbedStaging.cudaData, hiddenStates.cudaData, seqlen, hc_mult, dim);
+            // A subsequent step can run on another PTDS. Protect both the
+            // pinned source and the staging tensor until its last reader.
+            FastllmCudaEventRecordCurrentThread(v41SmallEmbedUploadDone);
+            return expanded;
+        }()) {
+            // Includes async pinned upload and repeat across HC lanes.
 #endif
         } else {
             // Per-forward storage preserves async broadcast source lifetime.
@@ -7737,10 +7908,79 @@ namespace fastllm {
             }
             return acc;
         };
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        auto isPlainGreedyOverlappable = [&]() {
+            if (dsparkVerify || f.pipeline || !f.fullGraphLogits || !single || tp ||
+                executionMode != ExecutionMode::Hybrid || numSegments != 1 || retLogits != nullptr ||
+                generationConfigsIn.size() != 1 || ShouldPrintLogits()) {
+                return false;
+            }
+            const GenerationConfig cfg = DsparkSamplingConfig(generationConfigsIn[0]);
+            return cfg.IsSimpleGreedy() && cfg.output_token_least <= 0 && !cfg.output_logits &&
+                !cfg.tool_call_name_constraint_enabled && !cfg.tool_call_parameter_name_constraint_enabled &&
+                f.fullGraphLogits->dataDevice == DataDevice::CUDA &&
+                f.fullGraphLogits->dataType == DataType::FLOAT32 &&
+                !f.fullGraphLogits->multiDeviceData &&
+                !f.fullGraphLogits->dims.empty() &&
+                f.fullGraphLogits->Count(0) == (uint64_t)f.fullGraphLogits->dims.back();
+        };
+        const bool deferPlainTop1Moe = moeStep && isPlainGreedyOverlappable();
+        const bool deferTop1Moe = (moeStep && dsparkVerify && !f.pipeline &&
+            f.fullGraphLogits && single && !tp && executionMode == ExecutionMode::Hybrid) ||
+            deferPlainTop1Moe;
+#else
+        const bool deferPlainTop1Moe = false;
+        const bool deferTop1Moe = false;
+#endif
+        auto finishMoe = [&] {
+            if (moeStep) {
+                moeStep->Finish();
+                moeStep.reset();
+            }
+        };
+#ifdef USE_CUDA
+        // Both greedy paths share one model-owned readback protected by the
+        // graph lock. Unlocked, multi-device and oversized results use the
+        // ordinary blocking sampler.
+        auto readTop1 = [&](Data &topk, int rows, int *ids) {
+            constexpr size_t capacity = 64 * 2 * sizeof(float);
+            if (!f.graphLock.owns_lock() || tp || !single || f.pipeline || !ids ||
+                topk.dataDevice != CUDA || !topk.cudaData || topk.dataType != FLOAT32 ||
+                topk.dims.empty() || topk.dims.back() <= 0 || rows < 1 ||
+                topk.Count(0) != uint64_t(rows) * topk.dims.back() || topk.GetBytes() > capacity)
+                return false;
+            const int device = FastllmCudaGetDevice();
+            if (device < 0 || (v41VerifyTop1Done && v41VerifyTop1Device != device)) return false;
+            if (!v41VerifyTop1Pinned)
+                v41VerifyTop1Pinned = static_cast<float *>(FastllmCudaTryHostMalloc(capacity));
+            if (!v41VerifyTop1Pinned) return false;
+            if (!v41VerifyTop1Done) {
+                v41VerifyTop1Done = FastllmCudaEventCreate();
+                if (!v41VerifyTop1Done) return false;
+                v41VerifyTop1Device = device;
+            }
+            if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                    v41VerifyTop1Pinned, topk.cudaData, topk.GetBytes())) return false;
+            FastllmCudaEventRecordCurrentThread(v41VerifyTop1Done);
+            // Submit admissions while the device is finishing the target head.
+            try {
+                finishMoe();
+            } catch (...) {
+                FastllmCudaEventSynchronize(v41VerifyTop1Done);
+                throw;
+            }
+            FastllmCudaEventSynchronize(v41VerifyTop1Done);
+            for (int row = 0; row < rows; ++row)
+                ids[row] = int(v41VerifyTop1Pinned[size_t(row) * topk.dims.back()] + 1e-3f);
+            return true;
+        };
+#endif
         if (moeStep && f.pipeline) {
             f.pipeline->step = std::make_unique<HybridMoeDecodeStep>(std::move(*moeStep));
             moeStep.reset();
-        } else if (moeStep) moeStep->Finish();
+        } else if (!deferTop1Moe) {
+            finishMoe();
+        }
 #ifdef USE_CUDA
         if (f.prefill && !f.prefill->sampleOutput) {
             auto &payload = *f.prefill->payload;
@@ -7850,11 +8090,17 @@ namespace fastllm {
                         PublishDsparkDecision(seg, generationConfigsIn[i], topk);
 #endif
                     if (!ReadPublishedDsparkIds(seg)) {
-                        topk.ToDevice(DataDevice::CPU);
                         const int stride = topk.dims.back();
-                        const float *topkData = (const float*)topk.cpuData;
-                        for (int row = 0; row < seg.seqlen; ++row)
-                            scratch.tokens[row] = (int)(topkData[(uint64_t)row * stride] + 1e-3);
+                        bool readPinned = false;
+#ifdef USE_CUDA
+                        readPinned = readTop1(topk, seg.seqlen, scratch.tokens.data());
+#endif
+                        if (!readPinned) {
+                            topk.ToDevice(DataDevice::CPU);
+                            const float *topkData = (const float*)topk.cpuData;
+                            for (int row = 0; row < seg.seqlen; ++row)
+                                scratch.tokens[row] = (int)(topkData[(uint64_t)row * stride] + 1e-3);
+                        }
                     }
                 }
                 const int last = scratch.acceptedDrafts >= 0 ? scratch.acceptedDrafts : seg.seqlen - 1;
@@ -7872,6 +8118,7 @@ namespace fastllm {
             for (auto &seg : segments) {
                 seg.state->totalLen += seg.seqlen;
             }
+            finishMoe();
             return verified;
         }
 
@@ -7953,10 +8200,22 @@ namespace fastllm {
         }
 #endif
 #ifdef USE_CUDA
-        if (f.fullGraphGreedyHost && TrySamplePublishedGreedy(*precomputedHeadLogits, numSegments,
-                generationConfigs, *f.fullGraphGreedyHost, *greedyEvents, ret)) {
+        bool sampled = false;
+        if (deferPlainTop1Moe && precomputedHeadLogits && !f.fullGraphGreedyHost) {
+            Data topk;
+            int id;
+            if (FastllmCudaFullLogitsTop1(*precomputedHeadLogits, topk) && readTop1(topk, 1, &id)) {
+                ret.assign(1, id);
+                sampled = true;
+            }
+        }
+        finishMoe();
+        if (!sampled && f.fullGraphGreedyHost && TrySamplePublishedGreedy(*precomputedHeadLogits,
+                numSegments, generationConfigs, *f.fullGraphGreedyHost, *greedyEvents, ret)) {
             if (f.tpDecodeDispatch && !FastllmCudaGetThreadError()) f.tpDecodeDispatch->MarkDeviceWorkComplete();
-        } else
+            sampled = true;
+        }
+        if (!sampled)
 #endif
         LLMSamplingBlock(this, samplingInput, &weight["norm.weight"], &weight["head.weight"],
                          rms_norm_eps, numSegments, true, samplingSeqLens, samplingPastKeyValues,

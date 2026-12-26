@@ -716,45 +716,12 @@ namespace fastllm {
 #endif
     }
 
-    struct LogitsDebugOptions {
-        bool printLogits = false;
-        std::string dumpPath;
-    };
-
-    static bool IsLogitsEnvEnabled(const char *v) {
-        return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
-    }
-
-    static const LogitsDebugOptions &GetLogitsDebugOptions() {
-        static const LogitsDebugOptions options = []() {
-            LogitsDebugOptions ret;
-            ret.printLogits = GetFastllmEnv().printLogits ||
-                              IsLogitsEnvEnabled(std::getenv("FASTLLM_PRINT_LOGITS"));
-            const char *path = std::getenv("FASTLLM_DSV4_DUMP_LOGITS");
-            if (path != nullptr) {
-                ret.dumpPath = path;
-            }
-            return ret;
+    bool ShouldPrintLogits() {
+        static const bool enabled = [] {
+            const char *v = std::getenv("FASTLLM_PRINT_LOGITS");
+            return GetFastllmEnv().printLogits || (v && *v && !(v[0] == '0' && !v[1]));
         }();
-        return options;
-    }
-
-    static bool ShouldPrintLogits() {
-        return GetLogitsDebugOptions().printLogits;
-    }
-
-    static const std::string &LogitsDumpPath() {
-        return GetLogitsDebugOptions().dumpPath;
-    }
-
-    static void DumpLogitsIfNeeded(Data &logits) {
-        bool needPrint = ShouldPrintLogits();
-        if (!needPrint) {
-            return;
-        }
-        logits.ToDevice(DataDevice::CPU);
-        float *p = (float*)logits.cpuData;
-        uint64_t count = logits.Count(0);
+        return enabled;
     }
 
 #ifdef USE_CUDA
@@ -880,8 +847,8 @@ namespace fastllm {
         }
 
         model->ResetLogitsOfEOS(batch, &logits, pastKeyValues, generationConfigs);
-        DumpLogitsIfNeeded(logits);
         if (ShouldPrintLogits()) {
+            logits.ToDevice(DataDevice::CPU);
             printf("LLMSamplingBlock logits:\n");
             logits.Print();
         }

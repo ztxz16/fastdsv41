@@ -84,6 +84,65 @@ namespace {
         *dest = value;
     }
 
+    __global__ void DsparkSetPositionTriple(int *dest, int a, int b, int c) {
+        dest[0] = a;
+        dest[1] = b;
+        dest[2] = c;
+    }
+
+    __global__ void DsparkHostInputKernel(const uint16_t * __restrict__ anchorRow,
+        const uint16_t * __restrict__ noiseRow, const int * __restrict__ metadata,
+        int block, int hcMult, int dim, int windowSize, int width,
+        uint16_t * __restrict__ hidden, float * __restrict__ preMix,
+        int * __restrict__ indices, int * __restrict__ tokens) {
+        const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        const int pos = metadata[0];
+        const int anchor = metadata[1];
+        const int valid = metadata[2];
+        if (i < (int64_t)block * hcMult * dim) {
+            const int row = int(i / ((int64_t)hcMult * dim));
+            const int channel = int(i % dim);
+            hidden[i] = (row ? noiseRow : anchorRow)[channel];
+        }
+        if (i < block * hcMult) preMix[i] = (i % hcMult == 0) ? 1.0f : 0.0f;
+        if (i < (int64_t)block * width) {
+            const int row = int(i / width);
+            const int col = int(i % width);
+            if (col < valid) {
+                indices[i] = (pos - valid + col) % windowSize;
+            } else if (col < valid + block - 1) {
+                const int draft = col - valid;
+                indices[i] = windowSize + draft + (draft >= row);
+            } else {
+                indices[i] = -1;
+            }
+        }
+        if (i == 0) tokens[0] = anchor;
+        else if (i <= block) tokens[i] = 0;
+    }
+
+    __global__ void V41ExpandRowsToHcVecKernel(const uint4 * __restrict__ src,
+        uint4 * __restrict__ dst, int rows, int hcMult, int dimVec) {
+        const int64_t total = (int64_t)rows * hcMult * dimVec;
+        for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+             i += (int64_t)gridDim.x * blockDim.x) {
+            const int row = int(i / ((int64_t)hcMult * dimVec));
+            const int col = int(i % dimVec);
+            dst[i] = src[(int64_t)row * dimVec + col];
+        }
+    }
+
+    __global__ void V41ExpandRowsToHcScalarKernel(const uint16_t * __restrict__ src,
+        uint16_t * __restrict__ dst, int rows, int hcMult, int dim) {
+        const int64_t total = (int64_t)rows * hcMult * dim;
+        for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+             i += (int64_t)gridDim.x * blockDim.x) {
+            const int row = int(i / ((int64_t)hcMult * dim));
+            const int col = int(i % dim);
+            dst[i] = src[(int64_t)row * dim + col];
+        }
+    }
+
     __global__ void DsparkInputKernel(const uint16_t *embedding, const int *metadata,
         int noiseToken, int block, int hcMult, int dim, int windowSize,
         uint16_t *hidden, float *preMix, int *indices, int *tokens) {
@@ -765,6 +824,66 @@ extern "C" void FastllmCudaDsparkTransferWindows(void *const *requests, void *co
 extern "C" bool FastllmCudaDsparkSetPositionPair(void *dest, int position, int tokenOrCount) {
     DsparkSetPositionPair<<<1, 1, 0, cudaStreamPerThread>>>(static_cast<int2 *>(dest),
         make_int2(position, tokenOrCount));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" bool FastllmCudaDsparkSetPositionTriple(void *dest, int position, int anchor, int valid) {
+    DsparkSetPositionTriple<<<1, 1, 0, cudaStreamPerThread>>>(static_cast<int *>(dest),
+        position, anchor, valid);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" bool FastllmCudaDeepSeekV41DraftHostInput(const Data &anchorRow, const Data &noiseRow,
+    const Data &metadata, int block, int hcMult, int windowSize, int width,
+    Data &hidden, Data &preMix, Data &indices, Data &tokens) {
+    const int device = FastllmCudaGetDevice();
+    if (!DsOnCuda(anchorRow) || !DsOnCuda(noiseRow) || !DsOnCuda(metadata) ||
+        anchorRow.dataType != DataType::BFLOAT16 || noiseRow.dataType != DataType::BFLOAT16 ||
+        anchorRow.dataDeviceIds != std::vector<int>{device} ||
+        noiseRow.dataDeviceIds != std::vector<int>{device} ||
+        metadata.dataDeviceIds != std::vector<int>{device} ||
+        metadata.dataType != DataType::INT32 || metadata.Count(0) < 3 ||
+        anchorRow.Count(0) <= 0 || anchorRow.Count(0) != noiseRow.Count(0) ||
+        anchorRow.Count(0) > INT_MAX || block <= 0 || hcMult <= 0 || windowSize <= 0 ||
+        width <= 0 || block > INT_MAX - windowSize) return false;
+    const int dim = int(anchorRow.Count(0));
+    if (!DsPrepareOutput(hidden, DataType::BFLOAT16, {1, block, hcMult, dim}) ||
+        !DsPrepareOutput(preMix, DataType::FLOAT32, {1, block, hcMult}) ||
+        !DsPrepareOutput(indices, DataType::INT32, {1, block, width}) ||
+        !DsPrepareOutput(tokens, DataType::INT32, {block + 1})) return false;
+    const int64_t count = std::max(
+        std::max((int64_t)block * hcMult * dim, (int64_t)block * width),
+        (int64_t)block + 1);
+    DsparkHostInputKernel<<<int((count + 255) / 256), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const uint16_t *>(anchorRow.cudaData),
+        static_cast<const uint16_t *>(noiseRow.cudaData),
+        static_cast<const int *>(metadata.cudaData),
+        block, hcMult, dim, windowSize, width,
+        static_cast<uint16_t *>(hidden.cudaData),
+        static_cast<float *>(preMix.cudaData),
+        static_cast<int *>(indices.cudaData),
+        static_cast<int *>(tokens.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" bool FastllmCudaV41ExpandRowsToHc(const void *srcBf16, void *dstBf16,
+        int rows, int hcMult, int dim) {
+    if (!srcBf16 || !dstBf16 || rows <= 0 || hcMult <= 0 || dim <= 0) return false;
+    if ((dim & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(srcBf16) | reinterpret_cast<uintptr_t>(dstBf16)) & 15u) == 0) {
+        const int dimVec = dim >> 3;
+        const int64_t total = (int64_t)rows * hcMult * dimVec;
+        const int grid = int(std::min<int64_t>(256, (total + 255) / 256));
+        V41ExpandRowsToHcVecKernel<<<grid, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint4 *>(srcBf16), static_cast<uint4 *>(dstBf16),
+            rows, hcMult, dimVec);
+    } else {
+        const int64_t total = (int64_t)rows * hcMult * dim;
+        const int grid = int(std::min<int64_t>(256, (total + 255) / 256));
+        V41ExpandRowsToHcScalarKernel<<<grid, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint16_t *>(srcBf16), static_cast<uint16_t *>(dstBf16),
+            rows, hcMult, dim);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

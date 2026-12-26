@@ -161,7 +161,7 @@ namespace fastllm {
 #endif
     struct DeepSeekV41DsparkWorkspace {
         int block = 0, width = 0;
-        bool disabled = false, parallelExperts = true, deviceInputs = false, parallelAttention = false;
+        bool disabled = false, parallelExperts = true, deviceInputs = false, hostRowInputs = false, parallelAttention = false;
         bool sampledMarkov = false;
         float temperature = 1.0f;
         int topK = 0;
@@ -169,6 +169,7 @@ namespace fastllm {
         std::vector<int> devices;
         std::vector<void*> cachePointers;
         Data input, preMix, indices, position, headHidden, normalized, logits;
+        Data anchorEmbed, noiseEmbed;
         Data markovTokens, markovValues, markovIndices, markovEmbeds;
         Data samplingWorkspace;
         struct GreedyWorkspace { Data values, indices; };
@@ -200,6 +201,9 @@ namespace fastllm {
         std::vector<void *> replayDone;
         int *hostProposal = nullptr;
         void *proposalReady = nullptr, *mirrorStream = nullptr;
+        uint16_t *hostAnchorEmbed = nullptr;
+        void *anchorUploadDone = nullptr;
+        bool anchorUploadPending = false;
         int pendingCount = 0, packetPosition = -1;
         Data verifyTokenMap, verifyHash, verifyPacket, verifyDecision;
 
@@ -287,6 +291,13 @@ namespace fastllm {
             packetPosition = -1;
             if (proposalReady) { FastllmCudaEventDestroy(proposalReady); proposalReady = nullptr; }
             if (hostProposal) { FastllmCudaHostFree(hostProposal); hostProposal = nullptr; }
+            if (anchorUploadDone) {
+                if (anchorUploadPending) FastllmCudaEventSynchronize(anchorUploadDone);
+                FastllmCudaEventDestroy(anchorUploadDone);
+                anchorUploadDone = nullptr;
+                anchorUploadPending = false;
+            }
+            if (hostAnchorEmbed) { FastllmCudaHostFreeSafe(hostAnchorEmbed); hostAnchorEmbed = nullptr; }
             if (replayReady) {
                 FastllmCudaSetDevice(devices.front());
                 FastllmCudaEventDestroy(replayReady);
@@ -2259,6 +2270,7 @@ namespace fastllm {
         const Data *norms[3], *projected[3];
         Data separate[3], joined;
         bool quantized = true;
+        bool allUnquantized = true;
         for (int l = 0; l < 3; ++l) {
             const auto pre = "mtp." + std::to_string(l) + ".attn.";
             Data &w = weight[pre + "wkv.weight"], &n = weight[pre + "kv_norm.weight"];
@@ -2268,11 +2280,20 @@ namespace fastllm {
             rings[l] = &state.layers[l].windowKV;
             norms[l] = &n;
             weights[l] = &w;
-            quantized &= quantizedLinearNames.count(pre + "wkv.weight") != 0;
+            const bool isQuantized = quantizedLinearNames.count(pre + "wkv.weight") != 0;
+            quantized &= isQuantized;
+            allUnquantized &= !isQuantized;
         }
         const bool grouped = quantized && TryCudaV41DraftContextProjection(main, weights, tokens,
             embed_dim, v41DsparkContextWeights, joined, separate);
-        if (!grouped) for (int l = 0; l < 3; ++l) {
+        bool shared = false;
+        if (!grouped && allUnquantized) {
+            std::vector<Data *> projs{weights[0], weights[1], weights[2]};
+            std::vector<Data *> outs{&separate[0], &separate[1], &separate[2]};
+            std::vector<DataType> types{main.dataType, main.dataType, main.dataType};
+            shared = TryCudaV41SharedInputProjections(main, projs, outs, types);
+        }
+        if (!grouped && !shared) for (int l = 0; l < 3; ++l) {
             LinearWithActivationQuant(main, "mtp." + std::to_string(l) + ".attn.wkv.weight", separate[l]);
         }
         for (int l = 0; l < 3; ++l) projected[l] = &separate[l];
@@ -2557,8 +2578,10 @@ namespace fastllm {
                     position.dataType = DataType::INT32; position.UpdateUnitSize(); position.Resize({2});
                     position.ToDevice(DataDevice::CUDA, devices, false); position.Allocate();
                 }
-                int metadata[] = {startPos, rows};
-                FastllmCudaCopyFromHostToDevice(position.cudaData, metadata, sizeof(metadata));
+                if (!FastllmCudaDsparkSetPositionPair(position.cudaData, startPos, rows)) {
+                    int metadata[] = {startPos, rows};
+                    FastllmCudaCopyFromHostToDevice(position.cudaData, metadata, sizeof(metadata));
+                }
             }
         }
 #endif
@@ -2571,11 +2594,15 @@ namespace fastllm {
             const int width = source.dims.back();
             if (contextState) {
                 Data &input = contextState->input;
-                input.dataType = BFLOAT16; input.UpdateUnitSize(); input.Resize({1, rows, width});
-                input.ToDevice(CUDA, source.dataDeviceIds, false); input.Allocate(false);
+                const std::vector<int> targetDims{1, rows, width};
+                if (!input.cudaData || input.dataDevice != CUDA || input.dataType != BFLOAT16 ||
+                    input.dims != targetDims || input.dataDeviceIds != source.dataDeviceIds) {
+                    input.dataType = BFLOAT16; input.UpdateUnitSize(); input.Resize(targetDims);
+                    input.ToDevice(CUDA, source.dataDeviceIds, false); input.Allocate(false);
+                }
                 const size_t bytes = size_t(rows) * width * sizeof(uint16_t);
-                AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
-                    input.cudaData, bytes, source.cudaData, bytes, bytes, 1), "draft graph input copy failed");
+                AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    input.cudaData, source.cudaData, bytes), "draft graph input copy failed");
             } else {
                 combined.FakeFrom(source, 0); combined.Resize({1, rows, width});
             }
@@ -2979,7 +3006,11 @@ namespace fastllm {
             embedding.strides.size() == 2 && embedding.strides[0] == dim && embedding.strides[1] == 1 &&
             std::all_of(anchors.begin(), anchors.end(), [&](int id) { return id >= 0 && id < embedding.dims[0]; }) &&
             v41DsparkNoiseTokenId >= 0 && v41DsparkNoiseTokenId < embedding.dims[0];
-        if (!deviceInputs) {
+        bool hostRowInputs = !deviceInputs && graphEligible && batch == 1 &&
+            v41DsparkTpDevices.empty() && CanGatherCpuEmbeddingRowBf16() &&
+            anchorToken >= 0 && anchorToken < embedding.dims[0] &&
+            v41DsparkNoiseTokenId >= 0 && v41DsparkNoiseTokenId < embedding.dims[0];
+        if (!deviceInputs && !hostRowInputs) {
             prepareInputs();
             // Low-memory placement keeps embedding weights on the CPU. Only
             // upload this small draft activation before capture/replay; the
@@ -2991,7 +3022,7 @@ namespace fastllm {
         for (auto &layer : dspark.layers) cachePointers.push_back(layer.windowKV.cudaData);
         if (deviceInputs) cachePointers.push_back(embedding.cudaData);
         if (sampledMarkov) cachePointers.push_back(dspark.proposalProbs.cudaData);
-        if (graphEligible && (deviceInputs || embedded.dataDevice == DataDevice::CUDA) && graphLock.try_lock()) {
+        if (graphEligible && (deviceInputs || hostRowInputs || embedded.dataDevice == DataDevice::CUDA) && graphLock.try_lock()) {
             // Keep the active graph visible to the verifier. Reuse only the
             // few tiled shapes, never arbitrary widths or pending proposals.
             const bool tiled = residentDraft && v41DsparkTpDevices.empty() && confidenceWeight &&
@@ -3009,6 +3040,7 @@ namespace fastllm {
             if (dspark.workspace && (dspark.workspace->devices != graphDevices ||
                 dspark.workspace->block != block || dspark.workspace->width != width ||
                 dspark.workspace->deviceInputs != deviceInputs ||
+                dspark.workspace->hostRowInputs != hostRowInputs ||
                 dspark.workspace->sampledMarkov != sampledMarkov ||
                 (sampledMarkov && (dspark.workspace->temperature != config.temperature ||
                     dspark.workspace->topK != config.top_k || dspark.workspace->topP != config.top_p)) ||
@@ -3021,6 +3053,7 @@ namespace fastllm {
                 if (diskDraft) w.diskExperts = std::make_unique<DiskMoeV41Graph>();
                 if (hybridDraft || diskDraft) w.parallelExperts = false;
                 w.deviceInputs = deviceInputs;
+                w.hostRowInputs = hostRowInputs;
                 w.sampledMarkov = sampledMarkov; w.temperature = config.temperature;
                 w.topK = config.top_k; w.topP = config.top_p;
                 w.cachePointers = cachePointers;
@@ -3042,41 +3075,106 @@ namespace fastllm {
                     }
                     FastllmCudaCopyFromHostToDevice(dst.cudaData, const_cast<void*>(data), dst.GetBytes());
                 };
-                const int metadata[2] = {startPos, anchorToken};
                 graphState->reusableDraftAt = -1;
-                if (deviceInputs && batch == 1 && graphState->position.cudaData && graphState->nextMetadataAt == startPos &&
-                    graphState->nextMetadataAnchor == anchorToken && graphState->verifyDecision.cudaData) {
-                    AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(graphState->position.cudaData,
-                        static_cast<const int *>(graphState->verifyDecision.cudaData) + 4, sizeof(metadata)),
-                        "DSpark device anchor handoff failed");
-                } else if (deviceInputs && batch == 1 &&
-                           TryCudaV41DraftPositionPair(graphState->position, startPos, anchorToken)) {
-                    // Both fields were written on the graph stream.
-                } else if (deviceInputs && batch > 1) {
-                    std::vector<int> packed = positions;
-                    packed.insert(packed.end(), anchors.begin(), anchors.end());
-                    upload(graphState->position, INT32, {2 * batch}, packed.data());
-                } else {
-                    upload(graphState->position, DataType::INT32, {deviceInputs ? 2 : batch},
-                           deviceInputs ? metadata : positions.data());
-                }
-                graphState->nextMetadataAt = -1;
-                if (!deviceInputs) {
-                    graphState->input.CopyFrom(embedded);
-                    upload(graphState->preMix, DataType::FLOAT32, preMix.dims, preMix.cpuData);
-                    upload(graphState->indices, DataType::INT32, cmpIdxHost.dims, cmpIdxHost.cpuData);
-                    if (graphState->markovTokens.dims.empty()) {
-                        Data &d = graphState->markovTokens;
-                        d.dataType = DataType::INT32; d.UpdateUnitSize(); d.Resize({batch * (block + 1)});
-                        d.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false); d.Allocate();
+                if (hostRowInputs) {
+                    const size_t rowBytes = size_t(dim) * sizeof(uint16_t);
+                    bool ready = true;
+                    if (!graphState->hostAnchorEmbed) {
+                        graphState->hostAnchorEmbed = static_cast<uint16_t *>(FastllmCudaTryHostMalloc(rowBytes));
                     }
-                    std::vector<int> initialTokens(batch * (block + 1), 0);
-                    for (int b = 0; b < batch; ++b) initialTokens[b * (block + 1)] = anchors[b];
-                    FastllmCudaCopyFromHostToDevice(graphState->markovTokens.cudaData, initialTokens.data(),
-                                                   initialTokens.size() * sizeof(int));
+                    if (!graphState->anchorUploadDone) {
+                        graphState->anchorUploadDone = FastllmCudaEventCreate();
+                    }
+                    ready = graphState->hostAnchorEmbed != nullptr && graphState->anchorUploadDone != nullptr;
+                    if (ready && graphState->noiseEmbed.dims.empty()) {
+                        std::vector<uint16_t> noiseRow(dim);
+                        ready = GatherCpuEmbeddingRowBf16(v41DsparkNoiseTokenId, noiseRow.data());
+                        if (ready) {
+                            graphState->noiseEmbed.dataType = DataType::BFLOAT16;
+                            graphState->noiseEmbed.UpdateUnitSize();
+                            graphState->noiseEmbed.Resize({1, dim});
+                            graphState->noiseEmbed.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false);
+                            graphState->noiseEmbed.Allocate(false);
+                            FastllmCudaCopyFromHostToDevice(graphState->noiseEmbed.cudaData, noiseRow.data(), rowBytes);
+                        }
+                    }
+                    if (ready && graphState->anchorEmbed.dims.empty()) {
+                        graphState->anchorEmbed.dataType = DataType::BFLOAT16;
+                        graphState->anchorEmbed.UpdateUnitSize();
+                        graphState->anchorEmbed.Resize({1, dim});
+                        graphState->anchorEmbed.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false);
+                        graphState->anchorEmbed.Allocate(false);
+                    }
+                    if (ready && graphState->position.dims.empty()) {
+                        graphState->position.dataType = DataType::INT32;
+                        graphState->position.UpdateUnitSize();
+                        graphState->position.Resize({3});
+                        graphState->position.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false);
+                        graphState->position.Allocate(false);
+                    }
+                    if (ready) {
+                        if (graphState->anchorUploadDone && graphState->anchorUploadPending) {
+                            FastllmCudaEventSynchronize(graphState->anchorUploadDone);
+                            graphState->anchorUploadPending = false;
+                        }
+                        ready = GatherCpuEmbeddingRowBf16(anchorToken, graphState->hostAnchorEmbed) &&
+                            FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                                graphState->anchorEmbed.cudaData, graphState->hostAnchorEmbed, rowBytes);
+                        if (ready) {
+                            // Even a failed position update must not recycle the pinned source early.
+                            FastllmCudaEventRecordCurrentThread(graphState->anchorUploadDone);
+                            graphState->anchorUploadPending = true;
+                            ready = FastllmCudaDsparkSetPositionTriple(graphState->position.cudaData,
+                                startPos, anchorToken, valid);
+                        }
+                    }
+                    graphState->nextMetadataAt = -1;
+                    if (!ready) {
+                        hostRowInputs = false;
+                        if (graphState->execs.empty()) {
+                            dspark.workspace.reset();
+                            if (keep) dspark.draftGraphs.erase(width);
+                        }
+                        graphState = nullptr;
+                    }
+                } else {
+                    const int metadata[2] = {startPos, anchorToken};
+                    if (deviceInputs && batch == 1 && graphState->position.cudaData && graphState->nextMetadataAt == startPos &&
+                        graphState->nextMetadataAnchor == anchorToken && graphState->verifyDecision.cudaData) {
+                        AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(graphState->position.cudaData,
+                            static_cast<const int *>(graphState->verifyDecision.cudaData) + 4, sizeof(metadata)),
+                            "DSpark device anchor handoff failed");
+                    } else if (deviceInputs && batch == 1 &&
+                               TryCudaV41DraftPositionPair(graphState->position, startPos, anchorToken)) {
+                        // Both fields were written on the graph stream.
+                    } else if (deviceInputs && batch > 1) {
+                        std::vector<int> packed = positions;
+                        packed.insert(packed.end(), anchors.begin(), anchors.end());
+                        upload(graphState->position, INT32, {2 * batch}, packed.data());
+                    } else {
+                        upload(graphState->position, DataType::INT32, {deviceInputs ? 2 : batch},
+                               deviceInputs ? metadata : positions.data());
+                    }
+                    graphState->nextMetadataAt = -1;
+                    if (!deviceInputs) {
+                        graphState->input.CopyFrom(embedded);
+                        upload(graphState->preMix, DataType::FLOAT32, preMix.dims, preMix.cpuData);
+                        upload(graphState->indices, DataType::INT32, cmpIdxHost.dims, cmpIdxHost.cpuData);
+                        if (graphState->markovTokens.dims.empty()) {
+                            Data &d = graphState->markovTokens;
+                            d.dataType = DataType::INT32; d.UpdateUnitSize(); d.Resize({batch * (block + 1)});
+                            d.ToDevice(DataDevice::CUDA, {graphDevices.front()}, false); d.Allocate();
+                        }
+                        std::vector<int> initialTokens(batch * (block + 1), 0);
+                        for (int b = 0; b < batch; ++b) initialTokens[b * (block + 1)] = anchors[b];
+                        FastllmCudaCopyFromHostToDevice(graphState->markovTokens.cudaData, initialTokens.data(),
+                                                       initialTokens.size() * sizeof(int));
+                    }
                 }
-                markovEmbedWeight.ToDevice(DataDevice::CUDA);
-                markovHeadWeight.ToDevice(DataDevice::CUDA);
+                if (graphState) {
+                    markovEmbedWeight.ToDevice(DataDevice::CUDA);
+                    markovHeadWeight.ToDevice(DataDevice::CUDA);
+                }
             }
         }
 #endif
@@ -3122,6 +3220,11 @@ namespace fastllm {
                     v41DsparkNoiseTokenId, block, hc_mult, window_size, graphState->input,
                     graphState->preMix, graphState->indices, graphState->markovTokens),
                     "DeepSeekV41 DSpark device input preparation rejected input.");
+            } else if (graphState && graphState->hostRowInputs) {
+                AssertInFastLLM(FastllmCudaDeepSeekV41DraftHostInput(graphState->anchorEmbed, graphState->noiseEmbed,
+                    graphState->position, block, hc_mult, window_size, width, graphState->input,
+                    graphState->preMix, graphState->indices, graphState->markovTokens),
+                    "DeepSeekV41 DSpark host-row input preparation rejected input.");
             }
 #endif
             Data hiddenStates, hiddenTemp;
@@ -3164,9 +3267,21 @@ namespace fastllm {
 
                 const bool qkvPrepared = DsparkPrepareQkv(stage, attnInput, attnQuant, qr, qNorm, qQuant, kv,
                     inputQuantized, graphState ? &graphState->packedQkvWeights[stage] : nullptr);
+                bool sharedQkv = false;
                 if (!qkvPrepared) {
-                    LinearWithActivationQuant(attnInput, pre + ".attn.wq_a.weight", qr);
+#ifdef USE_CUDA
+                    if (!quantizedLinearNames.count(pre + ".attn.wq_a.weight") &&
+                        !quantizedLinearNames.count(pre + ".attn.wkv.weight")) {
+                        std::vector<Data *> projs{&weight[pre + ".attn.wq_a.weight"],
+                                                  &weight[pre + ".attn.wkv.weight"]};
+                        std::vector<Data *> outs{&qr, &kv};
+                        std::vector<DataType> types{attnInput.dataType, attnInput.dataType};
+                        sharedQkv = TryCudaV41SharedInputProjections(attnInput, projs, outs, types);
+                    }
+#endif
+                    if (!sharedQkv) LinearWithActivationQuant(attnInput, pre + ".attn.wq_a.weight", qr);
                     DsRMSNormBF16(qr, weight[pre + ".attn.q_norm.weight"], rms_norm_eps, qNorm);
+                    if (sharedQkv) DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
                 }
                 bool parallelAttention = false;
 #ifdef USE_CUDA
@@ -3187,7 +3302,7 @@ namespace fastllm {
                     LinearWithActivationQuant(qkvPrepared ? qQuant : qNorm, pre + ".attn.wq_b.weight", q,
                                               false, nullptr, qkvPrepared);
                     q.Reshape({batch, block, num_attention_heads, headDim});
-                    if (!qkvPrepared) {
+                    if (!qkvPrepared && !sharedQkv) {
                         LinearWithActivationQuant(attnInput, pre + ".attn.wkv.weight", kv);
                         DsRMSNormBF16(kv, weight[pre + ".attn.kv_norm.weight"], rms_norm_eps, kv);
                     }
