@@ -105,3 +105,8 @@ these local changes do not imply an unmodified upstream source or a new import.
 
 Fastdsv41: expose the existing batch split geometry via mv_batch_splits
 so an alternate CUDA projection keeps mv's split and summation order.
+
+Fastdsv41 CUDA Graph integration:
+- Share checked scratch allocation and cleanup across modern and legacy kernels.
+- Track per-lane projection and MoE scratch in graph branches. CUDA windows
+  with caller-owned up values and counters skip unused stream scratch.

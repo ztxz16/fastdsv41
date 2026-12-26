@@ -2,8 +2,6 @@
 // https://github.com/turboderp-org/exllamav3
 // This implementation was imported via Project Maya and modified by Fastllm.
 // See ../NOTICE.txt and both accompanying MIT licenses for the full provenance.
-#include <thread>
-#include <tuple>
 // src/kernels/cuda/exl3_legacy.cu - v1.1.8's EXL3 decode kernels, kept for NVIDIA GPUs before sm_80 (V100, T4,
 // RTX 20): #180's decode kernels run the tiles on the tensor cores from sm_80 on, and their CUDA-core fallback was
 // slower here than these (a V100 with EXL3-3.05bpw: decode 4.9 -> 4.4 tok/s).  exl3.cu's mv / moe_gate_up / moe_down
@@ -33,9 +31,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <mutex>
 #include <utility>
+#include "exl3_scratch.cuh"
 
 namespace strata::kernels::exl3::legacy {
 namespace {
@@ -826,44 +824,6 @@ template <int K2, int cb> struct RunDown {
         moe_down_kernel<K2, cb><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.k), kThreads, 0, s>>>(a);
     }
 };
-// ---------------------------------------------------------------- per-stream scratch
-constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
-constexpr size_t kCounters = 16384;
-constexpr size_t kHFloats = (size_t) 8 * 8192;     // the experts' h
-struct Scratch {
-    float* part = nullptr;
-    unsigned* cnt = nullptr;
-    float* h = nullptr;
-};
-std::mutex g_mu;
-std::map<std::tuple<int, cudaStream_t, std::thread::id>, Scratch> g_scratch;
-
-Scratch* scratch(cudaStream_t s) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    // Per-thread default stream handles compare equal across host threads.
-    const auto key = std::make_tuple(dev, s,
-        (s == cudaStreamPerThread || s == nullptr) ? std::this_thread::get_id() : std::thread::id{});
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_scratch.find(key);
-    if (it != g_scratch.end()) return &it->second;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-        std::fprintf(stderr, "exl3: scratch for a stream first seen inside a graph capture (call exl3::prepare)\n");
-        return nullptr;
-    }
-    Scratch sc;
-    if (cudaMalloc(&sc.part, kPartFloats * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.cnt, kCounters * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&sc.h, kHFloats * sizeof(float)) != cudaSuccess ||
-        cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s) != cudaSuccess) {
-        std::fprintf(stderr, "exl3: scratch did not allocate\n");
-        return nullptr;
-    }
-    cudaStreamSynchronize(s);
-    return &(g_scratch[key] = sc);
-}
-
 int sm_count() {
     int dev = 0, sms = 0;
     cudaGetDevice(&dev);
@@ -882,7 +842,8 @@ bool allow_smem_n() {
     if (dev < 0 || dev >= kMaxDev) return false;
     const int st = g_smem_n[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-    std::lock_guard<std::mutex> lk(g_mu);
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lk(mutex);
     if (g_smem_n[dev].load(std::memory_order_relaxed) != 0) return g_smem_n[dev].load() == 1;
     int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -916,7 +877,7 @@ void mv_split(const Mat& m, int sms, int& S, int& kr) {
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed); }
 
 bool prepare(cudaStream_t s) {
-    if (scratch(s) == nullptr) return false;
+    if (streamScratch<true>(s) == nullptr) return false;
     (void) allow_smem_n();
     return true;
 }
@@ -925,7 +886,7 @@ bool several_ok() { return allow_smem_n(); }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > kMaxMvJobs) return false;
-    Scratch* sc = scratch(s);
+    Scratch* sc = streamScratch<true>(s);
     if (sc == nullptr) return false;
     const int sms = sm_count();
     // the launch units: a job of one activation is mv_kernel's, a job of several mv_n_kernel's in runs of up to kNC
@@ -1011,7 +972,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
 }
 
 static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
-    Scratch* sc = scratch(s);
+    Scratch* sc = streamScratch<true>(s);
     if (sc == nullptr) return false;
     if (a.k < 1 || a.k > 8 || a.n_embd % kCols != 0 || a.n_ff % kCols != 0 || a.n_embd > kMaxKR ||
         a.n_ff > kMaxKR || (size_t) a.k * a.n_ff > kHFloats || (size_t) a.k * a.n_embd > kPartFloats ||

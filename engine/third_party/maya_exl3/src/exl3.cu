@@ -2,8 +2,6 @@
 // https://github.com/turboderp-org/exllamav3
 // This implementation was imported via Project Maya and modified by Fastllm.
 // See ../NOTICE.txt and both accompanying MIT licenses for the full provenance.
-#include <thread>
-#include <tuple>
 // src/kernels/cuda/exl3.cu - the EXL3 device kernels (the format: include/strata/kernels/exl3.hpp).
 //
 // The codebooks and the trellis window arithmetic follow exllamav3 (MIT, turboderp - exllamav3_ext/quant/
@@ -38,10 +36,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <mutex>
 #include <type_traits>
 #include <utility>
+#include "exl3_scratch.cuh"
 
 #if !defined(STRATA_USE_HIP)
 namespace strata::kernels::exl3::legacy {   // exl3_legacy.cu: v1.1.8's decode kernels
@@ -2535,67 +2532,7 @@ template <int K2, int cb> struct RunInner {
     }
 };
 
-// ---------------------------------------------------------------- per-stream scratch
-constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
-constexpr size_t kCounters = 16384;
-constexpr size_t kCntGU = 8192;                    // the counters from here on: the experts' gate / up pairs
-constexpr size_t kHFloats = (size_t) 8 * 8192;     // the experts' h
-constexpr size_t kUFloats = (size_t) 128 * 4096;   // the experts' up values: a window's 16 tokens x 8, n_ff <= 4096
-#if defined(STRATA_USE_HIP)
-constexpr size_t kXPFloats = (size_t) 6 << 20;     // the experts' input split partials (xsplit, AMD): 24 MB
-// Preserve the imported unsplit default. No application environment controls.
-int xsplit_want() { return 1; }
-
-#endif
-struct Scratch {
-#if defined(STRATA_USE_HIP)
-    float* xp = nullptr;   // (xsplit_want() > 1 only)
-#endif
-    float* part = nullptr;
-    unsigned* cnt = nullptr;
-    float* h = nullptr;
-    float* u = nullptr;
-};
-std::mutex g_mu;
-std::map<std::tuple<int, cudaStream_t, std::thread::id, int>, Scratch> g_scratch;
-
-Scratch* scratch(cudaStream_t s, int lane = 0) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    // Per-thread default stream handles compare equal across host threads.
-    const auto key = std::make_tuple(dev, s,
-        (s == cudaStreamPerThread || s == nullptr) ? std::this_thread::get_id() : std::thread::id{}, lane);
-    // (the last stream this thread used: an engine thread per device launches without the lock)
-    thread_local int t_dev = -1, t_lane = -1;
-    thread_local cudaStream_t t_s = nullptr;
-    thread_local Scratch* t_sc = nullptr;
-    if (t_sc != nullptr && t_dev == dev && t_s == s && t_lane == lane) return t_sc;
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_scratch.find(key);
-    if (it != g_scratch.end()) {
-        t_dev = dev, t_s = s, t_lane = lane, t_sc = &it->second;
-        return &it->second;
-    }
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-        std::fprintf(stderr, "exl3: scratch for a stream first seen inside a graph capture (call exl3::prepare)\n");
-        return nullptr;
-    }
-    Scratch sc;
-    if (cudaMalloc(&sc.part, kPartFloats * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.cnt, kCounters * sizeof(unsigned)) != cudaSuccess ||
-        cudaMalloc(&sc.h, kHFloats * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.u, kUFloats * sizeof(float)) != cudaSuccess ||
-#if defined(STRATA_USE_HIP)
-        (xsplit_want() > 1 && cudaMalloc(&sc.xp, kXPFloats * sizeof(float)) != cudaSuccess) ||
-#endif
-        cudaMemsetAsync(sc.cnt, 0, kCounters * sizeof(unsigned), s) != cudaSuccess) {
-        std::fprintf(stderr, "exl3: scratch did not allocate\n");
-        return nullptr;
-    }
-    cudaStreamSynchronize(s);
-    return &(g_scratch[key] = sc);
-}
+constexpr size_t kCntGU = 8192; // Start of the gate/up counter range.
 
 int sm_count() {
     int dev = 0, sms = 0;
@@ -2735,7 +2672,7 @@ int launch_errors() {
 
 bool prepare(cudaStream_t s) {
     EXL3_LEGACY(prepare(s));
-    return scratch(s) != nullptr;
+    return streamScratch<false>(s) != nullptr;
 }
 
 bool several_ok() {
@@ -2746,7 +2683,7 @@ bool several_ok() {
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     EXL3_LEGACY(mv(jobs, n, s));
     if (n <= 0 || n > kMaxMvJobs) return false;
-    Scratch* sc = scratch(s);
+    Scratch* sc = streamScratch<false>(s);
     if (sc == nullptr) return false;
     const int sms = sm_count();
     // the launch units: a job's activations in runs of up to kTok (one pass over its weights each)
@@ -2866,7 +2803,7 @@ static bool xsplit_set(int rows, int n_embd, int n_ff, float* xp, float*& dst, i
 
 static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
     if (a.scratch_lane < 0 || a.scratch_lane > 2) return false;
-    Scratch* sc = scratch(s, a.scratch_lane);
+    Scratch* sc = streamScratch<false>(s, a.scratch_lane);
     if (sc == nullptr) return false;
     if (a.k < 1 || a.k > 8 || a.n_embd % kCols != 0 || a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK ||
         a.n_ff > kMaxMoeK || (size_t) a.k * a.n_ff > kHFloats || (size_t) a.k * a.n_embd > kPartFloats ||
@@ -2997,8 +2934,15 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
                      a.k, a.n_embd, a.n_ff, a.lay.k2[0] / 2.0, a.lay.k2[1] / 2.0);
         return false;
     }
-    Scratch* sc = scratch(s, a.scratch_lane);
-    if (sc == nullptr) return false;
+    // The adapter already supplies both buffers for grouped CUDA windows.
+    Scratch* sc = nullptr;
+#if !defined(STRATA_USE_HIP)
+    if (!a.up || !a.group_counters)
+#endif
+    {
+        sc = streamScratch<false>(s, a.scratch_lane);
+        if (sc == nullptr) return false;
+    }
     const int groups = a.group_capacity > 0 ? a.group_capacity : a.T * a.k;
     if ((!a.up && (size_t) a.T * 8 * a.n_ff > kUFloats) ||
         (!a.group_counters && kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters)) {

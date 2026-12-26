@@ -228,6 +228,7 @@ static bool Exl3LinearStrided(const fastllm::Data &input, const fastllm::Data &w
     auto &owned = workspaces[key];
     if (!owned) owned.reset(new Workspace(device));
     Workspace &work = *owned;
+    FastllmCudaGraphRecordSharedResource(&work);
     if (rows <= 8) { work.input.Resize({rows, k}); work.input.Allocate(false); }
     else { work.halfInput.Resize({rows, k}); work.halfInput.Allocate(false); }
     const int splits = rows <= 8 ? (k + 255) / 256 : 1;

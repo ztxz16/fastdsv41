@@ -48,6 +48,7 @@ Workspace &Work(int k, int n, int rows, int topk = 0) {
     const int dev = FastllmCudaGetDevice();
     auto &p = map[{dev,k,n,rows,topk}];
     if (!p) p.reset(new Workspace(dev));
+    FastllmCudaGraphRecordSharedResource(p.get());
     return *p;
 }
 maya::Mat Matrix(const Data &weight, int part) {
