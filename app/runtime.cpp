@@ -70,7 +70,9 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     auto placement = Placement::Shared;
     if (!o.gpu && o.dspark) {
         if (planDraft) placement = Placement::Auto;
-        else if (type == NVFP4_BLOCK_32_E8M0) placement = Placement::Resident;
+        else if (type == NVFP4_BLOCK_32_E8M0)
+            placement = !gguf && o.tp == 1 && o.pp == 1 && o.batch == 1 && o.graph && !o.exchangeBudget
+                ? Placement::PreferResident : Placement::Resident;
     }
     ds->SetDraftPlacement(placement);
     // At parse time a safetensors directory may still be EXL3. Now all

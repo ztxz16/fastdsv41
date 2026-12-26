@@ -270,7 +270,7 @@ namespace fastllm {
 
         void InitParams() override;
         void ConfigureAttentionParallel(int attentionDP) override;
-        enum class DraftPlacement { Auto, Shared, Resident };
+        enum class DraftPlacement { Auto, Shared, Resident, PreferResident };
         void SetDraftPlacement(DraftPlacement placement) { draftPlacement = placement; }
         std::string SelectSpecialWeightDevice(const std::string &weightName, int layerId) const override;
 

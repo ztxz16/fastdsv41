@@ -28,7 +28,7 @@ build/fastdsv41 --help
 
 默认只构建 SM120。要额外编译旧卡单卡 GGUF 混推路径，可在上面的 CMake 命令中加 `'-DDSV41_EXTRA_CUDA_ARCHITECTURES=75;80;86;89'`，也可只选一项（如 `-DDSV41_EXTRA_CUDA_ARCHITECTURES=86`）。通用 CUDA 单元为所选架构生成原生机器码，Blackwell 专用算子仍只为 SM120 编译。旧卡的 GGUF 路径尚未完成对应硬件验收。
 
-V100（SM70）单卡混推为实验路径，需要 **CUDA 12.9** 和匹配的 NCCL。CUDA 13 不再生成 SM70 机器码；请使用独立构建目录。Volta 走带范围检查的 FP16 和通用计算路径，不启用 Turing 专用 MMA。尚未完成 V100 实卡验收。
+V100（SM70）单卡混推为实验路径，需要 **CUDA 12.9** 和匹配的 NCCL。CUDA 13 不再生成 SM70 机器码；请使用独立构建目录。Volta 的长提示词稀疏注意力使用 WMMA，BF16 操作数经缩放后检查能否无损表示为 FP16，不能时回退。原版单卡混推开启单请求推测图时，若草稿专家超过一半专家缓存预算，只缓存草稿热点，给主模型验证留出空间。尚未完成 V100 实卡验收。
 
 ```bash
 CUDA12=/usr/local/cuda-12.9

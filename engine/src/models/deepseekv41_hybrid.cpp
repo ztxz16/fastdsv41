@@ -192,13 +192,14 @@ namespace fastllm {
             };
             const uint64_t mainBytes = payload(routedWeights), draftBytes = payload(draftWeights);
             double draftFraction = draftBytes ? double(draftBytes) / (mainBytes + draftBytes) : 0;
-            if (draftPlacement == DraftPlacement::Resident && draftWeights.empty()) {
+            const bool preferResident = draftPlacement == DraftPlacement::PreferResident;
+            const bool resident = draftPlacement == DraftPlacement::Resident || preferResident;
+            if (resident && draftWeights.empty()) {
                 for (int stage = 0; stage < int(v41DsparkMoeWeights.size()); ++stage)
                     AssertInFastLLM(!UsesHostMoe(SelectSpecialWeightDevice("mtp." + std::to_string(stage) +
                         ".ffn.experts.0.gateup.weight", std::max(0, block_cnt - v41DsparkLayers + stage))),
                         "resident draft requires all host draft stages to support the native expert cache");
             }
-            const bool automaticDraft = draftPlacement == DraftPlacement::Auto;
             const auto draftType = draftBytes ? draftWeights[0][2]->dataType : DATA_AUTO_SOURCE;
             const uint64_t record = draftBytes ? draftWeights[0][2]->GetBytes() + draftWeights[0][3]->GetBytes() : 0;
             // The draft has its own cache group. A mixed GGUF trunk does
@@ -213,15 +214,22 @@ namespace fastllm {
             }
             // External block32 drafts can use the native expert cache without
             // SM120 projections. On SM7x use it only for single-GPU hybrid.
-            const int arch = automaticDraft && draftBytes && (!tp || external) ? FastllmCudaRuntimeArch() : 0;
+            const int arch = (preferResident || draftPlacement == DraftPlacement::Auto) && draftBytes &&
+                (!tp || external) ? FastllmCudaRuntimeArch() : 0;
+            // On single-GPU Volta, a fully resident draft can crowd out
+            // nearly the entire verifier cache. Keep explicit reservations.
+            const bool shareNative = preferResident && arch == 70 && !tp && !external && supported &&
+                compatible && draftType == NVFP4_BLOCK_32_E8M0 && record && record % 128 == 0 &&
+                FastllmCudaGetDeviceCount() == 1 && draftBytes > GetMoeCudaCacheDeviceBytes(0) / 2;
+            const bool automaticDraft = draftPlacement == DraftPlacement::Auto || shareNative;
             const bool sm7x = arch == 70 || arch == 75;
-            const bool legacyExternal = external && ((sm7x && !tp) || (arch >= 80 && arch < 90));
+            const bool legacyDraft = shareNative || (external && ((sm7x && !tp) || (arch >= 80 && arch < 90)));
             const bool nativeDraft = draftType == NVFP4_BLOCK_32_E8M0 &&
-                (arch == 120 || legacyExternal);
+                (arch == 120 || legacyDraft);
             // An imported block32 draft is separate from the mixed GGUF
             // target. DSpark executes on the root, so charge only that rank.
             // Leave the proportional fallback for small or incompatible maps.
-            bool fullDraft = draftPlacement == DraftPlacement::Resident && draftBytes;
+            bool fullDraft = resident && !shareNative && draftBytes;
             if (automaticDraft && external && compatible && nativeDraft && tp &&
                 tpOwners.size() > 1 && tpOwners == v41DsparkTpDevices &&
                 std::is_sorted(tpOwners.begin(), tpOwners.end())) {
@@ -272,12 +280,12 @@ namespace fastllm {
                 const uint64_t budget = GetMoeCudaCacheDeviceBytes(0);
                 // Avoid borrowing a full record just to round a fraction.
                 // Aligned block32 records have no scale or padding overhead.
-                if (legacyExternal && record && record % 128 == 0) {
+                if (legacyDraft && record && record % 128 == 0) {
                     // Keep two thirds for verification. Below the full-residency
                     // threshold, seed the hot set with up to two draft windows
                     // instead of splitting purely by total model size.
                     const uint64_t routes = uint64_t(v41DsparkBlockSize + 1) * v41DsparkTopk * draftWeights.size();
-                    const uint64_t hot = std::min(2 * routes, budget / 8 / record) * record;
+                    const uint64_t hot = std::min(2 * routes, budget / (shareNative ? 4 : 8) / record) * record;
                     // SM7x uses the fixed hybrid draft graph. Buying the
                     // entire draft at the expense of verifier hits costs more
                     // than the saved draft misses; keep its hot set instead.
