@@ -37,4 +37,9 @@ struct WorkspaceBackend {
 }
 #include <fastllm_runtime/memory/workspace.inc>
 
+size_t CudaReservationCapacity(int device) {
+    const auto owner = FindCudaReservation(device);
+    return owner ? owner->Capacity() : 0;
+}
+
 } // namespace fastllm

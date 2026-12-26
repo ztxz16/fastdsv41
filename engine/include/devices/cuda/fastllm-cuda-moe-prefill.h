@@ -16,6 +16,7 @@ namespace fastllm {
         int activationQuantBlock = 128, bool quantizeSharedExpert = false,
         bool cacheAdmission = true,
         const std::vector<std::vector<std::pair<int, float>>> *preparedTasks = nullptr);
+    void ReleaseCudaMergeMoeFromCpuReservationWorkspace(int deviceId);
 }
 
 // Canonical cache records (codes, E4M3 block scales and global multipliers).

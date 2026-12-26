@@ -4860,6 +4860,31 @@ namespace fastllm {
         return *workspace;
     }
 
+    void ReleaseCudaMergeMoeFromCpuReservationWorkspace(int deviceId) {
+        if (deviceId < 0 || !HasCudaReservation(deviceId) ||
+            FastllmCudaGraphIsCapturingFast() || FastllmCudaGraphMemoryPoolActive()) return;
+        CudaMergeMoeFromCpuWorkspace &workspace = GetCudaMergeMoeFromCpuWorkspace(deviceId);
+        std::unique_lock<std::mutex> guard(workspace.mutex, std::try_to_lock);
+        if (!guard.owns_lock()) return;
+        auto releaseIfReserved = [](Data &data) {
+            if (!data.isFake && data.cudaData && !data.cudaDataBorrowed &&
+                IsCudaReservationPointer(data.cudaData)) {
+                ReleasePrefillTemporary(data);
+            }
+        };
+        for (Data *data : {&workspace.tempInput, &workspace.tempMiddle,
+                &workspace.tempSwiglu, &workspace.tempOutput, &workspace.tempFloatMiddle,
+                &workspace.tempFloatSwiglu, &workspace.tempFloatOutput, &workspace.floatOutput})
+            releaseIfReserved(*data);
+#ifndef USE_ROCM
+        releaseIfReserved(workspace.ggufGate);
+        releaseIfReserved(workspace.ggufWorkspace);
+#endif
+#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
+        releaseIfReserved(workspace.mxfp4Scratch);
+#endif
+    }
+
     static bool IsDeepSeekV4CudaQuantizedWeight(const Data &weight) {
         return weight.dataType == DataType::FP8_E4M3 ||
                weight.dataType == DataType::FP8_E4M3_BLOCK_128 ||

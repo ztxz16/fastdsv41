@@ -5053,6 +5053,24 @@ namespace fastllm {
         boundedPrefill = decoderSwaTailLayer >= 0 && decoderSwaTailLayer < block_cnt &&
                               (inputEmbeds == nullptr || (v41AttentionRankRuntime && boundedPrefill)) &&
                               imageMask == nullptr;
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        // Resize only at a serialized request boundary, before KV growth.
+        // Large, batched, multimodal or staged prefills get the whole arena.
+        if (executionMode == ExecutionMode::Hybrid && moeExpertCacheAttempted &&
+            !weights.empty() && weights[0].size() > 2 && weights[0][2] &&
+            weights[0][2]->dataType == DATA_GGUF_FORMAT &&
+            (numSegments != 1 || inputSegments[0].startPos == 0 || (inputSegments[0].seqlen > 1 &&
+             !(inputSegments[0].spec && inputSegments[0].spec->wantAllTokens)))) {
+            const int rows = inputSegments[0].seqlen;
+            // The eager LRU only sees fixed slots. Retire elastic owners before it can refill.
+            const bool small = numSegments == 1 && maxBatch == 1 && v41AttentionDP == 1 &&
+                !inputEmbeds && !imageMask && !f.pipeline && !f.prefill &&
+                rows >= kNumasMoeGpuPrefillMinRows && rows <= 4096 && NumasMoeGpuPrefillEnabled() &&
+                !GetMoeCpuCacheBytes() && hybridMoeDevices.size() <= 1 && deviceMap.size() <= 1;
+            const size_t bytes = small ? PrefillLoanBytes(rows) * 3 + (1536ull << 20) : SIZE_MAX;
+            FastllmCudaPrepareMoeReservation(weights, bytes);
+        }
+#endif
         bool hasLongSegment = false;
         total = 0;
         for (const auto &seg : inputSegments) {

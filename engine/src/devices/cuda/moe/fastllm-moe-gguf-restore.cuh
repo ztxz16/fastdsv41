@@ -319,7 +319,9 @@ static __global__ void Records(Record layout, void *const *pointers,
         const int part = blockIdx.z;
         const int expert = experts ? experts[request] : fixedExpert;
         const int slot = slots ? slots[request] : request;
-        uint8_t *record = destination + (slotOffsets ? slotOffsets[slot] : size_t(slot) * layout.stride);
+        uint8_t *record = reinterpret_cast<uint8_t *>(
+            reinterpret_cast<uintptr_t>(destination) +
+            uintptr_t(slotOffsets ? slotOffsets[slot] : size_t(slot) * layout.stride));
         const size_t offset = part ? layout.downOffset : 0;
         const auto &w = layout.weights[part];
         auto *output = record + offset;
@@ -384,7 +386,9 @@ static __global__ void NativeRecords(Record layout, void *const *pointers, uint8
         const int expert = experts ? experts[request] : fixedExpert;
         const int slot = slots ? slots[request] : 0;
         if (expert < 0 || slot < 0) continue;
-        auto *record = destination + (slotOffsets ? slotOffsets[slot] : size_t(slot) * layout.stride);
+        auto *record = reinterpret_cast<uint8_t *>(
+            reinterpret_cast<uintptr_t>(destination) +
+            uintptr_t(slotOffsets ? slotOffsets[slot] : size_t(slot) * layout.stride));
         for (int node = 0; node < layout.shards; ++node) {
             const auto *source = promoted && expert == promotedExpert
                 ? promoted + offset + node * bytes

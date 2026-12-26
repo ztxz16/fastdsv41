@@ -6264,6 +6264,40 @@ size_t FastllmCudaReleaseIdleCachedBuffers(int device) {
     return released;
 }
 
+// Retire only idle arena allocations at the serialized prefill -> decode boundary.
+// Synchronize even buffers without a reuse event, and never move graph-owned storage.
+void FastllmCudaReleaseIdleReservationBuffers(int device) {
+    if (device != FastllmCudaGetDevice() || !fastllm::HasCudaReservation(device) ||
+        FastllmCudaGraphIsCapturingFast() || FastllmCudaGraphMemoryPoolActive()) return;
+    auto view = FastllmGetCudaMemPoolView(device);
+    std::lock_guard<std::mutex> lock(*view.lock);
+    auto idle = [](const CudaMemoryBuffer &b) {
+        return !b.busy && !b.graphPins && fastllm::IsCudaReservationPointer(b.data) &&
+               !FastllmCudaGraphPoolPointerProtectedLocked(b.data);
+    };
+    if (std::none_of(view.bigBuffers->begin(), view.bigBuffers->end(), idle) &&
+        std::none_of(view.smallBuffers->begin(), view.smallBuffers->end(), idle)) return;
+    checkCudaErrors("MoE prefill workspace readers", cudaDeviceSynchronize());
+    auto release = [&](std::vector<CudaMemoryBuffer> &blocks) {
+        blocks.erase(std::remove_if(blocks.begin(), blocks.end(), [&](CudaMemoryBuffer &b) {
+            if (!idle(b) || !FastllmCudaBufferReadyForReuseLocked(b, true)) return false;
+            FastllmCudaDestroyReuseEventLocked(b);
+            return fastllm::TryFreeCudaReservation(b.data);
+        }), blocks.end());
+    };
+    release(*view.bigBuffers);
+    release(*view.smallBuffers);
+    *view.noBusy = 0;
+    *view.minId = int(view.smallBuffers->size());
+    for (int i = 0; i < int(view.smallBuffers->size()); ++i) {
+        const auto &b = view.smallBuffers->at(i);
+        if (!b.busy && !b.graphPins) {
+            *view.noBusy += b.size;
+            *view.minId = std::min(*view.minId, i);
+        }
+    }
+}
+
 static bool FastllmCudaRetryMallocAfterReleasingIdle(
         size_t size, void **ret, int id, const char *file, int line,
         cudaError_t *failureState) {

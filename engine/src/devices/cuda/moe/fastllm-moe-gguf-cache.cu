@@ -266,9 +266,10 @@ __device__ __forceinline__ const uint8_t *ExpertWeight(
     const int slot = view.routeSlots[route];
     if (slot < 0) return nullptr;
     if (view.recordPointers) return view.recordPointers[slot] + (IsGate ? 0 : view.downOffset);
-    return view.records +
-        (view.slotOffsets ? view.slotOffsets[slot] : size_t(slot)*view.recordStride) +
-        (IsGate ? 0 : view.downOffset);
+    return reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(view.records) +
+        uintptr_t(view.slotOffsets ? view.slotOffsets[slot] : size_t(slot)*view.recordStride) +
+        (IsGate ? 0 : view.downOffset));
 }
 template<bool IsGate>
 __device__ __forceinline__ const uint8_t *ExpertWeight(
@@ -2636,7 +2637,9 @@ __global__ void Gate(const block_q8_K *input, __nv_bfloat16 *activation,
         if (threadIdx.x % 32 == 0) activation[size_t(route) * view.inter + column] = __float2bfloat16_rn(0);
         return;
     }
-    const uint8_t *record = view.records + (view.slotOffsets ? view.slotOffsets[view.routeSlots[route]] : size_t(view.routeSlots[route]) * view.recordStride);
+    const uint8_t *record = reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(view.records) +
+        uintptr_t(view.slotOffsets ? view.slotOffsets[view.routeSlots[route]] : size_t(view.routeSlots[route]) * view.recordStride));
     input += size_t((view.routeMap ? view.routeMap[route] : route) / topk) * (view.hidden / 256);
     using fastllm::cuda::dsv41_cache::BFloat;
     // NUMA preserves the cross-interleaved gate/up row pairs in R4 blocks.
@@ -2652,7 +2655,9 @@ __global__ void Gate(const block_q8_K *input, __nv_bfloat16 *activation,
 __global__ void Down(const block_q8_K *activation, float *output, FastllmCudaMoeGGUFCacheView view) {
     const int column = blockIdx.x * 4 + threadIdx.x / 32, route = blockIdx.y;
     if (column >= view.hidden || view.routeSlots[route] < 0) return;
-    const uint8_t *weight = view.records + (view.slotOffsets ? view.slotOffsets[view.routeSlots[route]] : size_t(view.routeSlots[route]) * view.recordStride) + view.downOffset;
+    const uint8_t *weight = reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(view.records) +
+        uintptr_t(view.slotOffsets ? view.slotOffsets[view.routeSlots[route]] : size_t(view.routeSlots[route]) * view.recordStride) + view.downOffset);
     const float value = Dot<false>(weight, activation + size_t(route) * (view.inter / 256), column, view.inter);
     if (threadIdx.x % 32 == 0)
         output[size_t(view.routeMap ? view.routeMap[route] : route) * view.hidden + column] = fastllm::cuda::dsv41_cache::BFloat(value);

@@ -2455,6 +2455,10 @@ struct FastllmCudaMoePrefillPlan {
     void *cache = nullptr;
     int table = -1;
 };
+void FastllmCudaReleaseIdleReservationBuffers(int device);
+void FastllmCudaPrepareMoeReservation(const std::vector<std::vector<fastllm::Data *>> &weights,
+                                     size_t prefillBytes);
+void FastllmCudaBorrowMoeReservation(const fastllm::Data *gate);
 void FastllmCudaPlanMoePrefill(fastllm::Data **weights, int experts,
     const int32_t *indices, const float *scores, int rows, int topk,
     const std::unordered_set<int> &selected, FastllmCudaMoePrefillPlan &plan);

@@ -348,6 +348,12 @@ namespace fastllm {
             int first = std::max(0, firstLayer);
             const int end = endLayer < 0 ? block_cnt : endLayer;
             while (first < end && !UsesHostMoe(SelectMoeDeviceForLayer(first))) ++first;
+            // Only one serialized, memory-backed target can use the idle arena.
+            if (first < end && streamGGUF && single && maxBatch == 1 && v41AttentionDP == 1 &&
+                firstLayer < 0 && hybridMoeDevices.size() <= 1 && !GetMoeCpuCacheBytes() &&
+                V41DeviceMapCudaDeviceCount(this->deviceMap) <= 1) {
+                FastllmCudaBorrowMoeReservation(weights[first][2]);
+            }
             if (first < end)
                 step.Begin(weights[first].data(), (int)weights[first].size(), num_experts_per_tok,
                     streamGGUF && !hybridMoeStageOwned ? &hybridMoeDevices : nullptr);
