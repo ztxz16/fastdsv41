@@ -86,10 +86,34 @@ namespace fastllm {
         for (int layer = 0; layer < block_cnt; ++layer)
             if (UsesHostMoe(SelectMoeDeviceForLayer(layer))) host.push_back(weights.at(layer));
         const int tokens = GetChunkedPrefillSize();
-        // For small TP prompts only the upload ring borrows the existing tail.
-        const bool small = dsv41::loadOptions().exchangeBudget &&
-            size_t(tokens) * embed_dim * hc_mult * 2 < (1ull << 30);
-        MountBlock32Exchange(host, small ? 0 : PrefillLoanBytes(tokens), false);
+        auto loanBytes = [&]() -> size_t {
+            const size_t fallback = PrefillLoanBytes(tokens);
+            if (!dsv41::loadOptions().exchangeBudget) return fallback;
+            const size_t hcWidth = size_t(embed_dim) * hc_mult;
+            if (!V41TpPrefillNeedsLoan(tokens, hcWidth)) return 0; // Upload ring only.
+            if (decoderSwaTailLayer <= 0 || decoderSwaTailLayer >= block_cnt ||
+                deviceMap.size() != 1 || v41DsparkTpDevices.size() != 2)
+                return fallback;
+
+            // Early mount precedes the first multicuda op; use the configured split.
+            std::map<int, int> ratios;
+            auto devices = ParseDeviceIds(deviceMap.begin()->first, "multicuda", ratios);
+            auto q = weight.weight.find("layers.0.attn.wq_b.weight");
+            if (devices != v41DsparkTpDevices || q == weight.weight.end() ||
+                q->second.dims.size() != 2 || q->second.dims[0] != num_attention_heads * head_dim_full)
+                return fallback;
+            for (int device : devices) ratios.try_emplace(device, 1);
+            auto channels = BuildMultiCudaRowSplitScheme(q->second, devices, ratios);
+            // Mount reserves the same number of slots on both ranks.
+            size_t largest = 0;
+            for (int device : devices) {
+                const size_t need = V41TpPrefillLoanBytes(tokens, hcWidth, head_dim_full, channels[device]);
+                if (!need) return fallback;
+                largest = std::max(largest, need);
+            }
+            return largest;
+        };
+        MountBlock32Exchange(host, loanBytes(), false);
         if (v41DsparkEnabled) MountBlock32Exchange(v41DsparkMoeWeights, 0, true);
 #endif
     }

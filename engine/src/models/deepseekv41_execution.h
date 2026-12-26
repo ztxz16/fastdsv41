@@ -72,6 +72,23 @@ namespace fastllm {
     void V41Assign(Data &, const Data &, const std::vector<int> &);
     void V41ReplicaToCpu(Data &, const Data &, const std::vector<int> &);
 #ifdef USE_CUDA
+    // Mount and forward must agree on when to borrow the expert cache
+    // and how much space each rank needs. Zero means an unusable shard.
+    inline constexpr bool V41TpPrefillNeedsLoan(size_t rows, size_t hcWidth) {
+        return rows * hcWidth * sizeof(uint16_t) >= (1ull << 30);
+    }
+    inline size_t V41TpPrefillLoanBytes(size_t rows, size_t hcWidth, int headDim,
+                                       const std::vector<std::pair<int, int>> &channels) {
+        if (headDim <= 0) return 0;
+        size_t local = 0;
+        for (const auto &[begin, end] : channels) {
+            if (begin < 0 || end <= begin || begin % headDim || end % headDim) return 0;
+            local += end - begin;
+        }
+        // Two BF16 HC buffers and the Q/attention pair, each aligned to 256 bytes.
+        return local ? rows * 4 * (hcWidth + local) + 4 * 256 : 0;
+    }
+
     void V41ResetMultiDevice(Data &);
     void V41SyncRootFromReplica(Data &, const std::vector<int> &);
 #endif

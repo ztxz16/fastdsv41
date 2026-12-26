@@ -5683,7 +5683,7 @@ namespace fastllm {
                 FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
                 auto &wq = weight["layers.0.attn.wq_b.weight"];
                 const int width = num_attention_heads * f.headDim;
-                const bool large = size_t(seqlen) * dim * hc_mult * 2 >= (1ull << 30);
+                const bool large = V41TpPrefillNeedsLoan(seqlen, dim * hc_mult);
                 if (devices == f.tpDevices && dsv41::loadOptions().exchangeBudget && !large &&
                     seqlen >= 2048 && weights[0][3] && weights[0][3]->dataType == NVFP4_BLOCK_32_E8M0) {
                     // One upload queue per device. Never take an exclusive
@@ -5704,15 +5704,13 @@ namespace fastllm {
                     std::map<int, std::shared_ptr<CudaWorkspace>> leases;
                     CudaDeviceScope restore;
                     for (int device : devices) {
-                        int local = 0;
+                        const size_t need = V41TpPrefillLoanBytes(
+                            seqlen, dim * hc_mult, f.headDim, channels[device]);
+                        if (!need || GetMoeCudaCacheDeviceBytes(device) <= need) break;
                         for (auto &range : heads[device]) {
-                            if (range.first % f.headDim || range.second % f.headDim) { local = -1; break; }
-                            local += range.second - range.first;
-                            range.first /= f.headDim; range.second /= f.headDim;
+                            range.first /= f.headDim;
+                            range.second /= f.headDim;
                         }
-                        if (local <= 0) break;
-                        const size_t need = size_t(seqlen) * 4 * (dim * hc_mult + local) + 1024;
-                        if (GetMoeCudaCacheDeviceBytes(device) <= need) break;
                         FastllmCudaSetDevice(device);
                         auto arena = FastllmCudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), need, devices.size());
                         if (!arena) break;
