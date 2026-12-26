@@ -176,15 +176,21 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
         return false;
 
     constexpr size_t budget = 128ull * 1024 * 1024;
-    const size_t inputBytes = size_t(rows) * columns * 2 + size_t(rows) * 4 + 256;
-    if (inputBytes >= budget)
-        return false;
-    int chunk = std::min(width, int((budget - inputBytes) / (size_t(columns) * 2 + size_t(rows) * 4 + 4)));
-    chunk = std::min(4096, chunk / 8 * 8);
-    if (chunk < 128)
-        return false;
+    // Tile M as well as N: a long prompt can exceed the entire arena before
+    // even one output column fits. Keep K intact and reuse one allocation.
+    const size_t packedRow = size_t(columns) * sizeof(half) + sizeof(int);
+    int tileRows = std::min(rows, 4096);
+    int chunk = 0;
+    for (; tileRows >= 128; tileRows /= 2) {
+        const size_t inputBytes = tileRows * packedRow + sizeof(int);
+        if (inputBytes >= budget) continue;
+        const size_t panel = (budget - inputBytes) / (packedRow + tileRows * sizeof(float));
+        chunk = std::min({4096, width, int(panel / 8 * 8)});
+        if (chunk >= 128) break;
+    }
+    if (chunk < 128) return false;
     const size_t bytes =
-        size_t(rows + chunk) * columns * 2 + size_t(rows) * chunk * 4 + size_t(rows + chunk + 1) * 4;
+        (tileRows + chunk) * packedRow + size_t(tileRows) * chunk * sizeof(float) + sizeof(int);
     void *allocation = nullptr;
     if (FastllmCudaTryMalloc(&allocation, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
         return false;
@@ -197,32 +203,32 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
         }
     } scratch{allocation, stream};
     auto *x = static_cast<half *>(allocation);
-    auto *w = x + size_t(rows) * columns;
+    auto *w = x + size_t(tileRows) * columns;
     auto *y = reinterpret_cast<float *>(w + size_t(chunk) * columns);
-    auto *xe = reinterpret_cast<int *>(y + size_t(rows) * chunk);
-    auto *we = xe + rows, *unsafe = we + chunk;
+    auto *xe = reinterpret_cast<int *>(y + size_t(tileRows) * chunk);
+    auto *we = xe + tileRows, *unsafe = we + chunk;
     FastllmCudaHybridCheck(cudaMemsetAsync(unsafe, 0, sizeof(int), stream));
-    PackHybridBf16<<<rows, 128, 0, stream>>>(input, x, xe, unsafe, columns, inputStride);
-    for (int first = 0; first < width; first += chunk) {
-        const int count = std::min(chunk, width - first);
-        PackHybridBf16<<<count, 128, 0, stream>>>(weight + size_t(first) * columns, w, we, unsafe, columns, columns);
-        int invalid = 0;
-        FastllmCudaHybridCheck(
-            cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
-        FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
-        if (invalid)
-            return false;
-        const float one = 1, zero = 0;
-        // FP32 accumulation/output; restore scale before the existing BF16
-        // boundary. Tensor-core reduction order can differ from scalar GEMM.
-        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, count, rows, columns, &one, w,
-                                         CUDA_R_16F, columns, x, CUDA_R_16F, columns, &zero, y, CUDA_R_32F,
-                                         count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (status != CUBLAS_STATUS_SUCCESS)
-            return false;
-        FinishHybridBf16<<<(size_t(rows) * count + 255) / 256, 256, 0, stream>>>(y, output + first, xe, we,
-                                                                                 rows, count, outputStride);
-        FastllmCudaHybridCheck(cudaGetLastError());
+    for (int row = 0; row < rows; row += tileRows) {
+        const int m = std::min(tileRows, rows - row);
+        PackHybridBf16<<<m, 128, 0, stream>>>(input + size_t(row) * inputStride, x, xe, unsafe, columns, inputStride);
+        for (int first = 0; first < width; first += chunk) {
+            const int count = std::min(chunk, width - first);
+            if (!row || chunk < width)
+                PackHybridBf16<<<count, 128, 0, stream>>>(weight + size_t(first) * columns, w, we, unsafe, columns, columns);
+            int invalid = 0;
+            FastllmCudaHybridCheck(cudaMemcpyAsync(&invalid, unsafe, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            FastllmCudaHybridCheck(cudaStreamSynchronize(stream));
+            // The caller recomputes the entire result, including earlier tiles.
+            if (invalid) return false;
+            const float one = 1, zero = 0;
+            const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, count, m, columns, &one, w,
+                                             CUDA_R_16F, columns, x, CUDA_R_16F, columns, &zero, y, CUDA_R_32F,
+                                             count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (status != CUBLAS_STATUS_SUCCESS) return false;
+            FinishHybridBf16<<<(size_t(m) * count + 255) / 256, 256, 0, stream>>>(
+                y, output + size_t(row) * outputStride + first, xe, we, m, count, outputStride);
+            FastllmCudaHybridCheck(cudaGetLastError());
+        }
     }
     return true;
 }

@@ -10,6 +10,7 @@ static int attempts;
 int FastllmCudaRuntimeArch() { return 75; }
 FastllmCudaTryMallocResult FastllmCudaTryMalloc(void **p, size_t n) {
     ++attempts;
+    assert(n <= (128ull << 20));
     if (denyScratch) return FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
     FastllmCudaHybridCheck(cudaMalloc(p, n));
     return FASTLLM_CUDA_TRY_MALLOC_SUCCESS;
@@ -63,6 +64,38 @@ static void run(cublasHandle_t handle, int rows, int cols, int width, bool wide,
     for (auto p : {x, w, y}) FastllmCudaFree(p);
 }
 
+// The input alone exceeds the packed arena. Check the last partial row
+// tile as well as the full tiles, and force rejection only in that tail.
+static void longPrompt(cublasHandle_t handle) {
+    constexpr int rows = 16385, cols = 4096, width = 128, in = cols + 8, out = width + 7;
+    B *x, *w, *y;
+    FastllmCudaHybridCheck(cudaMalloc(&x, size_t(rows) * in * sizeof(B)));
+    FastllmCudaHybridCheck(cudaMalloc(&w, width * cols * sizeof(B)));
+    FastllmCudaHybridCheck(cudaMalloc(&y, rows * out * sizeof(B)));
+    FastllmCudaHybridCheck(cudaMemset(x, 0, size_t(rows) * in * sizeof(B)));
+    std::vector<B> v(rows), weights(width * cols, B(0.f)), result(rows * out);
+    for (int i = 0; i < rows; ++i) v[i] = float(i % 31 + 1);
+    for (int j = 0; j < width; ++j) weights[j * cols] = float(j + 1);
+    FastllmCudaHybridCheck(cudaMemcpy2D(x, in * sizeof(B), v.data(), sizeof(B), sizeof(B), rows, cudaMemcpyHostToDevice));
+    FastllmCudaHybridCheck(cudaMemcpy(w, weights.data(), weights.size() * sizeof(B), cudaMemcpyHostToDevice));
+    for (bool unsafe : {false, true}) {
+        if (unsafe) {
+            B tail[] = {B(0x1p-46f), B(0x1p40f)};
+            FastllmCudaHybridCheck(cudaMemcpy(x + (rows - 1) * in, tail, sizeof(tail), cudaMemcpyHostToDevice));
+            v.back() = tail[0];
+        }
+        FastllmCudaHybridCheck(cudaMemset(y, 0, result.size() * sizeof(B)));
+        attempts = 0;
+        assert(FastllmCudaHybridBf16Gemm(x, w, y, rows, cols, width, out, handle, in));
+        assert(attempts == 1);
+        FastllmCudaHybridCheck(cudaMemcpy(result.data(), y, result.size() * sizeof(B), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < rows; ++i)
+            for (int j = 0; j < out; ++j)
+                assert(float(result[i * out + j]) == float(B(j < width ? float(v[i]) * (j + 1) : 0.f)));
+    }
+    for (auto p : {x, w, y}) FastllmCudaFree(p);
+}
+
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
@@ -73,6 +106,7 @@ int main() {
     run(handle, 128, 128, 128, false, false);   // lossless packing
     run(handle, 128, 128, 128, true, false);    // unsafe exponent range
     run(handle, 128, 128, 128, false, true);    // capture and replay
+    longPrompt(handle);
     denyScratch = true;
     run(handle, 128, 128, 128, false, false);
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
