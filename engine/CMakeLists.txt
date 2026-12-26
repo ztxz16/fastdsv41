@@ -245,15 +245,20 @@ set(blackwell "--generate-code=arch=compute_120f,code=[compute_120f,sm_120f]")
 set(ARCH "${blackwell}")
 # Keep the tuned Blackwell images. Optional SASS for older cards is built
 # from their own virtual architecture, not from the SM120 PTX.
-set(DSV41_EXTRA_CUDA_ARCHITECTURES "" CACHE STRING "Additional CUDA targets for hybrid inference (75;80;86;89)")
+set(DSV41_EXTRA_CUDA_ARCHITECTURES "" CACHE STRING "Additional CUDA targets for hybrid inference (70;75;80;86;89)")
 set(hybrid_archs ${DSV41_EXTRA_CUDA_ARCHITECTURES})
 list(REMOVE_DUPLICATES hybrid_archs)
 foreach(sm IN LISTS hybrid_archs)
-    if(NOT sm MATCHES "^(75|80|86|89)$")
+    if(NOT sm MATCHES "^(70|75|80|86|89)$")
         message(FATAL_ERROR "Unsupported DSV41_EXTRA_CUDA_ARCHITECTURES entry: ${sm}")
     endif()
     list(APPEND ARCH "--generate-code=arch=compute_${sm},code=sm_${sm}")
 endforeach()
+# nvcc 12.9 + GCC 13 ICEs in std::optional<ProjectionArena> in C++20 mode.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
+    set_property(SOURCE src/devices/cuda/linear/fastllm-native-lowbit-prefill.cu
+                 APPEND PROPERTY COMPILE_OPTIONS "--std=c++17")
+endif()
 # Opt in only on high-core-count builders. Do not reduce optimization
 # levels or drop CUDA backends to meet the incremental-build budget.
 option(DSV41_PARALLEL_NVCC "Split heavy SM120 compiles across additional CPU threads" OFF)

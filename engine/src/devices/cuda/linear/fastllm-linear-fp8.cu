@@ -6838,7 +6838,7 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
     }
 
 #ifndef USE_ROCM
-    if (block32 && m % 32 == 0 && FastllmCudaRuntimeArch() == 75) {
+    if (block32 && m % 32 == 0 && FastllmCudaHybridNeedsFp16()) {
         Mxfp4HalfPrefill(cudaInput, static_cast<const uint8_t *>(weight.cudaData), cudaOutput, n, m, k);
         if (cudaBiasData) FastllmCudaBiasKernel<<<n, 256>>>(cudaOutput, cudaBiasData, k);
         FastllmCudaFinishInput(input, cudaInput);

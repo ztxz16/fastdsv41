@@ -11,6 +11,7 @@
   "primary": 120,
   "library": "engine/libdsv41_engine.so",
   "targets": {
+    "70": "gguf",
     "75": "gguf",
     "80": "gguf",
     "86": "gguf",

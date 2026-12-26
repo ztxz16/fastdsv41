@@ -11,12 +11,23 @@ struct V41Sm75QuantizedAttention {
     int ringMode, ringRowBytes, compressedMode, compressedRowBytes;
 };
 
-template<bool MultiToken>
+template<bool MultiToken, bool Batched = false>
 __global__ void V41Sm75QuantizedAttentionGather(V41Sm75QuantizedAttention p,
-                                              float *rows, int32_t *valid) {
+                                              float *rows, int32_t *valid,
+                                              const V41AttentionDescriptor *items = nullptr) {
     const int token = MultiToken ? blockIdx.z : 0;
     const int count = p.windowCount + p.topWidth;
-    const int windowCount = MultiToken ? min(p.window, p.start + token + 1) : p.windowCount;
+    int offset = token;
+    if constexpr (Batched) {
+        // A graph can contain several independent chunks. Each descriptor
+        // addresses its own index row, but chunkKV points at its first key.
+        const auto &d = items[token];
+        offset = d.chunkOffset;
+        p = {d.chunkKV, d.ringKV, d.compressedKV, d.ringKV8, d.compressedKV8,
+             d.indices, p.window, d.startPos - offset, d.cap, p.windowCount,
+             d.indices ? d.topWidth : 0, d.ringMode, d.ringRowBytes, d.cmpMode, d.cmpRowBytes};
+    }
+    const int windowCount = MultiToken ? min(p.window, p.start + offset + 1) : p.windowCount;
     rows += size_t(token) * count * 512;
     valid += size_t(token) * count;
     const int c = blockIdx.x;
@@ -24,7 +35,7 @@ __global__ void V41Sm75QuantizedAttentionGather(V41Sm75QuantizedAttention p,
     const uint8_t *packed = nullptr;
     int mode = 0;
     if (c < windowCount) {
-        const int position = p.start + token - windowCount + 1 + c;
+        const int position = p.start + offset - windowCount + 1 + c;
         // Earlier rows from this verification chunk remain unquantized and
         // are visible only up to this token, even across a ring-buffer wrap.
         if (position >= p.start) row = p.chunk + size_t(position - p.start) * 512;
@@ -32,8 +43,8 @@ __global__ void V41Sm75QuantizedAttentionGather(V41Sm75QuantizedAttention p,
             packed = p.packedRing + size_t(position % p.window) * p.ringRowBytes;
             mode = p.ringMode;
         } else row = p.ring + size_t(position % p.window) * 512;
-    } else if (c >= p.windowCount) {
-        const int index = p.indices[size_t(token) * p.topWidth + c - p.windowCount];
+    } else if (c >= p.windowCount && c - p.windowCount < p.topWidth) {
+        const int index = p.indices[size_t(Batched ? 0 : token) * p.topWidth + c - p.windowCount];
         if (index >= 0 && index < p.capacity) {
             if (p.packedCompressed) {
                 packed = p.packedCompressed + size_t(index) * p.compressedRowBytes;

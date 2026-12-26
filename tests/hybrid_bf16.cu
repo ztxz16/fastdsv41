@@ -3,11 +3,12 @@
 #include <cassert>
 #include <vector>
 
-// Exercise the Turing dispatch even on a newer GPU. Never rely on the
+// Exercise Volta and Turing dispatch even on a newer GPU. Never rely on the
 // installed cuBLAS accepting native BF16 on that GPU.
 static bool denyScratch;
 static int attempts;
-int FastllmCudaRuntimeArch() { return 75; }
+static int arch;
+int FastllmCudaRuntimeArch() { return arch; }
 FastllmCudaTryMallocResult FastllmCudaTryMalloc(void **p, size_t n) {
     ++attempts;
     assert(n <= (128ull << 20));
@@ -48,7 +49,8 @@ static void run(cublasHandle_t handle, int rows, int cols, int width, bool wide,
         FastllmCudaHybridCheck(cudaGraphExecDestroy(exec));
         FastllmCudaHybridCheck(cudaGraphDestroy(graph));
     }
-    assert(attempts == (capture || rows < 128 ? 0 : 1));
+    const bool packed = rows >= (arch == 70 ? 32 : 128) && cols >= 128 && width >= 128;
+    assert(attempts == (!capture && packed ? 1 : 0));
     FastllmCudaHybridCheck(cudaMemcpy(c.data(), y, c.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < out; ++j) {
@@ -102,12 +104,18 @@ int main() {
     cublasHandle_t handle;
     assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
     assert(cublasSetStream(handle, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
-    run(handle, 67, 17, 69, false, false);      // strided tails
-    run(handle, 128, 128, 128, false, false);   // lossless packing
-    run(handle, 128, 128, 128, true, false);    // unsafe exponent range
-    run(handle, 128, 128, 128, false, true);    // capture and replay
-    longPrompt(handle);
-    denyScratch = true;
-    run(handle, 128, 128, 128, false, false);
+    for (int target : {70, 75}) {
+        arch = target;
+        denyScratch = false;
+        run(handle, 67, 17, 69, false, false);      // strided tails
+        run(handle, 128, 128, 128, false, false);   // lossless packing
+        run(handle, 128, 128, 128, true, false);    // unsafe exponent range
+        run(handle, 128, 128, 128, false, true);    // capture and replay
+        run(handle, 65, 128, 128, false, false);   // short expert panel
+        run(handle, 65, 128, 128, true, false);
+        longPrompt(handle);
+        denyScratch = true;
+        run(handle, 128, 128, 128, false, false);
+    }
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
 }

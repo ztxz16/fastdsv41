@@ -4998,6 +4998,7 @@ namespace {
     }
 
     bool V41IsSm75() { return V41IsSm<7, 5>(); }
+    bool V41IsSm7x() { return FastllmCudaHybridNeedsFp16(); }
     template <auto Kernel, bool Optional = false, typename... Args>
     bool V41LaunchDependent(dim3 grid, dim3 block, size_t shared, Args... args) {
 #if CUDART_VERSION >= 12000
@@ -7072,7 +7073,7 @@ extern "C" bool FastllmCudaDeepSeekV41IndexerScore(const fastllm::Data &q, const
     }
     if (FastllmCudaGetThreadError()) return false;
 
-    if (!legacyIndexer && V41IsSm75() && seqlen <= 8 && heads == 32) {
+    if (!legacyIndexer && V41IsSm7x() && seqlen <= 8 && heads == 32) {
         const dim3 grid((m+7)/8, bsz*seqlen);
 #define V41_SMALL_INDEX(Q,K) V41IndexerScoreSmallBatch<Q,K><<<grid,256,0,cudaStreamPerThread>>>( \
             static_cast<const Q *>(q.cudaData), static_cast<const float *>(weights.cudaData), \
@@ -7581,7 +7582,7 @@ extern "C" bool FastllmCudaDeepSeekV41HybridSparseAttention(const fastllm::Data 
         !V41OnCuda(chunkKV) || chunkKV.multiDeviceData || chunkKV.dataType != DataType::BFLOAT16 ||
         chunkKV.dims != std::vector<int>({1, 1, 512}) || windowSize <= 0 || startPos < 0 ||
         FastllmCudaGraphIsCapturingFast() || V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") ||
-        V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN") || !V41IsSm75()) return false;
+        V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN") || !V41IsSm7x()) return false;
     if (startPos > 0 && (!ringKV || !V41OnCuda(*ringKV) || ringKV->multiDeviceData ||
         ringKV->dataType != DataType::BFLOAT16 || ringKV->dims != std::vector<int>({1, windowSize, 512})))
         return false;
@@ -7772,7 +7773,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
             hasCmp ? compressedKV : nullptr, hasCmp ? cmpIdx : nullptr, attnSink,
             windowSize, startPos, softmaxScale, ringMode, cmpMode, output)) return true;
     if (FastllmCudaGetThreadError()) return false;
-    // Packed KV on SM75: unpack candidates once and reuse each QK dot across
+    // Packed KV on SM7x: unpack candidates once and reuse each QK dot across
     // all output dimensions. Optional scratch follows the current stream / graph.
     if (bsz == 1 && seqlen >= 1 && seqlen <= 8 && q.dataType == DataType::BFLOAT16 &&
         (ringFp8 || cmpFp8) && windowSize >= 0 && startPos >= 0 &&
@@ -7780,7 +7781,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
         chunkKV.dims[0] == 1 && chunkKV.dims[1] == seqlen && chunkKV.dims[2] == dim &&
         (!hasRing || ringKV->dims[0] == 1) &&
         (!hasCmp || (compressedKV->dims[0] == 1 && cmpIdx->dims[0] == 1 && cmpIdx->dims[1] == seqlen)) &&
-        attnSink.Count(0) >= heads && !legacyAttention && V41IsSm75()) {
+        attnSink.Count(0) >= heads && !legacyAttention && V41IsSm7x()) {
         const int windowCount = int(std::min<int64_t>(windowSize, int64_t(startPos) + seqlen));
         const int64_t candidates = int64_t(windowCount) + topWidth;
         if (candidates >= 32 && candidates <= 4096 && heads <= 128) {
@@ -7869,7 +7870,7 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
         hasCmp && !cmpFp8 && topWidth >= 32 && topWidth <= 4096 &&
         cmpIdx->dims[0] == bsz && cmpIdx->dims[1] == seqlen &&
         compressedKV->dims[0] == bsz && attnSink.Count(0) >= heads &&
-        q.dataType == DataType::BFLOAT16 && V41IsSm75()) {
+        q.dataType == DataType::BFLOAT16 && V41IsSm7x()) {
         void *allocation = nullptr;
         const auto status = FastllmCudaTryMalloc(&allocation, (size_t)seqlen * heads * topWidth * sizeof(float));
         if (status == FASTLLM_CUDA_TRY_MALLOC_ERROR) return false;
@@ -8064,8 +8065,8 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     if (FastllmCudaGetThreadError()) return false;
 
     if (q.dataType == DataType::BFLOAT16) {
-        const bool sm75 = V41IsSm75();
-        const bool smallDecode = bsz == 1 && seqlen == 1 && sm75;
+        const bool sm7x = V41IsSm7x();
+        const bool smallDecode = bsz == 1 && seqlen == 1 && sm7x;
         if (FastllmCudaGetThreadError()) return false;
         auto launchScalar = [&](auto headTag, auto padTag, auto valueTag, auto registerTag) {
             constexpr int headGroup = decltype(headTag)::value;
@@ -8081,14 +8082,14 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
                 (const float*)attnSink.cudaData, seqlen, heads, dim, windowSize, cap, topWidth, startPos,
                 softmaxScale, (__nv_bfloat16*)output.cudaData, ringMode, ringRowBytes, cmpMode, cmpRowBytes);
         };
-        // SM75 decode: 8 heads x 8 value slices distributes 64 heads over
+        // SM7x decode: 8 heads x 8 value slices distributes 64 heads over
         // 64 CTAs. Each slice retains the full QK dot and online-softmax order;
         // only independent output dimensions are partitioned (no reduction).
         if (smallDecode) launchScalar(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{}, std::false_type{});
-        // SM75 multi-token fallback keeps the same heads, QK reduction and online softmax.
+        // SM7x multi-token fallback keeps the same heads, QK reduction and online softmax.
         // Padding separates the eight lanes' shared-memory banks without
         // splitting values or repeating QK. Keep the legacy path for comparison.
-        else if (sm75 && seqlen > 1 && !legacyAttention) {
+        else if (sm7x && seqlen > 1 && !legacyAttention) {
             // Packed Q trades extra shared loads/bit shifts for occupancy.
             // Small batches cannot amortize that work; retain their old path.
             if (seqlen >= 128)
@@ -8643,8 +8644,9 @@ struct V41FullDecodePlan {
     void *flashInfer = nullptr;
 #endif
 #ifdef FASTLLM_V41_FP16_ATTENTION
-    std::shared_ptr<void> fp16Workspace;
-    size_t fp16WorkspaceBytes = 0;
+    std::shared_ptr<void> attentionWorkspace;
+    size_t attentionWorkspaceBytes = 0;
+    bool tiledScalar = false;
 #endif
 #ifdef FASTLLM_ENABLE_DSV41_FLASHMLA
     std::shared_ptr<FastllmV41MlaWorkspace> mla;
@@ -9425,12 +9427,22 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
              cudaEventCreateWithFlags(&p->copied, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) { cudaGetLastError(); return nullptr; }
 #ifdef FASTLLM_V41_FP16_ATTENTION
+    const int keys = c.window + (c.ratio ? c.topK : 0);
     if (V41IsSm75() && FastllmV41FlashInferEnabled() && v41_fp16_attention::Ready()) {
-        p->fp16WorkspaceBytes = v41_fp16_attention::Bytes(c.batch, c.heads, c.window + (c.ratio ? c.topK : 0));
+        p->attentionWorkspaceBytes = v41_fp16_attention::Bytes(c.batch, c.heads, keys);
+    } else if (p->scalarAttention && V41IsSm<7, 0>() && c.batch <= 8 && c.heads <= 128 &&
+               keys >= 32 && keys <= 4096 && !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") &&
+               !V41EnvOn("FASTLLM_DSV41_LEGACY_ATTN")) {
+        // Reuse the eager FP32 QK / online PV kernels. Share scratch across
+        // sequential layers just like the FP16 backend; OOM keeps scalar replay.
+        p->tiledScalar = true;
+        p->attentionWorkspaceBytes = size_t(c.batch) * keys * ((512 + c.heads) * sizeof(float) + sizeof(int32_t));
+    }
+    if (p->attentionWorkspaceBytes) {
         void *storage = nullptr;
-        if (cudaMalloc(&storage, p->fp16WorkspaceBytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        if (!optionalScratch(&storage, p->attentionWorkspaceBytes)) return nullptr;
         const int device = p->device;
-        p->fp16Workspace.reset(storage, [device](void *ptr) {
+        p->attentionWorkspace.reset(storage, [device](void *ptr) {
             int old = 0; cudaGetDevice(&old); cudaSetDevice(device); cudaFree(ptr); cudaSetDevice(old);
         });
     }
@@ -9534,9 +9546,9 @@ bool FastllmCudaV41ShareAttentionWorkspace(void *handle, void *source) {
         p->mla = q->mla;
 #endif
 #ifdef FASTLLM_V41_FP16_ATTENTION
-    if (p && q && p->device == q->device && p->fp16Workspace && q->fp16Workspace &&
-        p->fp16WorkspaceBytes <= q->fp16WorkspaceBytes) {
-        p->fp16Workspace = q->fp16Workspace;
+    if (p && q && p->device == q->device && p->attentionWorkspace && q->attentionWorkspace &&
+        p->attentionWorkspaceBytes <= q->attentionWorkspaceBytes) {
+        p->attentionWorkspace = q->attentionWorkspace;
         return true;
     }
 #endif
@@ -10288,7 +10300,7 @@ static bool V41PublishAndIndex(V41FullDecodePlan *p, bool allIndices, bool publi
             } else
 #endif
             if (p->scalarIndex) {
-                if (V41IsSm75() && c.batch <= 8 && c.indexHeads == 32) {
+                if (V41IsSm7x() && c.batch <= 8 && c.indexHeads == 32) {
                     V41IndexerScoreSmallBatch<__nv_bfloat16, __nv_bfloat16, true><<<
                         dim3((c.maxKeys + 7) / 8, rows), 256, 0, cudaStreamPerThread>>>(
                         nullptr, nullptr, nullptr, 1, 0, nullptr, nullptr, 0, 0, index);
@@ -10404,14 +10416,34 @@ static bool V41RunAttention(V41FullDecodePlan *p, bool allIndices) {
     const auto &c = p->config; const auto &b = p->buffers;
     const int *fallbackRows = nullptr;
 #ifdef FASTLLM_V41_FP16_ATTENTION
-    if (p->fp16Workspace) {
+    if (p->attentionWorkspace && !p->tiledScalar) {
         const int keys = c.window + (c.ratio ? c.topK : 0);
-        if (!v41_fp16_attention::Run(p->attention, p->fp16Workspace.get(), c.batch, c.heads,
+        if (!v41_fp16_attention::Run(p->attention, p->attentionWorkspace.get(), c.batch, c.heads,
                 keys, c.window, c.softmaxScale, static_cast<const float *>(b.sink))) return false;
-        fallbackRows = v41_fp16_attention::Bind(p->fp16Workspace.get(), c.batch, c.heads, keys).fallback;
+        fallbackRows = v41_fp16_attention::Bind(p->attentionWorkspace.get(), c.batch, c.heads, keys).fallback;
     }
 #endif
     auto scalarAttention = [&] {
+#ifdef FASTLLM_V41_FP16_ATTENTION
+        if (p->tiledScalar && p->attentionWorkspace) {
+            const int keys = c.window + (c.ratio ? c.topK : 0);
+            const size_t count = size_t(c.batch) * keys;
+            auto *rows = static_cast<float *>(p->attentionWorkspace.get());
+            auto *scores = rows + count * 512;
+            auto *valid = reinterpret_cast<int32_t *>(scores + count * c.heads);
+            V41Sm75QuantizedAttention params{};
+            params.window = params.windowCount = c.window;
+            params.topWidth = keys - c.window;
+            V41Sm75QuantizedAttentionGather<true, true><<<dim3(keys, 1, c.batch), 128, 0, cudaStreamPerThread>>>(
+                params, rows, valid, p->attention);
+            V41Sm75QuantizedAttentionScores<true, 4, 16><<<dim3((keys + 15) / 16, (c.heads + 3) / 4, c.batch),
+                128, 0, cudaStreamPerThread>>>(static_cast<const __nv_bfloat16 *>(b.q), rows, valid, keys, c.heads, scores);
+            V41Sm75QuantizedAttentionValues<true><<<dim3(c.heads, 8, c.batch), 64, 0, cudaStreamPerThread>>>(
+                rows, valid, scores, static_cast<const float *>(b.sink), keys, c.heads,
+                c.softmaxScale, static_cast<__nv_bfloat16 *>(b.output));
+            return V41CheckLaunch("FullDecodeTiledScalarAttention");
+        }
+#endif
         auto launch = [&](auto headTag, auto padTag, auto splitTag) {
             constexpr int heads = decltype(headTag)::value, splits = decltype(splitTag)::value;
             V41SparseAttentionKernel<__nv_bfloat16, heads, decltype(padTag)::value, splits, false, true><<<
@@ -10420,9 +10452,9 @@ static bool V41RunAttention(V41FullDecodePlan *p, bool allIndices) {
                 static_cast<const float *>(b.sink), 1, c.heads, 512, c.window, 0, 0, 0,
                 c.softmaxScale, nullptr, 0, 0, 0, 0, p->attention, fallbackRows);
         };
-        if (V41IsSm75() && c.batch == 1)
+        if (V41IsSm7x() && c.batch == 1)
             launch(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 8>{});
-        else if (V41IsSm75())
+        else if (V41IsSm7x())
             launch(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::true_type{}, std::integral_constant<int, 1>{});
         else
             launch(std::integral_constant<int, kAttnHeadsPerBlock>{}, std::false_type{}, std::integral_constant<int, 1>{});

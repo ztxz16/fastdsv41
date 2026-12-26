@@ -212,9 +212,10 @@ namespace fastllm {
                         compatible = table[i] && table[i]->dataType == draftType;
             }
             // External block32 drafts can use the native expert cache without
-            // SM120 projections. On Turing use it only for single-GPU hybrid.
+            // SM120 projections. On SM7x use it only for single-GPU hybrid.
             const int arch = automaticDraft && draftBytes && (!tp || external) ? FastllmCudaRuntimeArch() : 0;
-            const bool legacyExternal = external && ((arch == 75 && !tp) || (arch >= 80 && arch < 90));
+            const bool sm7x = arch == 70 || arch == 75;
+            const bool legacyExternal = external && ((sm7x && !tp) || (arch >= 80 && arch < 90));
             const bool nativeDraft = draftType == NVFP4_BLOCK_32_E8M0 &&
                 (arch == 120 || legacyExternal);
             // An imported block32 draft is separate from the mixed GGUF
@@ -277,10 +278,10 @@ namespace fastllm {
                     // instead of splitting purely by total model size.
                     const uint64_t routes = uint64_t(v41DsparkBlockSize + 1) * v41DsparkTopk * draftWeights.size();
                     const uint64_t hot = std::min(2 * routes, budget / 8 / record) * record;
-                    // Turing uses the fixed hybrid draft graph. Buying the
+                    // SM7x uses the fixed hybrid draft graph. Buying the
                     // entire draft at the expense of verifier hits costs more
                     // than the saved draft misses; keep its hot set instead.
-                    const uint64_t reserve = arch != 75 && draftBytes <= budget / 3 ? draftBytes :
+                    const uint64_t reserve = !sm7x && draftBytes <= budget / 3 ? draftBytes :
                         std::min(draftBytes, std::max(uint64_t(budget * draftFraction), hot));
                     if (budget && reserve) {
                         draftBudgets[0] = reserve;

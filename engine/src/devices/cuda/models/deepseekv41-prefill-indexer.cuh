@@ -1,7 +1,7 @@
 #pragma once
 
 // Included inside the V4.1 kernel namespace. Decode/verify keep their existing
-// dispatch; long SM75 prefill reuses unpacked keys and parallelizes the heads.
+// dispatch; long SM7x prefill reuses unpacked keys and parallelizes the heads.
 template<class T>
 __global__ void V41IndexerUnpackKeys(const T *keys, const uint8_t *packed,
                                     float *output, int mode, int rowBytes) {
@@ -59,7 +59,7 @@ static bool V41TryIndexerPrefill(const Data &query, const Data &weights,
         query.dims[1] < 128 || query.dims[2] != 32 || keys.dims[0] != 1 ||
         weights.Count(0) != size_t(query.dims[1]) * 32 || ratio <= 0 || startPos < 0 ||
         int64_t(startPos) + query.dims[1] > std::numeric_limits<int>::max() ||
-        FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturing()) return false;
+        !FastllmCudaHybridNeedsFp16() || FastllmCudaGraphIsCapturing()) return false;
     const int rows = query.dims[1], candidates = keys.dims[1];
     constexpr size_t budget = 32ull * 1024 * 1024;
     const size_t keyBytes = size_t(candidates) * 128 * sizeof(float);

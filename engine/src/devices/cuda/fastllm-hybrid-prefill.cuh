@@ -3,6 +3,13 @@
 #include <cuda_bf16.h>
 #include <stdexcept>
 
+// Volta and Turing have FP16 tensor cores but no BF16 GEMM. This
+// predicate does not imply support for Turing-specific MMA instructions.
+inline bool FastllmCudaHybridNeedsFp16() {
+    const int arch = FastllmCudaRuntimeArch();
+    return arch == 70 || arch == 75;
+}
+
 inline void FastllmCudaHybridCheck(cudaError_t status) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("Hybrid prefill CUDA: ") + cudaGetErrorString(status));

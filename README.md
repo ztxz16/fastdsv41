@@ -28,6 +28,16 @@ build/fastdsv41 --help
 
 默认只构建 SM120。要额外编译旧卡单卡 GGUF 混推路径，可在上面的 CMake 命令中加 `'-DDSV41_EXTRA_CUDA_ARCHITECTURES=75;80;86;89'`，也可只选一项（如 `-DDSV41_EXTRA_CUDA_ARCHITECTURES=86`）。通用 CUDA 单元为所选架构生成原生机器码，Blackwell 专用算子仍只为 SM120 编译。旧卡的 GGUF 路径尚未完成对应硬件验收。
 
+V100（SM70）单卡混推为实验路径，需要 **CUDA 12.9** 和匹配的 NCCL。CUDA 13 不再生成 SM70 机器码；请使用独立构建目录。Volta 走带范围检查的 FP16 和通用计算路径，不启用 Turing 专用 MMA。尚未完成 V100 实卡验收。
+
+```bash
+CUDA12=/usr/local/cuda-12.9
+cmake -S . -B build-v100 -G Ninja -DCMAKE_CUDA_COMPILER="$CUDA12/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$CUDA12" -DDSV41_EXTRA_CUDA_ARCHITECTURES=70
+ninja -C build-v100 fastdsv41 hybrid_bf16_test
+ctest --test-dir build-v100 -R '^hybrid_bf16$' --output-on-failure
+```
+
 只构建主机模块可传入 `-DDSV41_CUDA=OFF`，此选项不提供纯 CPU 推理服务。
 
 在 Windows 的 C++17 开发环境下，以下命令只构建分配、专家打包、路由与多线程调度测试，不依赖 CUDA、NCCL 或 NUMA 库：

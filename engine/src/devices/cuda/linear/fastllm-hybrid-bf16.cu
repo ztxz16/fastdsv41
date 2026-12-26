@@ -114,7 +114,7 @@ __global__ void FinishHybridBf16(const float *input, __nv_bfloat16 *output, cons
             __float2bfloat16_rn(ldexpf(input[i], -inputExponents[i / width] - weightExponents[i % width]));
     }
 }
-// Turing has no native BF16 tensor cores. A full-range fallback must also
+// Volta and Turing have no native BF16 tensor cores. A full-range fallback must also
 // work in capture, on strided output slices and when the FP16 packing
 // check fails after some panels have already been written.
 __global__ void Bf16FloatGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight,
@@ -163,7 +163,10 @@ __global__ void Bf16FloatGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *w
 bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv_bfloat16 *output,
                    int rows, int columns, int width, int outputStride, int inputStride,
                    cublasHandle_t handle, cudaStream_t stream) {
-    if (rows < 128 || columns < 128 || width < 128 || columns % 8 || width % 8 || inputStride % 8 ||
+    // On Volta grouped INT8 MMA is unavailable. Even short expert panels
+    // benefit from exact packing; keep tiny decode rows on the scalar path.
+    const int minRows = rows < 128 && FastllmCudaRuntimeArch() == 70 ? 32 : 128;
+    if (rows < minRows || columns < 128 || width < 128 || columns % 8 || width % 8 || inputStride % 8 ||
         (reinterpret_cast<uintptr_t>(input) % alignof(uint4)) ||
         (reinterpret_cast<uintptr_t>(weight) % alignof(uint4)))
         return false;
@@ -181,7 +184,7 @@ bool TryPackedGemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, __nv
     const size_t packedRow = size_t(columns) * sizeof(half) + sizeof(int);
     int tileRows = std::min(rows, 4096);
     int chunk = 0;
-    for (; tileRows >= 128; tileRows /= 2) {
+    for (; tileRows >= minRows; tileRows /= 2) {
         const size_t inputBytes = tileRows * packedRow + sizeof(int);
         if (inputBytes >= budget) continue;
         const size_t panel = (budget - inputBytes) / (packedRow + tileRows * sizeof(float));
@@ -246,12 +249,12 @@ bool FastllmCudaHybridBf16Gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *
                                int inputStride) {
     const auto handle = static_cast<cublasHandle_t>(rawHandle);
     if (!inputStride) inputStride = columns;
-    if (FastllmCudaRuntimeArch() != 75 || !input || !weight || !output || !handle ||
+    if (!FastllmCudaHybridNeedsFp16() || !input || !weight || !output || !handle ||
         rows <= 0 || columns <= 0 || width <= 0 || outputStride < width || inputStride < columns)
         return false;
     cudaStream_t stream;
     if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("SM75 BF16 GEMM: invalid cuBLAS stream");
+        throw std::runtime_error("Hybrid BF16 GEMM: invalid cuBLAS stream");
     if (!TryPackedGemm(input, weight, output, rows, columns, width, outputStride, inputStride, handle, stream)) {
         dim3 grid((width + 63) / 64, std::min(65535, (rows + 63) / 64));
         Bf16FloatGemm<<<grid, dim3(16, 16), 0, stream>>>(
@@ -265,7 +268,7 @@ bool FastllmCudaHybridHcPost(const fastllm::Data &input, const fastllm::Data &re
                              const float *comb, fastllm::Data &output, int tokens, int hcMult, int dim) {
     if (!hybridPrefill || tokens < 1024 || hcMult != 4 || dim <= 0 || input.dataType != fastllm::BFLOAT16 ||
         residual.dataType != fastllm::BFLOAT16 || output.dataType != fastllm::BFLOAT16 ||
-        FastllmCudaRuntimeArch() != 75)
+        !FastllmCudaHybridNeedsFp16())
         return false;
     HybridHcPostBounded<<<(size_t(tokens) * 4 * dim + 255) / 256, 256, 0, cudaStreamPerThread>>>(
         static_cast<const __nv_bfloat16 *>(input.cudaData),
