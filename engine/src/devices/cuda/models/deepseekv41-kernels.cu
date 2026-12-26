@@ -5862,6 +5862,54 @@ extern "C" bool FastllmCudaV41QKVNormQuant(const Data &q, const Data &kv,
     return V41CheckLaunch("QKVNormQuant");
 }
 
+extern "C" bool FastllmCudaV41QKVNorm(const Data &q, const Data &kv,
+        const Data &qWeight, const Data &kvWeight, float eps, Data &qNorm, Data &kvNorm) {
+    const int device = FastllmCudaGetDevice();
+    auto local = [device](const Data &d) {
+        return V41OnCuda(d) && !d.multiDeviceData && d.dataDeviceIds.size() == 1 &&
+               d.dataDeviceIds[0] == device;
+    };
+    if (!local(q) || !local(kv) || !local(qWeight) || !local(kvWeight) ||
+        q.dataType != DataType::BFLOAT16 || kv.dataType != DataType::BFLOAT16 ||
+        qWeight.dataType != DataType::FLOAT32 || kvWeight.dataType != DataType::FLOAT32 ||
+        q.dims.empty() || kv.dims.size() != q.dims.size()) return false;
+    const int qdim = q.dims.back(), kdim = kv.dims.back();
+    if (qdim < 512 || qdim >= 4096 || qdim % 32 || kdim < 512 || kdim >= 4096 || kdim % 32 ||
+        qWeight.Count(0) != (uint64_t)qdim || kvWeight.Count(0) != (uint64_t)kdim ||
+        reinterpret_cast<uintptr_t>(q.cudaData) % 4 || reinterpret_cast<uintptr_t>(kv.cudaData) % 4) return false;
+    auto kdims = q.dims;
+    kdims.back() = kdim;
+    const auto tokens = q.Count(0) / qdim;
+    if (tokens < 1 || tokens > uint64_t(std::numeric_limits<int>::max() / 2) ||
+        kdims != kv.dims || !std::isfinite(eps) || eps < 0) return false;
+    if (&qNorm == &kvNorm || &q == &qNorm || &q == &kvNorm || &kv == &qNorm) return false;
+    auto overlaps = [](const void *a, size_t na, const void *b, size_t nb) {
+        const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+        return a && b && (x <= y ? y - x < na : x - y < nb);
+    };
+    const size_t qbytes = q.GetBytes(), kbytes = kv.GetBytes();
+    for (Data *out : {&qNorm, &kvNorm}) {
+        if (!out->cudaData) continue;
+        if (reinterpret_cast<uintptr_t>(out->cudaData) % 4) return false;
+        const size_t bytes = out == &kvNorm ? kbytes : qbytes;
+        for (const Data *source : {&q, &kv, &qWeight, &kvWeight}) {
+            if (out == &kvNorm && source == &kv && out->cudaData == kv.cudaData) continue;
+            if (overlaps(out->cudaData, bytes, source->cudaData, source->GetBytes())) return false;
+        }
+    }
+    if (overlaps(qNorm.cudaData, qbytes, kvNorm.cudaData, kbytes)) return false;
+    if (!V41PrepareOutput(qNorm, DataType::BFLOAT16, q.dims) ||
+        !V41PrepareOutput(kvNorm, DataType::BFLOAT16, kv.dims)) return false;
+#define V41_QKV_NORM_ONLY(C) V41QKVNormQuantKernel<C, false><<<tokens * 2, 512>>>((const __nv_bfloat16 *)q.cudaData, \
+        (const __nv_bfloat16 *)kv.cudaData, (const float *)qWeight.cudaData, (const float *)kvWeight.cudaData, \
+        (__nv_bfloat16 *)qNorm.cudaData, nullptr, (__nv_bfloat16 *)kvNorm.cudaData, \
+        qdim, kdim, qdim, kdim, eps)
+    if (qdim <= 2048 && kdim <= 2048) V41_QKV_NORM_ONLY(2);
+    else V41_QKV_NORM_ONLY(0);
+#undef V41_QKV_NORM_ONLY
+    return V41CheckLaunch("QKVNorm");
+}
+
 static bool V41RouterSelectImpl(const Data &input, Data &weight,
         Data &bias, float temperature, float routeScale, Data &logits,
         Data &indices, Data &scores, int topk, bool ownerDecode, const FastllmDsv41InputPacket *packet = nullptr) {
@@ -8548,7 +8596,7 @@ namespace {
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_DECODE
 // One CTA merges a (request row, attention head) and emits O-A's rounded
 // block-scaled BF16 input. Chunk boundaries come from each request descriptor.
-template<bool Short>
+template<bool Short, bool Verifying = true>
 __global__ void V41VerifyMergeRotaryOutput(FastllmV41FullDecodeBuffers b, FastllmV41FlashInferPartials history,
         const FastllmV41FullDecodeRequest *requests, V41RopeTable rope, float scale,
         int heads, int rows, int begin) {
@@ -8556,7 +8604,7 @@ __global__ void V41VerifyMergeRotaryOutput(FastllmV41FullDecodeBuffers b, Fastll
     uint2 packed = fastllm_v41_verify::MergeValues<Short>(static_cast<const __nv_bfloat16 *>(b.q),
         static_cast<const __nv_bfloat16 *>(b.kv), static_cast<const __nv_bfloat16 *>(history.values),
         history.lse, static_cast<const float *>(b.sink), scale, heads, history.heads,
-        history.splits, rows, requests, begin);
+        history.splits, rows, Verifying ? requests : nullptr, begin);
     if constexpr (Short) {
         if (threadIdx.x >= 128) return;
     }
@@ -8603,7 +8651,7 @@ struct V41FullDecodePlan {
     bool directMlaOutput = false;
 #endif
     bool packVerify = false, prepareHistory = false, prepareIndex = false;
-    bool directRing = false, earlyHistory = false, shortPages = false;
+    bool directRing = false, earlyHistory = false, shortPages = false, fusedDecodeOutput = false;
     bool scalarAttention = false, scalarIndex = false;
     bool indexPairs = false, indexPairNarrow = false;
     bool qkPrefetch = false, wideTopKMerge = false, indexPrefetch = false;
@@ -8770,7 +8818,7 @@ __device__ __forceinline__ void V41VerifyGatherRow(const FastllmV41FullDecodeCon
         V41RopeTable rope, int row);
 
 template<bool NativeQuery = false, bool NormalizeKey = false, bool PackVerify = false, bool Compress = false,
-         bool History = false, bool Index = false>
+         bool History = false, bool Index = false, bool SkipQuery = false>
 __global__ void V41FullDecodePrepareKernel(
         FastllmV41FullDecodeConfig c, FastllmV41FullDecodeBuffers b,
         const FastllmV41FullDecodeRequest *requests, V41DecodeTransformDescriptor *transforms,
@@ -8780,15 +8828,22 @@ __global__ void V41FullDecodePrepareKernel(
         __nv_bfloat16 *mlaQuery, float *mlaAngles, uint8_t *mlaRing, V41DecodeKeyNorm keyNorm,
         void *decoded, int32_t *indices, int32_t *lengths, uint8_t *packedIndex) {
     const int token = rowOffset + blockIdx.y;
+    const int kvBlock = SkipQuery ? 0 : c.heads;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
     if constexpr (History) {
-        if (blockIdx.x > c.heads) {
-            const int task = (blockIdx.x - c.heads - 1) * blockDim.x + threadIdx.x;
+        if (blockIdx.x > kvBlock) {
+            const int task = (blockIdx.x - kvBlock - 1) * blockDim.x + threadIdx.x;
             const int stride = (128 + c.topK) * 64;
-            if (task < stride)
-                fastllm_v41_gather::GatherAttentionKVTask<true>(token * stride + task, requests,
-                    static_cast<const int32_t *>(b.topk), static_cast<__nv_bfloat16 *>(decoded),
-                    indices, c.topK, c.batch, c.ratio, lengths);
+            if (task < stride) {
+                if (c.verifying)
+                    fastllm_v41_gather::GatherAttentionKVTask<true>(token * stride + task, requests,
+                        static_cast<const int32_t *>(b.topk), static_cast<__nv_bfloat16 *>(decoded),
+                        indices, c.topK, c.batch, c.ratio, lengths);
+                else
+                    fastllm_v41_gather::GatherAttentionKVTask<false>(token * stride + task, requests,
+                        static_cast<const int32_t *>(b.topk), static_cast<__nv_bfloat16 *>(decoded),
+                        indices, c.topK, c.batch, c.ratio, lengths);
+            }
             return;
         }
     }
@@ -8796,13 +8851,13 @@ __global__ void V41FullDecodePrepareKernel(
     if constexpr (Compress) {
         // Raw compressor inputs do not depend on the query, window pack or
         // descriptors. Give each token one independent CTA in this launch.
-        if (blockIdx.x == c.heads + 1)
+        if (blockIdx.x == kvBlock + 1)
             return V41VerifyGatherRow<true, Index>(c, b, requests, rope, token);
     }
     if constexpr (Index) {
         // The projection and the preceding layer's candidate mask are ready.
         // Do not read descriptors written by other CTAs in this launch.
-        const int tile = int(blockIdx.x) - c.heads - 1 - int(Compress);
+        const int tile = int(blockIdx.x) - kvBlock - 1 - int(Compress);
         if (tile >= 0) {
             const int head = tile * 4 + threadIdx.x / 128;
             const auto r = requests[token];
@@ -8817,7 +8872,7 @@ __global__ void V41FullDecodePrepareKernel(
                 }
             } else {
                 const int length = r.chunkLength > 0 ? r.chunkLength : c.batch;
-                const int end = requests[r.chunkBegin].position + length;
+                const int end = c.verifying ? requests[r.chunkBegin].position + length : r.position + 1;
                 const int visible = min(end, r.position + 1) / c.ratio;
                 const int maxBlocks = (c.maxKeys + c.blockSize - 1) / c.blockSize;
                 const size_t base = size_t(token) * maxBlocks;
@@ -8843,6 +8898,9 @@ __global__ void V41FullDecodePrepareKernel(
         V41FullDecodeSetupRow(token, c, b, requests, transforms, index, attention,
                              indexScores, blockScores, attentionScores, tiles,
                              candidateBlocks, candidateCounts);
+    if constexpr (SkipQuery) {
+        if (metadata) __syncthreads();
+    }
     if constexpr (NativeQuery) {
         if (metadata && threadIdx.x < 32) {
             const float angle = float(requests[token].position) * rope.invFreq[threadIdx.x];
@@ -8857,7 +8915,10 @@ __global__ void V41FullDecodePrepareKernel(
             keyNorm.eps, nullptr, nullptr, 0, false, token);
         __syncthreads(); // Rotate the normalized BF16 pairs produced by this CTA.
     }
-    const bool kv = NativeQuery || blockIdx.x == c.heads;
+    const bool kv = NativeQuery || blockIdx.x == kvBlock;
+    if constexpr (SkipQuery) {
+        if (!kv) return;
+    }
     auto *input = kv ? static_cast<__nv_bfloat16 *>(b.kv) + (size_t)token * 512 :
         static_cast<__nv_bfloat16 *>(b.q) + ((size_t)token * c.heads + blockIdx.x) * 512;
     if (mlaQuery && !kv) {
@@ -8902,6 +8963,18 @@ __global__ void V41FullDecodePrepareKernel(
     if (kv && c.verifying && !c.ringMode)
         static_cast<__nv_bfloat16 *>(b.savedKV)[(size_t)token * 512 + threadIdx.x] = input[threadIdx.x];
 }
+
+    // Query-only rotary transform for graph branch parallel to KV/index/history.
+    // Reads only b.q, requests[token].position, and rope; never touches descriptors.
+    __global__ void V41FullDecodePrepareQueryKernel(
+            FastllmV41FullDecodeConfig c, FastllmV41FullDecodeBuffers b,
+            const FastllmV41FullDecodeRequest *requests, V41RopeTable rope, int rowOffset) {
+        const int token = rowOffset + blockIdx.y;
+        auto *input = static_cast<__nv_bfloat16 *>(b.q) + ((size_t)token * c.heads + blockIdx.x) * 512;
+        const V41DecodeTransformDescriptor item{
+            input, nullptr, 1, 512, requests[token].position, 0, 0, 32};
+        V41DecodeTransformRow(item, 0, threadIdx.x, rope, c.ropeDim, c.window);
+    }
 
 // Select a subset of the transform descriptors without uploading or reallocating.
 // The arithmetic is shared with the ordinary decode transform kernel below.
@@ -9262,6 +9335,7 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
         return true;
     };
     const bool smallVerifyBatch = c.verifying && c.batch <= 64;
+    const bool smallSm120Decode = !c.verifying && c.batch <= 8;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
     // Packed keys and Q already lie on the same group-32 E2M1 grid.
     // Score visible tiles, skipping unselected blocks on wide sparse rows.
@@ -9270,7 +9344,8 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
     const bool denseIndex = c.maxKeys <= v41_tile_topk::MaxShards * v41_tile_topk::Tile &&
         (!c.useCandidates || (int64_t(c.maxKeys) * 4 <= int64_t(c.candidateTopK) * c.blockSize * 5 &&
                              c.topK == v41_tile_topk::Width));
-    if (smallVerifyBatch && (c.batch > 8 || c.indexMode == 2) && c.indexSource && c.indexKeysFp4Rounded &&
+    if ((smallVerifyBatch || (smallSm120Decode && packedIndex)) && (c.batch > 8 || c.indexMode == 2) &&
+        c.indexSource && c.indexKeysFp4Rounded &&
         (c.indexMode == 0 || c.indexMode == 2) &&
         c.indexHeads == 32 && c.maxKeys >= 6144 && V41IsSm<12, 0>() && (packedIndex || denseIndex) &&
         (!c.writeCandidates || (p->fuseIndexBlocks && (!c.indexMode || c.blockSize <= 16)))) {
@@ -9296,7 +9371,7 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
         alloc(&p->indexScores, (size_t)c.batch * c.maxKeys) && alloc(&p->blockScores, (size_t)c.batch * blocks);
     // The live prefix selects the algorithm per row. Wide plans need
     // both tile lists and radix scratch in the same capture-owned allocation.
-    if (c.indexSource && smallVerifyBatch && c.topK == v41_tile_topk::Width &&
+    if (c.indexSource && (smallVerifyBatch || smallSm120Decode) && c.topK == v41_tile_topk::Width &&
         c.maxKeys >= 6144 && V41IsSm<12, 0>()) {
         using namespace v41_tile_topk;
         const bool wide = c.maxKeys > MaxShards * Tile;
@@ -9363,6 +9438,14 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_DECODE
     if (FastllmV41FlashInferEnabled())
         p->flashInfer = FastllmV41FlashInferCreate(c);
+    p->directRing = p->flashInfer && !c.verifying && c.window == 128 && c.ringMode == 1 &&
+        (V41IsSm<10, 3>() || V41IsSm<12, 0>()) && !V41EnvOn("FASTLLM_DSV41_DISABLE_FUSED_RING");
+    // Single-token non-verify SM120 decode shares the exact MergeVerify + inverse RoPE
+    // + FP8 round-trip boundary and strictly reads preceding 127 ring slots (never pos % 128).
+    p->fusedDecodeOutput = p->flashInfer && !c.verifying && c.batch == 1 && c.ringMode &&
+        c.ropeDim == 64 && p->directRing && V41IsSm<12, 0>() &&
+        !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") && !V41LegacyRotary() &&
+        V41MmaKernelReady<V41VerifyMergeRotaryOutput<false, false>, 128>();
     // The non-native KV CTA owns the entire row regardless of head
     // sharding. Check both ends of the wide SM120 path before capture;
     // otherwise retain separate window packing, merge and output transform.
@@ -9378,22 +9461,26 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
     // of a shared mask. A packed scorer receives Q directly from prepare.
     // The extra CTAs own index heads, not attention heads. TP shards
     // retain the entire index projection even with fewer local Q heads.
-    p->prepareIndex = packedSm120 && c.heads > 0 && c.indexSource && c.indexMode == 2 &&
+    p->prepareIndex = (packedSm120 || p->fusedDecodeOutput) && c.heads > 0 && c.indexSource && c.indexMode == 2 &&
         c.indexHeads <= 128 && c.batch <= 8 &&
         (c.kvSource ? b.indexNorm &&
-            V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, true, false, true>, 512>() &&
+            (c.verifying
+                ? V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, true, false, true>, 512>()
+                : V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, false, false, false, true>, 512>()) &&
             V41MmaKernelReady<V41PublishIndexK, 128>() :
-            V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, false, false, true>, 512>());
+            (c.verifying
+                ? V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, false, false, true>, 512>()
+                : V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, false, false, false, true>, 512>()));
     // Only reuse layers have stable history and selection at the start of prepare.
     // The ring is not published until verification commits its accepted prefix.
-    p->prepareHistory = packedSm120 && !c.kvSource && !c.indexSource &&
+    p->prepareHistory = (packedSm120 || p->fusedDecodeOutput) && !c.kvSource && !c.indexSource &&
         FastllmV41FlashInferGatherTarget(p->flashInfer).decoded &&
-        V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, false, true>, 512>();
+        (c.verifying
+            ? V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, true, false, true>, 512>()
+            : V41MmaKernelReady<V41FullDecodePrepareKernel<false, false, false, false, true>, 512>());
 #endif
     p->packVerify = packedSm120 || (p->flashInfer && c.verifying && c.ropeDim == 64 &&
         c.batch <= 32 && c.heads == 64 && V41IsSm<10,3>());
-    p->directRing = p->flashInfer && !c.verifying && c.window == 128 && c.ringMode == 1 &&
-        V41IsSm<10,3>() && !V41EnvOn("FASTLLM_DSV41_DISABLE_FUSED_RING");
 #endif
 #ifdef FASTLLM_ENABLE_DSV41_FLASHMLA
     if (p->directRing && V41EnvOn("FASTLLM_DSV41_FLASHMLA")) {
@@ -9890,16 +9977,29 @@ __global__ void V41PackExactAttention(const V41DecodeTransformDescriptor *transf
 
 bool FastllmCudaV41CanPublishSource(const void *handle) {
     const auto *p = static_cast<const V41FullDecodePlan *>(handle);
-    return p && (p->shortPages || (p->packVerify && p->config.cmpMode == 3)) &&
+    return p && (p->shortPages || ((p->packVerify || p->fusedDecodeOutput) && p->config.cmpMode == 3)) &&
         p->config.kvSource && p->config.indexSource && p->buffers.indexNorm &&
         p->config.indexMode == 2 && (p->config.ratio == 1 || p->config.ratio == 2) &&
         !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH") &&
         FastllmV41HcEnabledAtRows("FASTLLM_DSV41_SOURCE_PUBLISH", p->config.batch, p->prepareIndex);
 }
+bool FastllmCudaV41CanSplitAttentionQuery(const void *handle) {
+    const auto *p = static_cast<const V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+#ifdef FASTLLM_ENABLE_DSV41_FLASHMLA
+    if (p->mla && !p->mla->outputOnly) return false;
+#endif
+#if defined(FASTLLM_ENABLE_DSV41_FLASHINFER_DECODE) && defined(FASTLLM_ENABLE_MXFP8_LINEAR_SM103)
+    if (FastllmV41FlashInferVerifyAngles(p->flashInfer)) return false;
+#endif
+    return p->config.heads > 0 && p->config.batch > 0 && p->config.ropeDim == 64 &&
+        !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH");
+}
 static bool V41PreparesIndex(const V41FullDecodePlan &p, bool publish) {
     return p.prepareIndex && (!p.config.kvSource || publish);
 }
 
+template<bool SkipQuery = false>
 static bool V41PrepareDecode(void *handle, bool allIndices, bool publish) {
     auto *p = static_cast<V41FullDecodePlan *>(handle);
     if (!p || FastllmCudaGetDevice() != p->device) return false;
@@ -9922,6 +10022,9 @@ static bool V41PrepareDecode(void *handle, bool allIndices, bool publish) {
         angles = verifyAngles;
     }
 #endif
+    if constexpr (SkipQuery) {
+        if (nativeQuery) return false;
+    }
     void *decoded = nullptr;
     int32_t *indices = nullptr, *lengths = nullptr;
     int gatherBlocks = 0;
@@ -9936,24 +10039,51 @@ static bool V41PrepareDecode(void *handle, bool allIndices, bool publish) {
 #endif
     const bool index = !allIndices && V41PreparesIndex(*p, publish);
     const int indexTiles = index ? (c.indexHeads + 3) / 4 + int(p->candidateBlocks && !b.reuseCandidates) : 0;
-    const bool compress = c.kvSource && (index || (!publish && !nativeQuery && p->packVerify && V41IsSm<12, 0>()));
+    const bool compress = c.kvSource && c.verifying && p->packVerify && (index || (!publish && !nativeQuery && V41IsSm<12, 0>()));
     V41FullDecodeRowTiles(c.batch, p->gridY, [&](int begin, int rows) {
-        auto prepare = nativeQuery ? V41FullDecodePrepareKernel<true> : V41FullDecodePrepareKernel<false>;
-        if (p->packVerify) prepare = nativeQuery ? V41FullDecodePrepareKernel<true, false, true> :
-                                                     V41FullDecodePrepareKernel<false, false, true>;
-        if (compress) prepare = V41FullDecodePrepareKernel<false, false, true, true>;
+        if constexpr (SkipQuery) {
+            auto prepare = V41FullDecodePrepareKernel<false, false, false, false, false, false, true>;
+            if (p->packVerify) prepare = V41FullDecodePrepareKernel<false, false, true, false, false, false, true>;
+            if (compress) prepare = V41FullDecodePrepareKernel<false, false, true, true, false, false, true>;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
-        if (p->prepareHistory) prepare = V41FullDecodePrepareKernel<false, false, true, false, true>;
-        if (index) prepare = compress ? V41FullDecodePrepareKernel<false, false, true, true, false, true> :
-                                       V41FullDecodePrepareKernel<false, false, true, false, false, true>;
+            if (p->prepareHistory) prepare = p->packVerify
+                ? V41FullDecodePrepareKernel<false, false, true, false, true, false, true>
+                : V41FullDecodePrepareKernel<false, false, false, false, true, false, true>;
+            if (index) prepare = compress
+                ? V41FullDecodePrepareKernel<false, false, true, true, false, true, true>
+                : (p->packVerify
+                    ? V41FullDecodePrepareKernel<false, false, true, false, false, true, true>
+                    : V41FullDecodePrepareKernel<false, false, false, false, false, true, true>);
 #endif
-        const bool nativeVerify = nativeQuery && p->packVerify;
-        const int columns = nativeVerify ? 2 : (nativeQuery ? 1 : c.heads + 1 + int(compress) + gatherBlocks + indexTiles);
-        prepare<<<dim3(columns, rows), nativeVerify ? 256 : 512, 0, cudaStreamPerThread>>>(
-            c, b, p->requests, p->transforms, p->index, p->attention,
-            p->indexScores, p->blockScores, p->attentionScores, p->tiles, p->rope,
-            p->candidateBlocks, p->candidateCounts, begin, p->directRing, packedQuery, angles, mlaRing,
-            V41DecodeKeyNorm{}, decoded, indices, lengths, p->fp4IndexQueries);
+            const int columns = 1 + int(compress) + gatherBlocks + indexTiles;
+            prepare<<<dim3(columns, rows), 512, 0, cudaStreamPerThread>>>(
+                c, b, p->requests, p->transforms, p->index, p->attention,
+                p->indexScores, p->blockScores, p->attentionScores, p->tiles, p->rope,
+                p->candidateBlocks, p->candidateCounts, begin, p->directRing, packedQuery, angles, mlaRing,
+                V41DecodeKeyNorm{}, decoded, indices, lengths, p->fp4IndexQueries);
+        } else {
+            auto prepare = nativeQuery ? V41FullDecodePrepareKernel<true> : V41FullDecodePrepareKernel<false>;
+            if (p->packVerify) prepare = nativeQuery ? V41FullDecodePrepareKernel<true, false, true> :
+                                                         V41FullDecodePrepareKernel<false, false, true>;
+            if (compress) prepare = V41FullDecodePrepareKernel<false, false, true, true>;
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+            if (p->prepareHistory) prepare = p->packVerify
+                ? V41FullDecodePrepareKernel<false, false, true, false, true>
+                : V41FullDecodePrepareKernel<false, false, false, false, true>;
+            if (index) prepare = compress
+                ? V41FullDecodePrepareKernel<false, false, true, true, false, true>
+                : (p->packVerify
+                    ? V41FullDecodePrepareKernel<false, false, true, false, false, true>
+                    : V41FullDecodePrepareKernel<false, false, false, false, false, true>);
+#endif
+            const bool nativeVerify = nativeQuery && p->packVerify;
+            const int columns = nativeVerify ? 2 : (nativeQuery ? 1 : c.heads + 1 + int(compress) + gatherBlocks + indexTiles);
+            prepare<<<dim3(columns, rows), nativeVerify ? 256 : 512, 0, cudaStreamPerThread>>>(
+                c, b, p->requests, p->transforms, p->index, p->attention,
+                p->indexScores, p->blockScores, p->attentionScores, p->tiles, p->rope,
+                p->candidateBlocks, p->candidateCounts, begin, p->directRing, packedQuery, angles, mlaRing,
+                V41DecodeKeyNorm{}, decoded, indices, lengths, p->fp4IndexQueries);
+        }
     });
     if (c.ringMode && !p->directRing && !p->packVerify)
         V41FullVerifyPackWindow<<<c.batch, kKvQuantThreads, 0, cudaStreamPerThread>>>(c, b);
@@ -9979,12 +10109,25 @@ static bool V41PrepareDecode(void *handle, bool allIndices, bool publish) {
     return V41CheckLaunch("FullDecodePrepare");
 }
 
-bool FastllmCudaV41PrepareFullDecode(void *handle) { return V41PrepareDecode(handle, false, false); }
+bool FastllmCudaV41PrepareFullDecode(void *handle) { return V41PrepareDecode<false>(handle, false, false); }
 bool FastllmCudaV41PrepareSource(void *handle, bool allIndices) {
-    return FastllmCudaV41CanPublishSource(handle) && V41PrepareDecode(handle, allIndices, true);
+    return FastllmCudaV41CanPublishSource(handle) && V41PrepareDecode<false>(handle, allIndices, true);
 }
 bool FastllmCudaV41PrepareAllIndices(void *handle, bool publishSource) {
-    return (!publishSource || FastllmCudaV41CanPublishSource(handle)) && V41PrepareDecode(handle, true, publishSource);
+    return (!publishSource || FastllmCudaV41CanPublishSource(handle)) && V41PrepareDecode<false>(handle, true, publishSource);
+}
+bool FastllmCudaV41PrepareKvAndIndex(void *handle, bool allIndices, bool publish) {
+    return (!publish || FastllmCudaV41CanPublishSource(handle)) && V41PrepareDecode<true>(handle, allIndices, publish);
+}
+bool FastllmCudaV41PrepareQueryOnly(void *handle) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+    const auto &c = p->config; const auto &b = p->buffers;
+    V41FullDecodeRowTiles(c.batch, p->gridY, [&](int begin, int rows) {
+        V41FullDecodePrepareQueryKernel<<<dim3(c.heads, rows), 512, 0, cudaStreamPerThread>>>(
+            c, b, p->requests, p->rope, begin);
+    });
+    return V41CheckLaunch("FullDecodePrepareQuery");
 }
 
 // cuBLAS and other projection implementations can leave several capture
@@ -10096,9 +10239,7 @@ __global__ void V41VerifyAllIndices(int *indices, const FastllmV41FullDecodeRequ
         indices[size_t(row) * width + i] = i < visible ? i : -1;
 }
 
-static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false) {
-    auto *p = static_cast<V41FullDecodePlan *>(handle);
-    if (!p || FastllmCudaGetDevice() != p->device) return false;
+static bool V41PublishAndIndex(V41FullDecodePlan *p, bool allIndices, bool publish) {
     const auto &c = p->config; const auto &b = p->buffers;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
     const bool fusedPages = p->fp4IndexQueries && c.indexHeads == 32 && c.kvSource &&
@@ -10256,6 +10397,11 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
             }
         });
     }
+    return V41CheckLaunch("FullDecodePublishAndIndex");
+}
+
+static bool V41RunAttention(V41FullDecodePlan *p, bool allIndices) {
+    const auto &c = p->config; const auto &b = p->buffers;
     const int *fallbackRows = nullptr;
 #ifdef FASTLLM_V41_FP16_ATTENTION
     if (p->fp16Workspace) {
@@ -10290,9 +10436,10 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
 #ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_DECODE
     // Wide SM120 uses the original 128-thread merge order. Its output
     // epilogue consumes the rounded BF16 values, not FP32 accumulators.
-    if (p->flashInfer && c.verifying && c.ropeDim == 64 &&
-        (V41IsSm<10, 3>() || ((c.heads <= 16 || p->packVerify) && V41IsSm<12, 0>()))) {
-        if (FastllmV41FlashInferVerifyAngles(p->flashInfer)) {
+    if (p->flashInfer && c.ropeDim == 64 &&
+        ((c.verifying && (V41IsSm<10, 3>() || ((c.heads <= 16 || p->packVerify) && V41IsSm<12, 0>()))) ||
+         p->fusedDecodeOutput)) {
+        if (c.verifying && FastllmV41FlashInferVerifyAngles(p->flashInfer)) {
             bool packed = false;
 #ifdef FASTLLM_ENABLE_DSV41_FLASHMLA
             packed = p->directMlaOutput;
@@ -10303,8 +10450,10 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
         if (FastllmV41FlashInferRun(p->flashInfer, b, p->requests, cudaStreamPerThread, &history,
                                     p->prepareHistory) != cudaSuccess)
             return false;
-        const bool small = c.batch <= 32 && c.heads <= 16 && V41IsSm<12, 0>();
-        const auto merge = small ? V41VerifyMergeRotaryOutput<true> : V41VerifyMergeRotaryOutput<false>;
+        const bool small = c.verifying && c.batch <= 32 && c.heads <= 16 && V41IsSm<12, 0>();
+        const auto merge = small ? V41VerifyMergeRotaryOutput<true, true>
+            : (c.verifying ? V41VerifyMergeRotaryOutput<false, true>
+                           : V41VerifyMergeRotaryOutput<false, false>);
         V41FullDecodeRowTiles(c.batch, p->gridY, [&](int begin, int rows) {
             merge<<<dim3(c.heads, rows), small ? 256 : 128, 0, cudaStreamPerThread>>>(
                 b, history, p->requests, p->rope, c.softmaxScale, c.heads, c.batch, begin);
@@ -10343,6 +10492,24 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
     if (!c.verifying && c.ringMode && !p->directRing)
         V41FullDecodeStorePackedRing<<<c.batch, 256, 0, cudaStreamPerThread>>>(c, b, p->requests);
     return V41CheckLaunch("FullDecodeFinish");
+}
+
+static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+    return V41PublishAndIndex(p, allIndices, publish) && V41RunAttention(p, allIndices);
+}
+
+bool FastllmCudaV41PublishAndIndex(void *handle, bool allIndices, bool publish) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device || (publish && !FastllmCudaV41CanPublishSource(p))) return false;
+    return V41PublishAndIndex(p, allIndices, publish);
+}
+
+bool FastllmCudaV41RunAttentionOnly(void *handle, bool allIndices) {
+    auto *p = static_cast<V41FullDecodePlan *>(handle);
+    if (!p || FastllmCudaGetDevice() != p->device) return false;
+    return V41RunAttention(p, allIndices);
 }
 
 

@@ -1732,11 +1732,6 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 });
             } else {
             attentionInputChild = children[0].size();
-            for (size_t rank = 0; rank < children.size(); ++rank) {
-                attentionSchedule.AppendAttentionInput(children[rank], g->splitAttentionChildren,
-                    state->segments[l * 4].graphs[rank], mixScratch(rank), batch,
-                    l > firstLayer && engram == g->engrams.end(), capturesDraftInput(l));
-            }
             auto &layer = *g->layers[l];
             // Every layer receives the same per-query positions. Only share
             // lists with matching compression ratios; a new mask invalidates
@@ -1751,6 +1746,293 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 auto &norm = weight[prefix + ".attn.compressor.norm.weight"];
                 if (g->tensorParallel) PrepareMultiCudaReplicatedData(norm, g->devices, true);
                 else norm.ToDevice(DataDevice::CUDA, g->devices);
+            }
+            // Single-GPU full decode/verify graphs can overlap independent
+            // KV/compressor/indexer/TopK/history work with Q_B + Q_RoPE inside
+            // a parallel CUDA graph region, while keeping Child A compatible
+            // with FastllmCudaV41ComposeHcGraph on batch==1.
+            const bool splitAttentionQuery = !attentionOnly && !pipeline && !g->tensorParallel &&
+                g->devices.size() == 1 && !V41ReferenceMathEnabled() &&
+                ws.hiddenStates.dataType == DataType::BFLOAT16 &&
+                ws.hiddenStates.dataDevice == DataDevice::CUDA &&
+                ws.q.cudaData && ws.kv.cudaData && ws.attnOut.cudaData &&
+                ws.attnPre.cudaData && ws.attnPost.cudaData && ws.attnComb.cudaData &&
+                (!layer.config.kvSource || (ws.rawKVAll.cudaData &&
+                    (layer.config.ratio <= 1 || ws.rawScoreAll.cudaData))) &&
+                (!layer.config.indexSource || (ws.qIdxAll.cudaData && ws.idxWeightsAll.cudaData));
+            if (splitAttentionQuery) {
+                const int device = g->devices.front();
+                FastllmCudaSetDevice(device);
+                const auto &attention = attentionLayout[l];
+                const int ratio = attention.ratio;
+                const bool needIndexer = ratio > 0 && attention.computesIndex;
+                const bool weightOnlyQkv =
+                    CudaV41UsesWeightOnlyInput(weight[prefix + ".attn.wq_a.weight"], batch) &&
+                    CudaV41UsesWeightOnlyInput(weight[prefix + ".attn.wkv.weight"], batch);
+                const bool weightOnlyQuery =
+                    CudaV41UsesWeightOnlyInput(weight[prefix + ".attn.wq_b.weight"], batch) &&
+                    (!needIndexer || !quantizedLinearNames.count(prefix + ".attn.indexer.wq_b.weight") ||
+                     CudaV41UsesWeightOnlyInput(weight[prefix + ".attn.indexer.wq_b.weight"], batch));
+                Data *attnQuant = !weightOnlyQkv &&
+                    quantizedLinearNames.count(prefix + ".attn.wq_a.weight") &&
+                    quantizedLinearNames.count(prefix + ".attn.wkv.weight") ? &ws.attnInputQuantized : nullptr;
+                Data *qQuant = !weightOnlyQuery && needIndexer &&
+                    quantizedLinearNames.count(prefix + ".attn.wq_b.weight") &&
+                    quantizedLinearNames.count(prefix + ".attn.indexer.wq_b.weight") ? &ws.qNormQuantized : nullptr;
+                auto linearGraph = [&](Data &input, const std::string &name, Data &output,
+                                       Data *scratch = nullptr, bool inputQuantized = false) {
+                    if (!scratch && !inputQuantized && name.find(".attn.") != std::string::npos &&
+                        CudaV41UsesWeightOnlyInput(input, weight[name], 0))
+                        inputQuantized = true;
+                    LinearWithActivationQuant(input, name, output, false,
+                        scratch != nullptr ? scratch : &ws.quantizedActivations[name],
+                        inputQuantized, &ws.reductionBuffers[name], scratch != nullptr, true);
+                };
+                void *const expectedAttnPre = ws.attnPre.cudaData;
+                void *const expectedAttnPost = ws.attnPost.cudaData;
+                void *const expectedAttnComb = ws.attnComb.cudaData;
+                bool qkvPrepared = false;
+                const bool hasEarlyAttnInputWork = (ratio > 0 && attention.writesKV) || needIndexer;
+                auto runAttnInputKvIndexProjections = [&] {
+                    if (ratio > 0 && attention.writesKV) {
+                        const std::string cpre = prefix + ".attn.compressor";
+                        bool projected = false;
+                        if (batch > 1 && state->compressorWeights) {
+                            projected = TryCudaV41CompressorProjection(ws.attnInput, weight[cpre + ".wkv.weight"],
+                                ratio > 1 ? &weight[cpre + ".wgate.weight"] : nullptr,
+                                (*state->compressorWeights)[l], ws.rawKVAll, ws.rawScoreAll,
+                                ws.reductionBuffers[cpre + ".projection"]);
+                        }
+                        if (!projected) {
+                            Data &xFloat = ws.attnInputFloat;
+                            ToDataType(ws.attnInput, xFloat, DataType::FLOAT32);
+                            linearGraph(xFloat, cpre + ".wkv.weight", ws.rawKVAll);
+                            ToDataType(ws.rawKVAll, DataType::FLOAT32);
+                            if (ratio > 1) {
+                                linearGraph(xFloat, cpre + ".wgate.weight", ws.rawScoreAll);
+                                ToDataType(ws.rawScoreAll, DataType::FLOAT32);
+                            }
+                        }
+                    }
+                    if (needIndexer) {
+                        const std::string ipre = prefix + ".attn.indexer";
+                        const std::string indexWeight = ipre + ".weights_proj.weight";
+                        const float indexScale = (1.0f / std::sqrt((float)index_head_dim)) *
+                                                 (1.0f / std::sqrt((float)index_n_heads));
+                        if (quantizedLinearNames.count(indexWeight) ||
+                            !TryCudaV41IndexWeights(ws.attnInput, weight[indexWeight], indexScale,
+                                                    ws.idxWeightsAll, ws.idxWeights)) {
+                            linearGraph(ws.attnInput, indexWeight, ws.idxWeights);
+                            ToDataType(ws.idxWeights, DataType::FLOAT32);
+                            Mul(ws.idxWeights, indexScale, ws.idxWeightsAll);
+                        }
+                    }
+                };
+                auto runQNormIndexProjection = [&] {
+                    if (needIndexer) {
+                        const std::string ipre = prefix + ".attn.indexer";
+                        linearGraph(qQuant ? *qQuant : ws.qNorm, ipre + ".wq_b.weight", ws.qIdxAll,
+                                    nullptr, qQuant != nullptr);
+                        ws.qIdxAll.Reshape({1, batch, index_n_heads, index_head_dim});
+                    }
+                };
+                struct ParallelMarkersGuard {
+                    bool prev;
+                    explicit ParallelMarkersGuard(bool enable)
+                        : prev(FastllmCudaGraphSetParallelMarkersEnabled(enable)) {}
+                    ~ParallelMarkersGuard() { FastllmCudaGraphSetParallelMarkersEnabled(prev); }
+                } markersGuard(true);
+                Data &qNormWeight = weight[prefix + ".attn.q_norm.weight"];
+                Data &kvNormWeight = weight[prefix + ".attn.kv_norm.weight"];
+                qNormWeight.ToDevice(DataDevice::CUDA, {device}, true);
+                kvNormWeight.ToDevice(DataDevice::CUDA, {device}, true);
+                capture([&] {
+                    Data &preMixIn = l == 0 ? ws.preMix : ws.ffnPre;
+                    const bool attentionInputQuantized = V41HcMixPreNorm(
+                        ws.hiddenStates, preMixIn, weight[prefix + ".hc_attn_fn"],
+                        weight[prefix + ".hc_attn_scale"], weight[prefix + ".hc_attn_base"],
+                        weight[prefix + ".attn_norm.weight"], hc_mult, hc_sinkhorn_iters, hc_eps,
+                        rms_norm_eps, ws.attnPre, ws.attnPost, ws.attnComb, ws.x, ws.attnInput,
+                        attnQuant, true);
+                    auto runQkvBody = [&] {
+                        bool sharedProjections = false;
+                        qkvPrepared = false;
+                        if (!quantizedLinearNames.count(prefix + ".attn.wq_a.weight") &&
+                            !quantizedLinearNames.count(prefix + ".attn.wkv.weight")) {
+                            std::vector<Data *> projections{&weight[prefix + ".attn.wq_a.weight"],
+                                                            &weight[prefix + ".attn.wkv.weight"]};
+                            std::vector<Data *> outputs{&ws.qr, &ws.kv};
+                            std::vector<DataType> types{ws.attnInput.dataType, ws.attnInput.dataType};
+                            sharedProjections = TryCudaV41SharedInputProjections(ws.attnInput, projections, outputs, types);
+                        }
+                        if (!sharedProjections && (attnQuant || weightOnlyQkv) &&
+                            quantizedLinearNames.count(prefix + ".attn.wq_b.weight")) {
+                            qkvPrepared = TryCudaV41QkvPrepare(ws.attnInput, weight[prefix + ".attn.wq_a.weight"],
+                                weight[prefix + ".attn.wkv.weight"], qNormWeight,
+                                kvNormWeight, rms_norm_eps, ws.attnInputQuantized,
+                                ws.qr, ws.qNorm, ws.qNormQuantized, ws.kv, attentionInputQuantized,
+                                batch > 1 && state->packedQkvWeights ? &(*state->packedQkvWeights)[l] : nullptr,
+                                false, weightOnlyQkv, weightOnlyQuery, nullptr);
+                        }
+                        if (!qkvPrepared) {
+                            if (!sharedProjections) {
+                                linearGraph(attentionInputQuantized ? *attnQuant : ws.attnInput,
+                                            prefix + ".attn.wq_a.weight", ws.qr,
+                                            attentionInputQuantized ? nullptr : attnQuant, attentionInputQuantized);
+                                linearGraph(attnQuant ? *attnQuant : ws.attnInput,
+                                            prefix + ".attn.wkv.weight", ws.kv,
+                                            nullptr, attnQuant != nullptr);
+                            }
+                            bool fusedNorm = false;
+                            if (qQuant != nullptr) {
+                                fusedNorm = FastllmCudaV41QKVNormQuant(ws.qr, ws.kv, qNormWeight,
+                                    kvNormWeight, rms_norm_eps, ws.qNorm, *qQuant, ws.kv);
+                            } else {
+                                fusedNorm = FastllmCudaV41QKVNorm(ws.qr, ws.kv, qNormWeight,
+                                    kvNormWeight, rms_norm_eps, ws.qNorm, ws.kv);
+                            }
+                            if (!fusedNorm) {
+                                V41RMSNormBF16(ws.qr, qNormWeight, rms_norm_eps, ws.qNorm);
+                                V41RMSNormBF16(ws.kv, kvNormWeight, rms_norm_eps, ws.kv);
+                                if (qQuant != nullptr) {
+                                    V41Executor().Run("DeepSeekV41QuantizeActivation",
+                                        {{"input", &ws.qNorm}, {"output", qQuant}}, {}, {});
+                                }
+                            }
+                        }
+                        ws.kv.Reshape({1, batch, head_dim_full});
+                    };
+                    if (hasEarlyAttnInputWork) {
+                        const int regionA = FastllmCudaGraphBeginIndependentRegion();
+                        // Branch 1: compressor wkv/wgate + indexer weights_proj read only ws.attnInput.
+                        runAttnInputKvIndexProjections();
+                        if (regionA != 0) {
+                            FastllmCudaGraphMarkParallelFirstDone(regionA);
+                            FastllmCudaGraphMarkParallelSecondBegin(regionA);
+                        }
+                        // Branch 2: wq_a + wkv + fused Q/KV RMSNorm.
+                        runQkvBody();
+                        if (regionA != 0) FastllmCudaGraphMarkParallelJoin(regionA);
+                    } else {
+                        runQkvBody();
+                    }
+                });
+                AssertInFastLLM(ws.attnPre.cudaData == expectedAttnPre &&
+                    ws.attnPost.cudaData == expectedAttnPost && ws.attnComb.cudaData == expectedAttnComb,
+                    "full graph split attention mHC output address changed");
+                FastllmV41FullDecodeBuffers planB;
+                planB.requests = static_cast<FastllmV41FullDecodeRequest *>(ws.hiddenStates.multiDeviceData ?
+                    V41FullLocal(g->requests, device).cudaData : g->requests.cudaData) + l * batch;
+                planB.q = ws.q.cudaData;
+                planB.kv = ws.kv.cudaData;
+                planB.output = ws.attnOut.cudaData;
+                if (layer.config.kvSource) {
+                    planB.rawKV = ws.rawKVAll.cudaData;
+                    if (layer.config.ratio > 1) planB.rawScore = ws.rawScoreAll.cudaData;
+                }
+                planB.joined = layer.joined.cudaData;
+                planB.scores = layer.scores.cudaData;
+                planB.latents = layer.latents.cudaData;
+                planB.newIndexKeys = layer.keys.cudaData;
+                planB.indexQ = ws.qIdxAll.cudaData;
+                planB.indexWeights = ws.idxWeightsAll.cudaData;
+                planB.topk = g->topk.cudaData;
+                planB.candidates = g->candidates.cudaData;
+                if (shareCandidates) {
+                    planB.candidateBlocks = g->candidateBlocks.cudaData;
+                    planB.candidateCounts = g->candidateCounts.cudaData;
+                    planB.reuseCandidates = reuseCandidates;
+                }
+                planB.sink = weight[prefix + ".attn.attn_sink"].cudaData;
+                if (verifying || layer.config.ringMode) {
+                    planB.savedKV = layer.savedKV.cudaData;
+                    planB.savedRawKV = layer.savedRawKV.cudaData;
+                    planB.savedRawScore = layer.savedRawScore.cudaData;
+                }
+                if (layer.config.kvSource)
+                    planB.compressNorm = weight[prefix + ".attn.compressor.norm.weight"].cudaData;
+                if (layer.config.kvSource && layer.config.indexSource) {
+                    auto &norm = weight[prefix + ".attn.indexer.k_norm.weight"];
+                    if (norm.dataType == DataType::FLOAT32 && norm.Count(0) == 128)
+                        planB.indexNorm = static_cast<const float *>(norm.cudaData);
+                }
+                layer.plans.resize(1, nullptr);
+                layer.plans[0] = FastllmCudaV41CreateFullDecode(layer.config, planB);
+                if (!layer.plans[0])
+                    throw std::runtime_error("full graph dynamic plan rejected");
+                auto &prior = attentionScratch[0][layer.config.ratio != 0];
+                if (prior) FastllmCudaV41ShareAttentionWorkspace(layer.plans[0], prior);
+                else prior = layer.plans[0];
+                AssertInFastLLM(V41FullUploadRank(*g, segments, 0, device),
+                                "full graph initial metadata rejected");
+                const bool publish = FastllmCudaV41CanPublishSource(layer.plans[0]);
+                const bool canSplitPlan = FastllmCudaV41CanSplitAttentionQuery(layer.plans[0]);
+                const bool queryInputQuantized = qkvPrepared || qQuant != nullptr;
+                Data &queryInput = (qkvPrepared && !weightOnlyQuery) || (!qkvPrepared && qQuant != nullptr)
+                    ? ws.qNormQuantized : ws.qNorm;
+                auto verifySplitAddresses = [&] {
+                    AssertInFastLLM(ws.q.cudaData == planB.q && ws.kv.cudaData == planB.kv &&
+                        (!layer.config.kvSource || (ws.rawKVAll.cudaData == planB.rawKV &&
+                            (layer.config.ratio <= 1 || ws.rawScoreAll.cudaData == planB.rawScore))) &&
+                        (!layer.config.indexSource || (ws.qIdxAll.cudaData == planB.indexQ &&
+                            ws.idxWeightsAll.cudaData == planB.indexWeights)),
+                        "full graph split attention workspace address changed");
+                };
+                capture([&] {
+                    if (canSplitPlan) {
+                        const int region = FastllmCudaGraphBeginIndependentRegion();
+                        // Branch 1: indexer wq_b, KV RoPE/pack, compressor, indexer, TopK, and history gather.
+                        // Never reads or writes ws.q values.
+                        runQNormIndexProjection();
+                        AssertInFastLLM(FastllmCudaV41PrepareKvAndIndex(layer.plans[0], false, publish),
+                                        "full graph kv/index prepare failed");
+                        if (layer.config.kvSource && layer.config.indexSource) {
+                            LinearWithActivationQuant(layer.latents, prefix + ".attn.indexer.wk.weight",
+                                                      layer.keys, false);
+                            if (!publish)
+                                V41RMSNormBF16(layer.keys, weight[prefix + ".attn.indexer.k_norm.weight"],
+                                               rms_norm_eps, layer.keys);
+                        }
+                        AssertInFastLLM(FastllmCudaV41PublishAndIndex(layer.plans[0], false, publish),
+                                        "full graph publish/index failed");
+                        if (region != 0) {
+                            FastllmCudaGraphMarkParallelFirstDone(region);
+                            FastllmCudaGraphMarkParallelSecondBegin(region);
+                        }
+                        // Branch 2: Q_B projection + Q_RoPE only.
+                        linearGraph(queryInput, prefix + ".attn.wq_b.weight", ws.q, nullptr, queryInputQuantized);
+                        ws.q.Reshape({1, batch, num_attention_heads, head_dim_full});
+                        AssertInFastLLM(FastllmCudaV41PrepareQueryOnly(layer.plans[0]),
+                                        "full graph query prepare failed");
+                        if (region != 0) FastllmCudaGraphMarkParallelJoin(region);
+                        verifySplitAddresses();
+                        AssertInFastLLM(FastllmCudaV41RunAttentionOnly(layer.plans[0], false),
+                                        "full graph attention failed");
+                    } else {
+                        linearGraph(queryInput, prefix + ".attn.wq_b.weight", ws.q, nullptr, queryInputQuantized);
+                        ws.q.Reshape({1, batch, num_attention_heads, head_dim_full});
+                        runQNormIndexProjection();
+                        verifySplitAddresses();
+                        const bool prepared = publish ? FastllmCudaV41PrepareSource(layer.plans[0], false)
+                                                      : FastllmCudaV41PrepareFullDecode(layer.plans[0]);
+                        AssertInFastLLM(prepared, "full graph prepare failed");
+                        if (layer.config.kvSource && layer.config.indexSource) {
+                            LinearWithActivationQuant(layer.latents, prefix + ".attn.indexer.wk.weight",
+                                                      layer.keys, false);
+                            if (!publish)
+                                V41RMSNormBF16(layer.keys, weight[prefix + ".attn.indexer.k_norm.weight"],
+                                               rms_norm_eps, layer.keys);
+                        }
+                        const bool finished = publish ? FastllmCudaV41FinishSource(layer.plans[0], false)
+                                                      : FastllmCudaV41FinishFullDecode(layer.plans[0]);
+                        AssertInFastLLM(finished, "full graph attention failed");
+                    }
+                });
+            } else {
+            for (size_t rank = 0; rank < children.size(); ++rank) {
+                attentionSchedule.AppendAttentionInput(children[rank], g->splitAttentionChildren,
+                    state->segments[l * 4].graphs[rank], mixScratch(rank), batch,
+                    l > firstLayer && engram == g->engrams.end(), capturesDraftInput(l));
             }
             bool plansOk = true;
             layer.plans.resize(g->devices.size(), nullptr);
@@ -1868,6 +2150,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 g->allIndexChildren[ordinary] = {layer.config.ratio, selected};
                 children[0].pop_back();
             }
+            } // splitAttentionQuery vs ordinary local/world attention
             } // dynamic local/world attention
             if (attentionOnly) {
                 if (!g->layers[l]->outputProjection)

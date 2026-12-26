@@ -305,7 +305,7 @@ cudaError_t FastllmV41FlashInferVerifyFused(void *handle, const FastllmV41FullDe
 
 FastllmV41GatherTarget FastllmV41FlashInferGatherTarget(void *handle) {
     auto *p = static_cast<Plan *>(handle);
-    if (!p || !p->gathered || !p->verifying || p->packedHistory) return {};
+    if (!p || !p->gathered || p->packedHistory) return {};
     return {p->decoded, p->decodedIndices, p->extraLengths};
 }
 

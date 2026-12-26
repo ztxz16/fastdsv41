@@ -138,6 +138,11 @@ bool FastllmCudaV41UploadFullDecodeBatch(void *storage, void *const *plans, size
     const FastllmV41FullDecodeRequest *requests, size_t batch);
 bool FastllmCudaV41PrepareFullDecode(void *plan);
 bool FastllmCudaV41CanPublishSource(const void *plan);
+bool FastllmCudaV41CanSplitAttentionQuery(const void *plan);
+bool FastllmCudaV41PrepareKvAndIndex(void *plan, bool allIndices, bool publish);
+bool FastllmCudaV41PublishAndIndex(void *plan, bool allIndices, bool publish);
+bool FastllmCudaV41PrepareQueryOnly(void *plan);
+bool FastllmCudaV41RunAttentionOnly(void *plan, bool allIndices);
 bool FastllmCudaV41PrepareAllIndices(void *plan, bool publishSource);
 bool FastllmCudaV41PrepareSource(void *plan, bool allIndices);
 bool FastllmCudaV41FinishSource(void *plan, bool allIndices);

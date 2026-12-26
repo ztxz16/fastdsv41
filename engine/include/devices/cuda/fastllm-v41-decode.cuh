@@ -139,6 +139,10 @@ extern "C" bool FastllmCudaV41QKVNormQuant(const fastllm::Data &q, const fastllm
     const fastllm::Data &qWeight, const fastllm::Data &kvWeight, float eps,
     fastllm::Data &qNorm, fastllm::Data &qQuant, fastllm::Data &kvNorm);
 
+extern "C" bool FastllmCudaV41QKVNorm(const fastllm::Data &q, const fastllm::Data &kv,
+    const fastllm::Data &qWeight, const fastllm::Data &kvWeight, float eps,
+    fastllm::Data &qNorm, fastllm::Data &kvNorm);
+
 extern "C" bool FastllmCudaV41OwnerRouterSelect(const fastllm::Data &input, fastllm::Data &weight,
     fastllm::Data &bias, float temperature, float routeScale, fastllm::Data &logits,
     fastllm::Data &indices, fastllm::Data &scores);
