@@ -3769,19 +3769,28 @@ namespace fastllm {
             return true;
         }
         const int chunk = GetChunkedPrefillSize();
-        const bool localHybrid = executionMode == ExecutionMode::Hybrid && !checkpoint &&
-            deviceMap.size() == 1 && V41TpDevices(deviceMap).empty() && !V41ReferenceMathEnabled() &&
-            !std::getenv("FASTLLM_DSV41_DUMP_DIR");
-        // A full final window reconstructs draft state only if every tap lies in the replayed tail.
         if (decoderSwaTailLayer <= 0 || decoderSwaTailLayer >= block_cnt ||
-            (v41DsparkEnabled &&
-             ((executionMode != ExecutionMode::Gpu && !localHybrid) || v41AttentionDP != 1 || v41DsparkTargetLayerIds.empty() ||
-              *std::min_element(v41DsparkTargetLayerIds.begin(), v41DsparkTargetLayerIds.end()) <
-                  decoderSwaTailLayer)) ||
             chunk <= window_size || inputIds.dims.size() != 2 || inputIds.dims[0] != 1 ||
             inputIds.dims[1] <= chunk || positionIds.dims.size() != 2 || positionIds.dims != inputIds.dims ||
             V41FirstPosition(&positionIds) != 0)
             return false;
+
+        const bool hybrid = executionMode == ExecutionMode::Hybrid && !checkpoint && deviceMap.size() == 1;
+        const auto ranks = hybrid ? V41TpDevices(deviceMap).size() : 0;
+        const bool localHybrid = hybrid && ranks == 0 && !V41ReferenceMathEnabled() &&
+            !std::getenv("FASTLLM_DSV41_DUMP_DIR");
+        if (v41DsparkEnabled) {
+            // The last full SWA window must reconstruct every draft tap.
+            if (v41AttentionDP != 1 || v41DsparkTargetLayerIds.empty() ||
+                *std::min_element(v41DsparkTargetLayerIds.begin(), v41DsparkTargetLayerIds.end()) < decoderSwaTailLayer)
+                return false;
+            // TP2 uses the same minimum stripe as the cache-only KV boundary.
+            const bool exchangePrefix = ranks == 2 && dsv41::loadOptions().exchangeBudget &&
+                chunk >= 4 * window_size && (!request || !request->pendingMultimodal) &&
+                !weights.empty() && weights[0].size() > 2 && weights[0][2] &&
+                weights[0][2]->dataType == NVFP4_BLOCK_32_E8M0 && CanMountHybridExchange();
+            if (executionMode != ExecutionMode::Gpu && !localHybrid && !exchangePrefix) return false;
+        }
         const int length = inputIds.dims[1];
         const int lastChunk = (length - 1) % chunk + 1;
         // Each cache-only chunk skips the decoder tail. Its successor must
@@ -8582,23 +8591,21 @@ namespace fastllm {
 #endif
     }
     void DeepSeekV41Model::ReleaseForwardPrefill(ForwardWorkspace &f, std::initializer_list<Data *> tensors) {
-        auto &inputSegments = f.inputSegments;
         auto &boundedPrefill = f.boundedPrefill;
-        auto &tailSegments = f.tailSegments;
         auto &seqlen = f.seqlen;
         auto &tp = f.tp;
         auto &localWorkspace = f.localWorkspace;
         auto &ws = f.ws;
         auto &dumpDebug = f.dumpDebug;
         auto &preMixPtr = f.preMixPtr;
-        const auto &segments = boundedPrefill ? tailSegments : inputSegments;
             if ((ws != &localWorkspace && !f.diskLayerMajor) || dumpDebug || seqlen <= window_size) return;
             if (tp) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+                const int minRows = dsv41::loadOptions().exchangeBudget ? 4096 : 24576;
                 if (executionMode != ExecutionMode::Hybrid || f.tpDevices.size() != 2 ||
                     !f.single || maxBatch != 1 || !boundedPrefill || f.graphActive ||
                     f.dsparkVerify || f.pipeline || f.prefill || v41AttentionParallel ||
-                    v41AttentionRankRuntime || seqlen < 24576) return;
+                    v41AttentionRankRuntime || seqlen < minRows) return;
                 // Each ordered TP dispatch joins its consumers back to the
                 // corresponding caller stream. Release only owned per-rank
                 // intermediates, never borrowed slots or root aliases.

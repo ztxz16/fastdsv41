@@ -115,13 +115,17 @@ namespace dsv41 {
 // routes) and one FP32 partial. Peer fallback needs one slot per
 // additional rank. Never depend on a separate multi-GiB host pin.
 void reserveTransfers(size_t outputBytes,int ranks) {
-    // Single-rank Volta prefills also leave large, idle GEMM panels.
-    // Repack them into the sealed arena like small-chunk exchange.
-    // Larger prefills can require multiple HC tensors simultaneously even
-    // when a shorter shape was the last one seen during warmup.
-    if (outputBytes <= regular / 2 &&
-        (loadOptions().exchangeBudget || (ranks == 1 && FastllmCudaRuntimeArch() == 70)))
-        transfers.compactSlack = outputBytes > regular / 8 ? 2 * regular : regular;
+    // Repack idle warmup buffers on Volta and in explicit exchange mode.
+    // Bounded TP2 also reuses larger panels. A ragged tail may need two
+    // BF16 HC states (4x the FP32 output) and two projections concurrently.
+    const auto &options = loadOptions();
+    const bool compactTp = ranks == 2 && options.exchangeBudget && options.fast;
+    const size_t limit = compactTp ? 2 * regular : regular / 2;
+    if (outputBytes <= limit &&
+        (options.exchangeBudget || (ranks == 1 && FastllmCudaRuntimeArch() == 70))) {
+        const size_t slack = outputBytes > regular / 8 ? 2 * regular : regular;
+        transfers.compactSlack = compactTp ? std::max(slack, 6 * outputBytes) : slack;
+    }
     if(outputBytes<regular)return;
     if(outputBytes>(1ull<<31))throw std::invalid_argument("reduce --chunk: pinned transfer too large");
     size_t block=(outputBytes+2*tile-1)&~(tile-1);
