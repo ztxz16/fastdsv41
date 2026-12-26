@@ -169,6 +169,50 @@ static __global__ void mul_mat_vec_q(
 #endif
 }
 
+#if !defined(USE_ROCM)
+// Volta: two output rows per warp reuse Q8 activations and avoid
+// inter-warp barriers. Keep the original virtual warp order, including
+// the four independent K sums used by exact verifier batches.
+template<int Tokens, int Groups>
+static __global__ void FastllmQ5WarpPairs(const block_q5_K * __restrict__ weight,
+        const block_q8_1 * __restrict__ input, __nv_bfloat16 * __restrict__ output,
+        int columns, int rows, int inputStride, int outputStride) {
+    constexpr int lanes = QI5_K / VDR_Q5_K_Q8_1_MMVQ;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row = 2 * (blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE);
+    if (row >= rows) return;
+    const int qs = VDR_Q5_K_Q8_1_MMVQ * (lane % lanes);
+    const int blocks = columns / QK_K;
+    float result[2][Tokens] = {};
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        float partial[2][Tokens] = {};
+        for (int b = (g * WARP_SIZE + lane) / lanes; b < blocks; b += WARP_SIZE * Groups / lanes) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) if (row + r < rows) {
+                const FastllmQ5MmvqFragment fragment(weight[(row + r) * blocks + b], qs);
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t)
+                    partial[r][t] += fragment.Dot(input + t * (inputStride / QK8_1) + b * (QK_K / QK8_1), qs);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t)
+                result[r][t] += partial[r][t];
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float value = warp_reduce_sum(result[r][t]);
+            if (!lane && row + r < rows)
+                FastllmGgufStore<0>(output + t * outputStride + row + r, value);
+        }
+}
+#endif
+
 template <ggml_type type, int nwarps, typename OType, int StoreMode = 0>
 static void mul_mat_vec_q_cuda_T(
     const void * vx, const void * vy, OType * dst, const char * ids_data,
@@ -219,31 +263,35 @@ static void mul_mat_vec_q_cuda_T(
         }
     }
 #endif
+    auto launch = [&](auto width) {
+        constexpr int tokens = decltype(width)::value;
+#if !defined(USE_ROCM)
+        if constexpr (type == GGML_TYPE_Q5_K && StoreMode == 0 && std::is_same_v<OType, __nv_bfloat16>) {
+            // Narrow outputs and short batches with long K need the extra
+            // CTAs of the ordinary kernel. Large heads have enough row pairs.
+            if (ne2 == 1 && !ids_data && nrows_x >= 4096 && nrows_dst >= nrows_x &&
+                ncols_x > 0 && ncols_x % QK_K == 0 && nrows_y >= ncols_x && nrows_y % QK8_1 == 0 &&
+                (tokens > 4 || ncols_x <= 2048 || (tokens >= 3 && nrows_x >= 32768)) &&
+                FastllmCudaRuntimeArch() == 70) {
+                FastllmQ5WarpPairs<tokens, nwarps><<<(nrows_x + 7) / 8, 128, 0, stream>>>(
+                    static_cast<const block_q5_K *>(vx), static_cast<const block_q8_1 *>(vy), dst,
+                    ncols_x, nrows_x, nrows_y, nrows_dst);
+                return;
+            }
+        }
+#endif
+        mul_mat_vec_q<type, tokens, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(
+            vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
+    };
     switch (ncols_y) {
-        case 1:
-            mul_mat_vec_q<type, 1, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 2:
-            mul_mat_vec_q<type, 2, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 3:
-            mul_mat_vec_q<type, 3, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 4:
-            mul_mat_vec_q<type, 4, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 5:
-            mul_mat_vec_q<type, 5, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 6:
-            mul_mat_vec_q<type, 6, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 7:
-            mul_mat_vec_q<type, 7, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
-        case 8:
-            mul_mat_vec_q<type, 8, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
-            break;
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
         default:
             printf("fatal error: ncols_y = %d exceeds MMVQ_MAX_BATCH_SIZE\n", ncols_y);
             exit(0);
