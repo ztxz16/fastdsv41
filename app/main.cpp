@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "devices/moe_exchange.h"
 #ifndef DSV41_LAB
 #include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
@@ -16,7 +17,7 @@ Options parse(int argc,char** argv) {
     Options o;
     if (argc<2 || std::string(argv[1])=="--help") {
         puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N] [--gpu --ep N --dp N]\n"
-             "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N --kvmem N\n"
+             "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N|load:N --kvmem N\n"
              "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
@@ -130,9 +131,23 @@ Options parse(int argc,char** argv) {
     if(exchange=="off") o.exchangeLimit=0;
     else if(exchange!="auto") {
         size_t used=0;
+        if(exchange.compare(0,5,"load:")==0) {
+            o.directExchange=true;
+            exchange.erase(0,5);
+        }
         int v=std::stoi(exchange,&used);
         if(used!=exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
         o.exchangeLimit=v;
+    }
+    if(o.directExchange) {
+        using Layout = fastllm::Block32Layout;
+        if(o.isGguf() || o.gpu || o.tp!=1 || o.pp!=1 || o.layers!=Layout::layers ||
+           !o.graph || !o.dspark || o.batch!=1 || o.engram!="mmap" || o.ssdCache || o.resident ||
+           !o.fast || !o.capture.empty() || o.chunk>4096 || o.context>32768 || o.kv!="fp4" ||
+           o.cache<8 || o.cache>48)
+            throw std::invalid_argument("load exchange requires single-card native hybrid DSpark");
+        if(!Layout::fits(o.exchangeLimit,Layout::targetSlots(uint64_t(o.cache)<<30)))
+            throw std::invalid_argument("load exchange needs at least 384 slots plus room for draft and prefill");
     }
     // Mapped tables use the same CPU lookup and graph paths, without a
     // second 203 GB anonymous copy during repeated local development runs.

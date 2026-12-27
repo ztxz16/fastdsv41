@@ -20,7 +20,7 @@ struct Options : dsv41::LoadOptions {
     int tp=1, pp=1, dp=1, threads=96, cache=36, layers=40, batch=1, chunk=4096;
     int context=98304, resident=0, limit=256, repeat=1, port=0, vocab=129280;
     int ssdCache=0;
-    bool cacheExplicit=false;
+    bool cacheExplicit=false, directExchange=false;
     int hostMB=4096, deviceMB=3072;
     bool history=false, graph=true, think=false, raw=false;
     double temp=0, topP=1, penalty=1;

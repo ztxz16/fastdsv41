@@ -3,6 +3,15 @@
 #include "fastllm.h"
 
 namespace fastllm {
+// One writer per final matrix. Join all loader workers before mounting.
+struct Block32Load;
+std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget);
+bool StageBlock32Load(const Data &dest, const Data &first, const Data *up,
+                      const uint8_t *scales, const uint8_t *upScales);
+bool PendingBlock32Load();
+void FinishBlock32Load(const std::vector<std::vector<Data *>> &tables,
+                       const std::vector<std::vector<Data *>> &draft, size_t workspaceBytes);
+
 // Optional load-time handoff. Stage only final, independently owned matrices
 // from a serialized loader callback. Their Data objects must remain stable.
 struct MoeExchangeLoad;

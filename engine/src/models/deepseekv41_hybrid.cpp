@@ -47,18 +47,22 @@ namespace fastllm {
     }
 
     void DeepSeekV41Model::Prepare() {
-        if (deferredEngram.empty()) return;
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        if (dsv41::loadOptions().exchangeBudget && CanMountHybridExchange() &&
-            v41DsparkTpDevices.size() == 2 && FastllmCudaMoeCacheRequested()) {
+        const bool direct = PendingBlock32Load();
+        const bool tp = !deferredEngram.empty() && dsv41::loadOptions().exchangeBudget &&
+            v41DsparkTpDevices.size() == 2;
+        if ((direct || tp) && CanMountHybridExchange() && FastllmCudaMoeCacheRequested()) {
             ApplyDeviceMap(deviceMap, 1, block_cnt);
             PrepareForwardWeights();
             WarmupNumaMoeWeights();
+            // Register caches without starting a decode admission step.
             HybridMoeDecodeStep step;
-            BeginHybridMoeStep(step, true, true, 1, false);
-            MountHybridExchange();
+            BeginHybridMoeStep(step, tp, true, tp ? 1 : 2, false);
+            if (direct) FinishBlock32Load(weights, v41DsparkMoeWeights, PrefillLoanBytes(GetChunkedPrefillSize()));
+            else MountHybridExchange();
         }
 #endif
+        if (deferredEngram.empty()) return;
         // Even if placement was unsupported, finish every read before
         // warmup. There is no file-backed lookup or lazy I/O during serving.
         for (const auto &read : deferredEngram) read();

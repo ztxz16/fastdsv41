@@ -64,6 +64,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #ifndef USE_ROCM
@@ -4464,6 +4465,19 @@ namespace fastllm {
             mergedScales.insert(mergedScales.end(), up->scales.begin(), up->scales.end());
         }
         const size_t shardBytes = oneShard * (up ? 2 : 1);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (layout == NVFP4_BLOCK_32_E8M0 && numaShards > 0 &&
+            StageBlock32Load(destination, first, up, gateScales, upScales)) {
+            // Preserve the CPU metadata for any later reversible swap.
+            const size_t count = size_t(rows) * columns / 32;
+            maxScale = *std::max_element(gateScales, gateScales + count);
+            if (up) maxScale = std::max(maxScale, *std::max_element(upScales, upScales + count));
+            destination.numasData.assign(nodes, nullptr);
+            auto &owners = GetNumasMoeWeightArenaOwners();
+            std::lock_guard<std::mutex> lock(owners.mutex);
+            AssertInFastLLM(owners.weights.emplace(&destination, nullptr).second, "Duplicate Block32 home");
+        } else
+#endif
         if (!StoreHostMoeMatrix(destination, shardBytes, numaShards,
                                 MoeEnvConfig::GetInstance().GetPinnedWeight(), pack)) return false;
         if (up) destination.scales.swap(mergedScales);

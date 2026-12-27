@@ -80,9 +80,7 @@ static void ReleaseBlock32Exchange(OffloadGroup &group) {
 
 void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t workspaceBytes, bool draft) {
     const int limit = ExchangeLimit();
-    const char *prefill = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
-    if (limit <= 0 || tables.empty() || Dsv41GpuCacheRequested() ||
-        (prefill && !std::strcmp(prefill, "0"))) return;
+    if (limit <= 0 || tables.empty() || Dsv41GpuCacheRequested() || !MoePrefillCacheEnabled()) return;
     // The cache planner partitions a mixed GGUF trunk by storage. Only
     // the native block32 group has a reversible planar exchange layout.
     // Its keys and slots are numbered locally, not by model layer.
@@ -114,7 +112,7 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     for (const auto &view : shared.weights)
         if (view.rowBytes % (8 * 17) || view.sourceOffset || view.tileRows != 1 ||
             view.rowStride != view.rowBytes || view.tileStride != view.rowBytes) return;
-    // Explicit TP placement can run before the first forward. Construct
+    // Explicit placements can run before the first forward. Construct
     // each owner's cache using the normal budget and layout checks. This
     // also handles a draft owned entirely by the first device.
     if (dsv41::loadOptions().exchangeBudget && group->deviceCaches.empty()) {
@@ -140,7 +138,9 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         if (layer.size() != size_t(group->layout.experts + 1) * 2 || layer[2] != group->tableKeys[l]) return;
         for (size_t i = 2; i < layer.size(); ++i) {
             Data *weight = layer[i];
-            if (!weight || !seen.insert(weight).second || !HasExclusiveNumasArena(*weight) ||
+            const bool staged = group->stagedBlock32 && pendingLoad &&
+                pendingLoad->owns(weights.size() / 2, i % 2, weight);
+            if (!weight || !seen.insert(weight).second || (!staged && !HasExclusiveNumasArena(*weight)) ||
                 weight->GetBytes() != shared.sourceBytes[i % 2]) {
                 fprintf(stderr, "[Fastllm] Block32 exchange skipped: NUMA home not independently owned.\n");
                 return;
@@ -299,8 +299,9 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
             for (int part : {0, 1}) RetireNumasHome(*group->block32Weights[2 * key + part]);
             std::fill_n(group->numaPointers.data() + n * key, n, nullptr);
         }
-        fprintf(stderr, "[Fastllm] Block32 exchange %s cuda:%d: %zu/%d exclusive, %.3f GiB released, %zu slots reserved.\n",
+        fprintf(stderr, "[Fastllm] Block32 exchange %s cuda:%d: %zu/%d exclusive, %.3f GiB %s, %zu slots reserved.\n",
             draft ? "draft" : "target", cache.device, cache.exclusiveOwners.size(), cache.slots,
-            cache.exclusiveOwners.size() * bytes / double(1ULL << 30), plan.reserve);
+            cache.exclusiveOwners.size() * bytes / double(1ULL << 30),
+            group->stagedBlock32 ? "direct" : "released", plan.reserve);
     }
 }

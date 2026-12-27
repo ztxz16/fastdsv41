@@ -9,6 +9,20 @@ static ds::Options parse(std::vector<std::string> args) {
 }
 
 int main() {
+    // 42 GiB holds 2013 target slots, of which 64 must remain loanable.
+    auto atLimit = parse({"run","model","--context","32768","--engram","mmap",
+                          "--cache","42","--exchange","load:1949"});
+    assert(atLimit.directExchange && atLimit.exchangeLimit==1949);
+    for (auto extra : std::vector<std::vector<std::string>>{
+             {"--batch","2"}, {"--layers","35"}, {"--tp","2"}, {"--no-graph"}, {"--no-fast-prefill"},
+             {"--dspark","0"}, {"--engram","cpu"}, {"--exchange","load:0"}, {"--exchange","load:1"},
+             {"--cache","42","--exchange","load:1950"}, {"--cache","8"}, {"--exchange","load:383"},
+             {"--cache","0"}, {"--kv","bf16"}, {"--context","65536"}}) {
+        std::vector<std::string> args{"run","model","--context","32768","--engram","mmap","--cache","42","--exchange","load:1724"};
+        args.insert(args.end(),extra.begin(),extra.end());
+        try { parse(args); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
     auto defaults = parse({"run", "model"});
     assert(!defaults.cacheWeights && parse({"run", "model", "--cache-weights"}).cacheWeights);
     try { parse({"run", "model.gguf", "--cache-weights"}); assert(false); }

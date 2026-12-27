@@ -94,8 +94,88 @@
 #include "fastllm-moe-fp8-scored.cuh"
 #include "fastllm-moe-prefill-restore.cuh"
 
+namespace {
+static bool MoePrefillCacheEnabled() {
+    const char *enabled = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
+    return !enabled || std::strcmp(enabled, "0") != 0;
+}
+
+bool Dsv41GpuCacheRequested() {
+    const char *mode = std::getenv("FASTLLM_DSV41_MOE_CACHE_MODE");
+    return mode && std::strcmp(mode, "gpu") == 0;
+}
+}
+
 #ifndef USE_ROCM
 namespace fastllm {
+// The CLI loads one model at a time. Publish before workers start, and
+// withdraw only after join. Each matrix has one writer and one fixed slot.
+static Block32Load *pendingLoad = nullptr;
+struct Block32Load : Block32Layout {
+    int count, slots;
+    uint8_t *records = nullptr;
+    std::vector<const Data *> staged;
+    // A balanced suffix leaves a nonempty, probeable CPU prefix in every layer.
+    int slot(int key) const { return (experts - 1 - key % experts) * layers + key / experts; }
+    bool owns(int key, int part, const Data *w) const {
+        const int i = slot(key);
+        return i < count && staged[2 * i + part] == w;
+    }
+    ~Block32Load() {
+        if (records) cudaFree(records);
+        if (pendingLoad == this) pendingLoad = nullptr;
+    }
+};
+
+std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget) {
+    const auto slots = Block32Layout::targetSlots(budget);
+    AssertInFastLLM(!pendingLoad && Block32Layout::fits(count, slots),
+                    "Invalid direct Block32 load plan");
+    checkCudaErrors("Block32 load device", cudaSetDevice(0));
+    AssertInFastLLM(FastllmCudaRuntimeArch() == 120 && MoePrefillCacheEnabled() && !Dsv41GpuCacheRequested(),
+                    "Block32 direct load requires SM120 and hybrid prefill caching");
+    auto load = std::make_shared<Block32Load>();
+    load->count = count;
+    load->slots = int(slots);
+    load->staged.resize(2 * count);
+    checkCudaErrors("Block32 load cache", cudaMalloc(&load->records, load->slots * load->stride));
+    pendingLoad = load.get();
+    return load;
+}
+
+bool PendingBlock32Load() { return pendingLoad != nullptr; }
+
+bool StageBlock32Load(const Data &dest, const Data &first, const Data *up,
+                      const uint8_t *scales, const uint8_t *upScales) {
+    auto *load = pendingLoad;
+    if (!load) return false;
+    int layer, expert, at = 0;
+    if (sscanf(dest.name.c_str(), "layers.%d.ffn.experts.%d.%n", &layer, &expert, &at) != 2 ||
+        !at || layer < 0 || layer >= load->layers || expert < 0 || expert >= load->experts ||
+        dest.name.compare(at, std::string::npos, up ? "gateup.weight" : "w2.weight")) return false;
+    const int slot = load->slot(layer * load->experts + expert);
+    if (slot >= load->count) return false;
+    // Cache layout: [gate, up, gate scales, up scales] [down, down scales].
+    const size_t v = load->values, s = v / 16;
+    auto &entry = load->staged[2 * slot + !up];
+    AssertInFastLLM(!entry && !dest.isFake && !dest.cudaData && first.dims[0] == (up ? load->inter : load->hidden) &&
+        first.dims[1] == (up ? load->hidden : load->inter) && scales && (!up || upScales) &&
+        first.blockM == 32 && first.blockK == 1, "Unexpected Block32 load format");
+    checkCudaErrors("Block32 load device", cudaSetDevice(0));
+    uint8_t *out = load->records + slot * load->stride + (up ? 0 : 2 * (v + s));
+    auto copy = [&](const uint8_t *src, size_t len) {
+        checkCudaErrors("Block32 load matrix", cudaMemcpyAsync(out, src, len, cudaMemcpyHostToDevice, cudaStreamPerThread));
+        out += len;
+    };
+    copy(first.cpuData, v);
+    if (up) copy(up->cpuData, v);
+    copy(scales, s);
+    if (up) copy(upScales, s);
+    checkCudaErrors("Block32 load complete", cudaStreamSynchronize(cudaStreamPerThread));
+    entry = &dest;
+    return true;
+}
+
 struct MoeExchangeLoad {
     int device, experts, topk, limit, tables = 0, slots = 0;
     size_t stride = 0, downOffset = 0;
@@ -123,11 +203,6 @@ using fastllm::cuda::moe_admission::PublishCacheAdmissions;
 constexpr int kMaxTopK = fastllm::MoeDecodeScheduler::maxExperts;
 constexpr int kPureBatchRows = 8;
 constexpr int kPureBatchRoutes = kPureBatchRows * kMaxTopK;
-
-bool Dsv41GpuCacheRequested() {
-    const char *mode = std::getenv("FASTLLM_DSV41_MOE_CACHE_MODE");
-    return mode && std::strcmp(mode, "gpu") == 0;
-}
 
 bool PackedCacheRows(const fastllm::Data &data) {
     return data.dims.size() == 2 && data.strides.size() == 2 &&
@@ -523,6 +598,7 @@ struct OffloadGroup {
     // The host shard directory is shared; exclusive slot numbers are local.
     std::vector<fastllm::Data *> block32Weights;
     bool discardBlock32 = false;
+    bool stagedBlock32 = false;
     std::vector<void *> numaPointers;
     bool mappedWeights = true;
     bool cpuDecodeReady = false;
@@ -975,6 +1051,17 @@ bool BindNumaWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &we
             weight.dataDevice != fastllm::DataDevice::CPU ||
             weight.cpuData != nullptr ||
             weight.numasData.size() != size_t(nodes)) return false;
+#ifndef USE_ROCM
+        const auto *load = fastllm::pendingLoad;
+        if (load && layout.planarMxfp4 && layout.experts == load->experts &&
+            group.totalRecords == load->layers * load->experts && load->slot(index / 2) < load->count) {
+            if (!load->owns(index / 2, part, &weight) || layout.recordStride != load->stride ||
+                layout.downOffset != load->stride * 2 / 3) return false;
+            group.stagedBlock32 = true;
+            pointers.insert(pointers.end(), nodes, nullptr);
+            continue;
+        }
+#endif
         if (!AppendNumaPointers(weight, pointers, group.mappedWeights)) return false;
     }
     group.numaPointers = std::move(pointers);
@@ -1686,6 +1773,16 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         cache.ggufWorkspaceBytes;
     size_t usableBytes = physical.after(metadataBytes);
 #ifndef USE_ROCM
+    if (group.stagedBlock32) {
+        // Transfer ownership of the final cache. Its allocation is already
+        // reflected in cudaMemGetInfo; do not charge it twice.
+        auto *load = fastllm::pendingLoad;
+        if (!load || device || !load->records || slots != size_t(load->slots) ||
+            !group.mappedWeights || !group.cpuDecodeReady || !physical.fits(metadataBytes) ||
+            ppPlacement || group.exchange || !group.layerLayouts.empty()) return nullptr;
+        cache.records = std::exchange(load->records, nullptr);
+        usableBytes += load->stride * slots;
+    }
     if (group.exchange && group.exchange->load) {
         auto &load = *group.exchange->load;
         if (load.stride != group.layout.recordStride || load.downOffset != group.layout.downOffset ||
@@ -1744,7 +1841,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
 
     // Exchange stores the only copy of some experts on the GPU. Its home
     // directory cannot be resized as an ordinary host-backed cache.
-    if (slots && slots < group.totalRecords && !group.exchange &&
+    if (slots && slots < group.totalRecords && !group.exchange && !group.stagedBlock32 &&
         !cache.borrowedRecords && !group.fullyResident &&
         (group.budgetFraction == 1.0 || (smallHybridCache && group.tableKeys.size() > 1)) &&
         fastllm::GetMoeCudaCacheReserve(device, cache.reserveBytes)) {
@@ -1833,6 +1930,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     if (initialized && !group.numaPointers.empty() && group.mappedWeights) {
         std::vector<void *> pointers(group.numaPointers.size());
         for (size_t i = 0; initialized && i < pointers.size(); ++i) {
+            if (group.stagedBlock32 && !group.numaPointers[i]) continue;
             initialized = cudaHostGetDevicePointer(
                 &pointers[i], group.numaPointers[i], 0) == cudaSuccess;
         }
@@ -1936,7 +2034,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         FormatName(group.layout), cache.slots,
         static_cast<double>(cache.recordBytes) /
             (1024.0 * 1024.0 * 1024.0),
-        group.totalRecords, group.exchange ? "the exchange plan" :
+        group.totalRecords, group.exchange || group.stagedBlock32 ? "the exchange plan" :
             (group.compactHostWeights.empty() ? "host storage" : "model-owned CPU weights"),
         cache.copyLaunch.blocks, cache.copyLaunch.threads);
     return &cache;
@@ -3003,9 +3101,15 @@ static bool PrepareMoeCacheImpl(
         if (!shareNuma && !shareGGUF && layout.weightType == fastllm::DataType::DATA_GGUF_FORMAT)
             registerNumaWeights();
         group->cpuDecodeReady = true;
-        for (int layer = 0; layer < layerCount; ++layer)
-            group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
-                layers[layer].weights, layers[layer].weightsBatch);
+        for (int layer = 0; layer < layerCount; ++layer) {
+            // Direct upload selects a contiguous suffix in each uniform
+            // layer. Probe only the host homes, never a GPU-only matrix.
+            int n = layers[layer].weightsBatch;
+            if (group->stagedBlock32) {
+                while (n >= 4 && !layers[layer].weights[n-1]->numasData.front()) n -= 2;
+            }
+            group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(layers[layer].weights, n);
+        }
 #ifndef USE_ROCM
     } else if (exchange) {
         // Exchange owns canonical payloads, including F16 pairs represented
@@ -3183,6 +3287,44 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
 
 #ifdef USE_NUMAS
 #include "fastllm-moe-block32-exchange.cuh"
+
+void FinishBlock32Load(const std::vector<std::vector<Data *>> &tables,
+                       const std::vector<std::vector<Data *>> &draft, size_t workspaceBytes) {
+    AssertInFastLLM(pendingLoad != nullptr, "No pending Block32 load");
+    auto &load = *pendingLoad;
+    // The host budget and asynchronous admissions both require a separate,
+    // fully resident draft. Check the owner directory, not a sample tensor.
+    auto *draftGroup = draft.empty() ? nullptr : FindGroup(draft.front().data(), int(draft.front().size()));
+    auto *draftCache = draftGroup && draftGroup->fullyResident ? GetDeviceCache(*draftGroup) : nullptr;
+    AssertInFastLLM(draftCache && draftCache->completeNative && draftGroup->totalRecords == load.experts,
+                    "Block32 direct load: resident draft unavailable");
+    MountBlock32Exchange(draft, 0, true);
+    AssertInFastLLM(draftCache->exclusiveOwners.size() == draftGroup->totalRecords,
+                    "Block32 direct load: draft not mounted");
+
+    auto *group = tables.empty() ? nullptr : FindGroup(tables[0].data(), int(tables[0].size()));
+    AssertInFastLLM(group && group->stagedBlock32 && group->tableKeys.size() == load.layers,
+                    "Block32 direct load: incomplete registration");
+    auto *cache = GetDeviceCache(*group);
+    AssertInFastLLM(cache && cache->slots == load.slots && cache->hostKeyToSlot &&
+        size_t(cache->slots - load.count) * load.stride >= workspaceBytes &&
+        cache->numaPointers && cache->ready && !load.records, "Block32 direct load: invalid cache");
+    std::vector<int> keys(load.count);
+    for (int key = 0; key < int(group->totalRecords); ++key) {
+        int slot = load.slot(key);
+        if (slot >= load.count) continue;
+        keys[slot] = key;
+        cache->hostKeyToSlot[key] = slot;
+    }
+    checkCudaErrors("Block32 resident slots", cudaMemcpy(cache->slotKeys, keys.data(),
+        keys.size() * sizeof(int), cudaMemcpyHostToDevice));
+    checkCudaErrors("Block32 resident keys", cudaMemcpy(cache->keyToSlot, cache->hostKeyToSlot,
+        group->totalRecords * sizeof(int), cudaMemcpyHostToDevice));
+    MountBlock32Exchange(tables, workspaceBytes, false);
+    AssertInFastLLM(cache->exclusiveOwners == keys, "Block32 direct load: exchange mount failed");
+    group->stagedBlock32 = false;
+    pendingLoad = nullptr;
+}
 #endif
 
 bool IsMoeExchangeWeight(const Data *weight) {
@@ -3283,11 +3425,6 @@ static bool SharedMoePrefillSupported(const OffloadGroup &group) {
            group.layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 ||
            group.layout.weightType == fastllm::FP8_E4M3 ||
            group.layout.weightType == fastllm::FP8_E4M3_BLOCK_128;
-}
-
-static bool MoePrefillCacheEnabled() {
-    const char *enabled = std::getenv("FASTLLM_MOE_PREFILL_CACHE");
-    return !enabled || std::strcmp(enabled, "0") != 0;
 }
 
 bool FastllmCudaGetMoePrefillResidents(fastllm::Data **weights, int experts,

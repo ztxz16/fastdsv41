@@ -7,6 +7,8 @@
     _ZN7fastllm3Set*;
     _ZN7fastllm*Set*;
     _ZN7fastllm*CreateLLMModel*;
+    _ZN7fastllm*BeginBlock32Load*;
+    _ZN7fastllm*PendingBlock32Load*;
     _ZN7fastllm4Data*;
     _ZNK7fastllm4Data*;
     _ZN7fastllm7basellm*;

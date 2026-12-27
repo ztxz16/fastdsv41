@@ -3,6 +3,7 @@
 #include "deepseekv41.h"
 #include "kvmem.h"
 #include "moe_cache_config.h"
+#include "devices/cuda/fastllm-moe-exchange.h"
 #include "dsv41_memory.h"
 #include <cmath>
 #include <fstream>
@@ -54,6 +55,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     ContextOptions context;
     context.maxLength=o.context;
     const bool gguf = o.isGguf();
+    auto direct = o.directExchange ? BeginBlock32Load(o.exchangeLimit, uint64_t(o.cache)<<30) : nullptr;
     if (gguf)
         model=CreateLLMModelFromGGUFFile(o.path,o.base,o.draft,o.projector,context);
     else
@@ -104,6 +106,8 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         } else {
             cache.halfLife = 16;
             cache.replacementMargin = 2;
+            // Each exclusive admission also writes a full expert back.
+            if (direct) cache.maxReplacements = 16;
         }
         SetMoeCacheConfig(cache);
     }
@@ -120,7 +124,10 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         cfg.prefillTokens=o.chunk;
         model->ConfigureKvMem(cfg);
     }
-    if (deferred) ds->Prepare(); // Always finish deferred Engram reads, including fallback.
+    // Finish deferred Engram reads even on fallback. Direct placement
+    // cannot fall back: the selected experts have no CPU payload.
+    if (deferred || direct) ds->Prepare();
+    if (direct && PendingBlock32Load()) throw std::runtime_error("incomplete Block32 exchange mount");
     imageInput = !gguf && o.dp == 1 && model->weight.weight.count("image_start");
     const double load=std::chrono::duration<double>(Clock::now()-start).count();
     fprintf(stderr,"WEIGHTS %.3fs\n",load);
