@@ -66,12 +66,14 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     // the registered storage and cache budget, not the import-time type.
     const bool ggufDraft = model->weight.dicts.count("dspark_external_gguf") && o.batch == 1;
     const bool planDraft = type == EXL3 || ggufDraft;
+    const int ranks = std::max(o.tp, o.pp);
+    const bool dualExl3 = type == EXL3 && ranks == 2;
     using Placement = DeepSeekV41Model::DraftPlacement;
     auto placement = Placement::Shared;
     if (!o.gpu && o.dspark) {
         if (planDraft) placement = Placement::Auto;
         else if (type == NVFP4_BLOCK_32_E8M0)
-            placement = !gguf && o.tp == 1 && o.pp == 1 && o.batch == 1 && o.graph && !o.exchangeBudget
+            placement = !gguf && ranks == 1 && o.batch == 1 && o.graph && !o.exchangeBudget
                 ? Placement::PreferResident : Placement::Resident;
     }
     ds->SetDraftPlacement(placement);
@@ -123,7 +125,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     fprintf(stderr,"WEIGHTS %.3fs\n",load);
     if(!o.gpu)
         dsv41::reserveTransfers(size_t(std::min(o.chunk,o.context))*model->embed_dim*sizeof(float),
-                                std::max(o.pp,o.tp));
+                                ranks, dualExl3);
     model->AutoWarmup();
     fprintf(stderr,"READY load=%.3f warm=%.3f total=%.3f\n",load,
         std::chrono::duration<double>(Clock::now()-start).count()-load,

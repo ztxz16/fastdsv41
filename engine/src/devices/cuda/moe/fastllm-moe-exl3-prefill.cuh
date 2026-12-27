@@ -1,7 +1,7 @@
 #pragma once
 
 bool FastllmCudaExl3PrefillExpert(const fastllm::Data &input, const fastllm::Data &gu,
-        const fastllm::Data &down, const int *rows, const float *scores, int count, float limit,
+        const fastllm::Data &down, const int *rows, const float *scores, int count, int maxRows, float limit,
         fastllm::Data &scratch, fastllm::Data &output);
 
 namespace {
@@ -89,11 +89,9 @@ bool RunExl3CachedPrefill(const fastllm::Data &input, const fastllm::Data &index
     output.dataType=FLOAT32; output.UpdateUnitSize(); output.Resize(input.dims);
     output.ToDevice(CUDA,{device},false); output.Allocate(false);
     checkCudaErrors("EXL3 prefill zero",cudaMemsetAsync(output.cudaData,0,output.GetBytes(),cudaStreamPerThread));
-    Data gathered(BFLOAT16,{capacity,hidden}), middle(BFLOAT16,{capacity,2*mid}),
-         activation(BFLOAT16,{capacity,mid}), result(BFLOAT16,{capacity,hidden}), empty;
-    for(auto *tensor:{&gathered,&middle,&activation,&result}) {
-        tensor->ToDevice(CUDA,{device},false); tensor->Allocate(false);
-    }
+    Data gathered(BFLOAT16), middle(BFLOAT16), activation(BFLOAT16), result(BFLOAT16), empty;
+    for (auto *tensor : {&gathered, &middle, &activation, &result})
+        tensor->ToDevice(CUDA, {device}, false);
     auto upload=[&](int i) {
         cache.Upload(2+2*active[i],transfer.stream); cache.Upload(3+2*active[i],transfer.stream);
         checkCudaErrors("EXL3 prefill weight ready",cudaEventRecord(transfer.ready[i%depth],transfer.stream));
@@ -114,13 +112,15 @@ bool RunExl3CachedPrefill(const fastllm::Data &input, const fastllm::Data &index
     for(int i=0;i<int(active.size());++i) {
         const int e=active[i], count=bins[e].size(), offset=offsets[i];
         checkCudaErrors("EXL3 prefill wait weights",cudaStreamWaitEvent(cudaStreamPerThread,transfer.ready[i%depth],0));
-        gathered.Resize({count,hidden}); middle.Resize({count,2*mid});
-        activation.Resize({count,mid}); result.Resize({count,hidden});
         auto *selectedRows=static_cast<int32_t *>(rowIds.cudaData)+offset;
         auto *selectedScales=static_cast<float *>(routeScales.cudaData)+offset;
         if (!FastllmCudaExl3PrefillExpert(input, *table[2+2*e], *table[3+2*e], selectedRows,
-                                           selectedScales, count, limit, scratch, output)) {
-            // A single expert can receive every row, including at 64K and above.
+                                           selectedScales, count, capacity, limit, scratch, output)) {
+            // Fused experts never touch these four temporaries. Allocate only
+            // for the fallback rows, not the prompt's hottest expert.
+            gathered.Resize({count,hidden}); middle.Resize({count,2*mid});
+            activation.Resize({count,mid}); result.Resize({count,hidden});
+            for (auto *tensor : {&gathered, &middle, &activation, &result}) tensor->Allocate(false);
             Exl3PrefillGather<<<count*((hidden+255)/256),256,0,cudaStreamPerThread>>>(
                 static_cast<const uint16_t *>(input.cudaData),static_cast<uint16_t *>(gathered.cudaData),selectedRows,hidden);
             AssertInFastLLM(FastllmCudaExl3Linear(gathered,*table[2+2*e],empty,middle),"EXL3 prefill gate failed");

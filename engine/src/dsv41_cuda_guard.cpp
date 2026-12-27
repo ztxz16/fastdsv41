@@ -39,6 +39,7 @@ struct Transfers {
     uint8_t *base=nullptr;
     size_t capacity=0, count=0;
     size_t compactSlack=0;
+    bool repackWarmup=false;
     std::array<bool,11> busy{};
     void start(size_t bytes,size_t slots) {
         if (!slots || slots>busy.size()) throw std::invalid_argument("invalid transfer slots");
@@ -114,7 +115,11 @@ namespace dsv41 {
 // Alternate-layer NUMA workspaces each keep one input (including
 // routes) and one FP32 partial. Peer fallback needs one slot per
 // additional rank. Never depend on a separate multi-GiB host pin.
-void reserveTransfers(size_t outputBytes,int ranks) {
+void reserveTransfers(size_t outputBytes,int ranks,bool repackWarmup) {
+    // Variable-length attention and EXL3 workspaces compete for the same
+    // free spans. Fold idle warmup blocks into the splittable arena without
+    // reducing the additional workspace requested by the caller.
+    transfers.repackWarmup = repackWarmup;
     // Repack idle warmup buffers on Volta and in explicit exchange mode.
     // Bounded TP2 also reuses larger panels. A ragged tail may need two
     // BF16 HC states (4x the FP32 output) and two projections concurrently.
@@ -185,7 +190,7 @@ void reserveDevice(int rank,size_t bytes) {
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
     const bool disk = fastllm::GetMoeCpuCacheBytes() != 0;
-    if (disk || transfers.compactSlack || transfers.capacity) {
+    if (disk || transfers.compactSlack || transfers.capacity || transfers.repackWarmup) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
         if (disk) {
             // Disk MoE uses variable-size streamed groups and long-prefix

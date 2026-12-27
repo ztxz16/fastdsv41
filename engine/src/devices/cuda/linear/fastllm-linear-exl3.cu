@@ -821,7 +821,7 @@ __global__ void PrefillScatter(const float *partial, const half *down, const int
 // Two projections share the gathers and intermediate storage, but not
 // their input scales. A single scratch slab is reused across all experts.
 bool FastllmCudaExl3PrefillExpert(const fastllm::Data &input, const fastllm::Data &gu,
-        const fastllm::Data &down, const int *rows, const float *scores, int count, float limit,
+        const fastllm::Data &down, const int *rows, const float *scores, int count, int maxRows, float limit,
         fastllm::Data &scratch, fastllm::Data &output) {
     using namespace fastllm;
     const int k = input.dims[1], mid = gu.dims[0] / 2;
@@ -837,7 +837,10 @@ bool FastllmCudaExl3PrefillExpert(const fastllm::Data &input, const fastllm::Dat
     if (elements >= maxBytes / 4) return false;
     const int capacity = int((maxBytes - 4 * elements) / workPerRow) / 128 * 128;
     if (!capacity) return false;
-    const int tile = std::min(count, capacity);
+    // Allocate once for the whole layer. Repeated growth for successively
+    // hotter experts fragments a sealed pool. Bound the activation tile so
+    // skewed prompts cannot require a second, much larger serving allocation.
+    const int tile = std::min({maxRows, capacity, 2048});
     const size_t bytes = 4 * elements + tile * workPerRow;
     scratch.Resize({int(bytes)}); scratch.Allocate(false);
     auto *matrix = static_cast<half *>(scratch.cudaData);

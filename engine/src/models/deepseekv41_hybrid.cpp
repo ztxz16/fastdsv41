@@ -473,10 +473,10 @@ namespace fastllm {
         // Avoid copying the TP payload to the host before NUMA dispatch.
         // Stage the host copy once and let each worker use its own synchronized
         // replica. Reduce on the layer's decode cache owner.
-        if (tp && single && tpDevices.size() > 1 && !graphActive && !dsparkVerify &&
-            !dumpDebug && !ctx.pipelineHostExperts && seqlen >= kNumasMoeGpuPrefillMinRows &&
-            hasSharedExpertOut && ffnInput.dataType == BFLOAT16 && moeWeights.size() >= 4 &&
-            moeWeights[2] && moeWeights[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
+        const bool tpEagerPrefill = tp && single && tpDevices.size() > 1 && !graphActive && !dsparkVerify &&
+            !dumpDebug && !ctx.pipelineHostExperts && hasSharedExpertOut && moeWeights.size() >= 4 && moeWeights[2];
+        if (tpEagerPrefill && seqlen >= kNumasMoeGpuPrefillMinRows && ffnInput.dataType == BFLOAT16 &&
+            moeWeights[2]->dataType == NVFP4_BLOCK_32_E8M0 &&
             V41DeviceSpecUsesType(overlapMoeDevice, "numa") && !V41ReferenceMathEnabled() &&
             NumasMoeGpuPrefillEnabled() && !GetFastllmEnv().cudaSync) {
             const int owner = tpDevices[HybridMoeOwner(layer, tpDevices.size())];
@@ -566,46 +566,73 @@ namespace fastllm {
                     input, routeIndex, routeScore, ffnOut,
                     moeWeights.data(), (int)moeWeights.size(), layer, runSharedSegment);
         }
+        // EXL3 prefill consumes one replicated input and the owning rank's
+        // compressed expert cache. Do not route a long prompt through CPU GEMV.
+        const bool tpCachedPrefill = tpEagerPrefill && tpDevices.size() == 2 &&
+            moeWeights[2]->dataType == EXL3 && cachedPrefill;
         const bool tpBatchCache = tp && !single && !graphActive && seqlen > 1 && seqlen <= 8;
         if (tp && FastllmCudaMoeCacheRequested() &&
-            ((single && (seqlen == 1 || (dsparkVerify && seqlen <= 8))) || tpBatchCache) &&
+            ((single && (seqlen == 1 || (dsparkVerify && seqlen <= 8))) || tpBatchCache || tpCachedPrefill) &&
             !dumpDebug && hasSharedExpertOut &&
             !V41ReferenceMathEnabled() &&
             moeWeights[0] == nullptr && moeWeights[1] == nullptr &&
             UsesHostMoe(SelectMoeDeviceForLayer(layer)) &&
             ffnInput.multiDeviceData && ffnInput.IsTensorParallelReplicated()) {
-            // Each layer has one cache owner, using both cards' capacity.
-            // CPU experts run once; the existing CPU-result handoff then
-            // refreshes every TP replica, including GPUs without peer access.
+            // Each layer has one cache owner. Run experts once, then
+            // publish the result to every replica before the next HC step.
             const int cacheDevice = tpDevices[HybridMoeOwner(layer, tpDevices.size())];
             auto local = ffnInput.multiDeviceDatas.find(cacheDevice);
-            const int originalDevice = FastllmCudaGetDevice();
+            CudaDeviceScope restoreDevice;
             FastllmCudaSetDevice(cacheDevice);
             if (local != ffnInput.multiDeviceDatas.end() && local->second && local->second->cudaData &&
                 FastllmCudaCanRunMoeHybrid(moeWeights.data(), (int)moeWeights.size())) {
                 if (!ws->hybrid) ws->hybrid.reset(new DeepSeekV41HybridWorkspace());
                 auto &cache = ws->hybrid->moeCache[cacheDevice];
-                V41ReplicaToCpu(cache.index, expertIndex, tpDevices);
-                V41ReplicaToCpu(cache.score, expertScore, tpDevices);
-                cache.index.ToDevice(DataDevice::CUDA, {cacheDevice}, true);
-                cache.score.ToDevice(DataDevice::CUDA, {cacheDevice}, true);
+                // The EXL3 uploader accepts local routes and builds CPU bins.
+                auto route = [&](Data &buffer, Data &src) -> Data & {
+                    if (tpCachedPrefill) {
+                        if (auto *replica = V41PrefillReplica(src, cacheDevice)) return *replica;
+                    }
+                    V41ReplicaToCpu(buffer, src, tpDevices);
+                    if (!tpCachedPrefill) buffer.ToDevice(DataDevice::CUDA, {cacheDevice}, true);
+                    return buffer;
+                };
+                auto &index = route(cache.index, expertIndex);
+                auto &score = route(cache.score, expertScore);
                 Data input;
                 input.FakeFrom(*local->second, 0);
                 input.Resize({seqlen, dim});
                 input.dataDeviceIds = {cacheDevice};
-                tpCacheHandled = fastllm::RunHybridMoe(input, cache.index, cache.score, cache.output,
-                    moeWeights.data(), (int)moeWeights.size(), layer, runSharedSegment);
-                if (tpCacheHandled) {
+                // The shared TP projection may leave a different device current.
+                std::function<void()> shared;
+                if (tpCachedPrefill && runSharedSegment) shared = [&] {
+                    CudaDeviceScope restore;
+                    runSharedSegment();
+                };
+                tpCacheHandled = fastllm::RunHybridMoe(input, index, score, cache.output,
+                    moeWeights.data(), (int)moeWeights.size(), layer, shared ? shared : runSharedSegment);
+                // Eager prefill has joined the previous layer. Publish the FP32
+                // result on the producer's stream, not via a host round trip.
+                // The synchronous handoff keeps both HC consumers and reuse of
+                // the per-owner scratch ordered, even when P2P is unavailable.
+                if (tpCacheHandled && tpCachedPrefill) {
+                    V41AllocLike(ffnOut, cache.output.dataType, {seqlen, dim}, ffnInput, tpDevices);
+                    const int peer = tpDevices.front() == cacheDevice ? tpDevices.back() : tpDevices.front();
+                    FastllmCudaCopyFromDeviceToDevice(ffnOut.multiDeviceDatas.at(cacheDevice)->cudaData,
+                        cache.output.cudaData, cache.output.GetBytes());
+                    FastllmCudaCopyOrderedPeer(peer, ffnOut.multiDeviceDatas.at(peer)->cudaData,
+                        cacheDevice, cache.output.cudaData, cache.output.GetBytes());
+                } else if (tpCacheHandled) {
                     // Keep the CPU buffer and its GPU replicas reusable.
                     // This staging copy also completes the
                     // cache producer before the joint AddTo/HcPost dispatch.
-                    if (ffnOut.dataDevice != DataDevice::CPU || ffnOut.dataType != input.dataType ||
+                    if (ffnOut.dataDevice != DataDevice::CPU || ffnOut.dataType != cache.output.dataType ||
                         ffnOut.expansionBytes < cache.output.GetBytes()) {
                         V41ResetMultiDevice(ffnOut);
                         ffnOut.FreeSpace();
                         ffnOut.dataDevice = DataDevice::CPU;
                         ffnOut.dataDeviceIds.clear();
-                        ffnOut.dataType = input.dataType;
+                        ffnOut.dataType = cache.output.dataType;
                         ffnOut.UpdateUnitSize();
                     }
                     ffnOut.Resize({seqlen, dim});
@@ -613,7 +640,6 @@ namespace fastllm {
                     FastllmCudaCopyFromDeviceToHost(ffnOut.cpuData, cache.output.cudaData, cache.output.GetBytes());
                 }
             }
-            FastllmCudaSetDevice(originalDevice);
         }
 #endif
         if (!tpCacheHandled && !singleCacheHandled) {
