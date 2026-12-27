@@ -23,35 +23,56 @@ static void StoreBlock32Home(const OffloadGroup &group, DeviceCache &cache, int 
 // Run after all readers of the previous step. Both the CPU shard directory
 // and the stable device pointer table follow the new owner, including for
 // captured mailbox graphs. PublishCacheAdmissions commits the visible slots.
-static void SwapBlock32Home(OffloadGroup &group, DeviceCache &cache, int key, int slot,
-                            uint8_t *record, cudaStream_t stream) {
-    const int old = cache.exclusiveOwners.at(slot);
+static void SwapBlock32Homes(OffloadGroup &group, DeviceCache &cache,
+                             const std::vector<MoeFrequencyPolicy::Admission> &batch,
+                             int count, cudaStream_t stream) {
     const auto &shared = group.sharedLayout;
     const int n = 2 * shared.shards;
     const size_t bytes = shared.recordBytes;
-    auto *incoming = static_cast<uint8_t *>(cache.frequencyUpload.cudaData) + bytes;
-    AssertInFastLLM(cache.layerSlots.at(key / group.layout.experts).count &&
-        cache.layerSlots.at(old / group.layout.experts).count && old != key && cache.frequencyUpload.expansionBytes >= 2 * bytes &&
-        group.numaPointers.at(n * key) && !group.numaPointers.at(n * old), "Invalid MoE block32 exchange home");
-    size_t offset = 0;
-    for (int i = 0; i < n; ++i) {
-        const size_t size = shared.weights[i / shared.shards].shardBytes;
-        checkCudaErrors("MoE exchange from host", cudaMemcpyAsync(incoming + offset, group.numaPointers[n * key + i],
-            size, cudaMemcpyHostToDevice, stream));
-        offset += size;
+    const int experts = group.layout.experts;
+    for (int i = 0; i < count; ++i) {
+        const int key = batch[i].key, old = cache.exclusiveOwners.at(batch[i].slot);
+        AssertInFastLLM(cache.layerSlots.at(key / experts).count && cache.layerSlots.at(old / experts).count &&
+            old != key && group.numaPointers.at(n * key) && !group.numaPointers.at(n * old),
+            "Invalid MoE block32 exchange home");
     }
-    StoreBlock32Home(group, cache, key, record, stream);
-    AssertInFastLLM(cuda::CopySharedExpertRecord(shared, nullptr, incoming, incoming + shared.sourceBytes[0],
-        nullptr, record, stream), "MoE exchange admission failed");
-    checkCudaErrors("MoE exchange shards", cudaMemcpyAsync(cache.numaPointers + n * old, cache.numaPointers + n * key,
-        n * sizeof(void *), cudaMemcpyDeviceToDevice, stream));
-    checkCudaErrors("MoE exchange clear", cudaMemsetAsync(cache.numaPointers + n * key, 0, n * sizeof(void *), stream));
-    for (int part : {0, 1}) TransferNumasHome(*group.block32Weights[2 * key + part], *group.block32Weights[2 * old + part]);
-    for (int i = 0; i < n; ++i) std::swap(group.numaPointers[n * old + i], group.numaPointers[n * key + i]);
-    cache.exclusiveOwners[slot] = key;
-    ++cache.swaps;
-    cache.uploadedExpertBytes += bytes;
-    if (cache.frequencyStepUs > 0 && cache.frequencyRuntime) cache.frequencyUploadBytes += bytes;
+    if (cache.mappedBlock32Swap) {
+        // The policy issues disjoint pairs. Only the exclusive prefix is
+        // exchanged; the slot array starts after *all* admission keys.
+        namespace tiles = cuda::shared_weight_detail;
+        auto *keys = cache.changes.device;
+        tiles::RestoreDensePlanarShards<true><<<cache.copyLaunch.blocks, tiles::kPlanarTile, 0, stream>>>(
+            shared, cache.records, cache.numaPointers, keys, keys + batch.size(), nullptr, count);
+        checkCudaErrors("MoE mapped block32 swap", cudaGetLastError());
+    } else {
+        AssertInFastLLM(cache.frequencyUpload.expansionBytes >= 2 * bytes, "Block32 exchange scratch too small");
+    }
+    for (int i = 0; i < count; ++i) {
+        const int slot = batch[i].slot, key = batch[i].key, old = cache.exclusiveOwners[slot];
+        if (!cache.mappedBlock32Swap) {
+            auto *incoming = static_cast<uint8_t *>(cache.frequencyUpload.cudaData) + bytes;
+            auto *record = SlotRecordPtr(cache.records, cache.hostSlotOffsets, slot, bytes);
+            size_t offset = 0;
+            for (int j = 0; j < n; ++j) {
+                const size_t size = shared.weights[j / shared.shards].shardBytes;
+                checkCudaErrors("MoE exchange from host", cudaMemcpyAsync(incoming + offset, group.numaPointers[n * key + j],
+                    size, cudaMemcpyHostToDevice, stream));
+                offset += size;
+            }
+            StoreBlock32Home(group, cache, key, record, stream);
+            AssertInFastLLM(cuda::CopySharedExpertRecord(shared, nullptr, incoming, incoming + shared.sourceBytes[0],
+                nullptr, record, stream), "MoE exchange admission failed");
+        }
+        checkCudaErrors("MoE exchange shards", cudaMemcpyAsync(cache.numaPointers + n * old, cache.numaPointers + n * key,
+            n * sizeof(void *), cudaMemcpyDeviceToDevice, stream));
+        checkCudaErrors("MoE exchange clear", cudaMemsetAsync(cache.numaPointers + n * key, 0, n * sizeof(void *), stream));
+        for (int part : {0, 1}) TransferNumasHome(*group.block32Weights[2 * key + part], *group.block32Weights[2 * old + part]);
+        for (int j = 0; j < n; ++j) std::swap(group.numaPointers[n * old + j], group.numaPointers[n * key + j]);
+        cache.exclusiveOwners[slot] = key;
+    }
+    cache.swaps += count;
+    cache.uploadedExpertBytes += bytes * count;
+    if (cache.frequencyStepUs > 0 && cache.frequencyRuntime) cache.frequencyUploadBytes += bytes * count;
 }
 
 static void ReleaseBlock32Exchange(OffloadGroup &group) {
@@ -292,6 +313,12 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
     for (auto &plan : plans) {
         auto &cache = *plan.cache;
         CudaDeviceScope scope(std::vector<int>{cache.device});
+        // Only the single-reader direct-load target has a disjoint resident
+        // draft. Its writable homes stay in this set across all later swaps.
+        cache.mappedBlock32Swap = group->stagedBlock32 && cuda::shared_weight_detail::DensePlanarShards(shared) &&
+            !(reinterpret_cast<uintptr_t>(cache.records) & 15) &&
+            std::all_of(plan.directory.begin(), plan.directory.end(),
+                        [](void *p) { return !(reinterpret_cast<uintptr_t>(p) & 15); });
         cache.exclusiveOwners.swap(plan.owners);
         if (cache.frequency) cache.frequency->SetExclusivePrefix(int(cache.exclusiveOwners.size()));
         ResetEpResidency(cache);

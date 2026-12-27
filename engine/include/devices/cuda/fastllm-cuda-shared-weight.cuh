@@ -216,13 +216,17 @@ inline bool DensePlanarShards(const SharedExpertLayout &layout) {
     return true;
 }
 
+// Exchange uses the same physical-to-planar permutation in both directions.
+// The caller guarantees aligned, writable, disjoint homes and a reader fence.
+template<bool Exchange = false>
 static __global__ void RestoreDensePlanarShards(SharedExpertLayout layout, uint8_t *destination,
         void *const *pointers, const int32_t *sourceIds, const int32_t *destinationIds,
-        const int32_t *count) {
-    const int records = *count;
+        const int32_t *count, int exchanges = 0) {
+    const int records = Exchange ? exchanges : *count;
     if (records <= 0) return;
     constexpr unsigned words = kPlanarTileBytes / sizeof(uint4);
     __shared__ uint4 tile[words];
+    __shared__ uint4 retired[Exchange ? words : 1];
     const unsigned gateTiles = layout.weights[0].shardBytes / kPlanarTileBytes;
     const unsigned downTiles = layout.weights[1].shardBytes / kPlanarTileBytes;
     const unsigned tilesPerRecord = (gateTiles + downTiles) * layout.shards;
@@ -240,32 +244,45 @@ static __global__ void RestoreDensePlanarShards(SharedExpertLayout layout, uint8
         const unsigned part = at >= gateTiles;
         const auto &view = layout.weights[part];
         const unsigned first = (at - (part ? gateTiles : 0)) * kPlanarTile;
-        const auto *src = static_cast<const uint8_t *>(pointers[(expert * 2 + part) * layout.shards + shard]);
+        auto *src = static_cast<uint8_t *>(pointers[(expert * 2 + part) * layout.shards + shard]);
         const unsigned j = threadIdx.x;
         const unsigned physical = shard * (view.shardBytes / 17) + first + j;
         const unsigned width = view.rowBytes / 17, row = physical / width;
         const unsigned logical = row / view.rowGroups + row % view.rowGroups * view.groupRows;
         const unsigned block = logical * width + (physical - row * width);
         // Every lane in the CTA uses the same shard and alignment branch.
-        if (reinterpret_cast<uintptr_t>(src) & 15) {
+        if (!Exchange && (reinterpret_cast<uintptr_t>(src) & 15)) {
             RestoreBlock32PlanarBlock(layout, nullptr, nullptr, destination, pointers,
                                       part, expert, slot, block);
             continue;
         }
-        const auto *input = reinterpret_cast<const uint4 *>(src + first * 17);
+        auto *input = reinterpret_cast<uint4 *>(src + first * 17);
+        uint8_t *out = destination + size_t(slot) * layout.recordBytes + view.destinationOffset;
         // Fetch the payload and the short tail concurrently. A second
         // dependent load here serializes two PCIe round trips per tile.
         const uint4 head = input[j];
         uint4 tail{};
         if (j < words - kPlanarTile) tail = input[kPlanarTile + j];
+        if constexpr (Exchange) {
+            const uint4 value = reinterpret_cast<const uint4 *>(out)[block];
+            auto *dst = reinterpret_cast<uint8_t *>(retired) + j * 17;
+            #pragma unroll
+            for (int b = 0; b < 16; ++b) dst[b] = reinterpret_cast<const uint8_t *>(&value)[b];
+            dst[16] = out[view.rows * width * 16 + block];
+        }
         tile[j] = head;
         if (j < words - kPlanarTile) tile[kPlanarTile + j] = tail;
         __syncthreads();
         const auto *p = reinterpret_cast<const unsigned *>(tile) + j * 17 / 4;
         const unsigned shift = (j & 3) * 8;
         const unsigned a = p[0], b = p[1], c = p[2], d = p[3], e = p[4];
+        // The entire CTA has read both sides. No other CTA touches this
+        // tile. Finish reading shared memory before the next iteration.
+        if constexpr (Exchange) {
+            input[j] = retired[j];
+            if (j < words - kPlanarTile) input[kPlanarTile + j] = retired[kPlanarTile + j];
+        }
         __syncthreads();
-        uint8_t *out = destination + size_t(slot) * layout.recordBytes + view.destinationOffset;
         reinterpret_cast<uint4 *>(out)[block] = make_uint4(
             __funnelshift_r(a, b, shift), __funnelshift_r(b, c, shift),
             __funnelshift_r(c, d, shift), __funnelshift_r(d, e, shift));

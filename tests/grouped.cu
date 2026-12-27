@@ -1,5 +1,6 @@
 #include "../engine/src/devices/cuda/moe/dsv41_grouped.h"
 #include <cuda_runtime.h>
+#include "../engine/include/devices/cuda/fastllm-cuda-shared-weight.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include "../engine/src/devices/cuda/moe/fastllm-moe-mxfp4-batch.cuh"
@@ -100,7 +101,63 @@ static void check(int hidden,int inter,int k,int rows,bool portable,bool longRun
     }
     for(void *p:std::vector<void*>{slots,routes,scores,out,x,a,w,packed})OK(cudaFree(p));
 }
+// Exercise both directions against an independent scalar byte permutation.
+// Deliberately cross row boundaries, shuffle slots, and leave a mirror tail.
+static void checkExchange(unsigned shards) {
+    using namespace fastllm::cuda;
+    SharedExpertLayout layout;
+    layout.shards = shards;
+    layout.weights[0] = SharedWeightView::Rows(128, 160 * 17, shards, 2);
+    layout.weights[1] = SharedWeightView::Rows(128, 80 * 17, shards);
+    unsigned bytes = 0;
+    for (auto &v : layout.weights) {
+        v.block32Planar = true;
+        v.destinationOffset = bytes;
+        bytes += v.rowBytes * v.rows;
+    }
+    layout.recordBytes = bytes;
+    assert(layout.Prepare() && shared_weight_detail::DensePlanarShards(layout));
+    uint8_t *host, *mapped;
+    OK(cudaHostAlloc(&host, 3 * bytes, cudaHostAllocMapped));
+    OK(cudaHostGetDevicePointer(&mapped, host, 0));
+    auto *gpu = alloc<uint8_t>(3 * bytes);
+    auto **ptrs = alloc<void *>(6 * shards);
+    auto *ids = alloc<int>(6);
+    std::mt19937 rng(17);
+    for (unsigned i = 0; i < 3 * bytes; ++i) { host[i] = rng(); gpu[i] = rng(); }
+    std::vector<uint8_t> cpuRef(host, host + 3 * bytes), gpuRef(gpu, gpu + 3 * bytes);
+    for (int key = 0; key < 3; ++key) {
+        ids[key] = key;
+        const int slot = ids[key + 3] = (key + 1) % 3;
+        for (int part = 0; part < 2; ++part) {
+            auto &v = layout.weights[part];
+            unsigned base = key * bytes + v.destinationOffset;
+            for (unsigned s = 0; s < shards; ++s)
+                ptrs[(2 * key + part) * shards + s] = mapped + base + s * v.shardBytes;
+            if (key == 2) continue;
+            for (unsigned r = 0; r < v.rows; ++r) {
+                const unsigned row = part ? r : r / 2 + (r % 2) * (v.rows / 2);
+                for (unsigned j = 0; j < v.rowBytes / 17; ++j) {
+                    const unsigned block = row * (v.rowBytes / 17) + j;
+                    for (unsigned b = 0; b <= 16; ++b) {
+                        unsigned off = b < 16 ? 16 * block + b : v.rows * (v.rowBytes / 17) * 16 + block;
+                        std::swap(cpuRef[base + r * v.rowBytes + 17 * j + b],
+                                  gpuRef[slot * bytes + v.destinationOffset + off]);
+                    }
+                }
+            }
+        }
+    }
+    shared_weight_detail::RestoreDensePlanarShards<true><<<7, shared_weight_detail::kPlanarTile>>>(
+        layout, gpu, ptrs, ids, ids + 3, nullptr, 2);
+    OK(cudaDeviceSynchronize());
+    assert(std::equal(cpuRef.begin(), cpuRef.end(), host));
+    assert(std::equal(gpuRef.begin(), gpuRef.end(), gpu));
+    OK(cudaFree(ids)); OK(cudaFree(ptrs)); OK(cudaFree(gpu)); OK(cudaFreeHost(host));
+}
+
 int main(){
+    for (unsigned n : {1u, 2u, 4u}) checkExchange(n);
     check(128,96,3,1,true);
     check(128,96,3,25,false,true);
     for (bool portable : {false, true}) {

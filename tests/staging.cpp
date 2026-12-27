@@ -1,13 +1,48 @@
 #include "dsv41_memory.h"
+#include "devices/moe_exchange.h"
+#include "devices/moe_frequency_policy.h"
 #include "../engine/src/models/deepseekv41_execution.h"
 #include <cuda_runtime_api.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
+static void checkDuplexBudget() {
+    using fastllm::MoeExchangeBudget;
+    using fastllm::MoeFrequencyPolicy;
+    MoeExchangeBudget b;
+    assert(b.Limit(0, 0, 0, 0, 0) == MoeExchangeBudget::maximum);
+    b.previous = 4;
+    assert(b.Limit(2000, 4000, 0, 100, 20) == 8);
+    auto slow = b, longer = b;
+    assert(slow.Limit(4000, 4000, 0, 100, 20) < 8);
+    assert(longer.Limit(2000, 8000, 0, 100, 20) > 8);
+    assert(b.Limit(2000, 4000, 8, 100, 20) > 8);
+    assert(b.Limit(2000, 4000, 8, 100, 90) == 8);
+    assert(b.Limit(2000, 4000, 8, 100, 20) == MoeExchangeBudget::maximum);
+    assert(b.Limit(0, 0, 0, 100, 50) == MoeExchangeBudget::maximum);
+    assert(b.Limit(2000, 1, 0, 100, 20) == 1);
+
+    // The frequency heap reserves only the chosen slots, not the uncapped
+    // plan. A deferred hot key must still be eligible on the following step.
+    MoeFrequencyPolicy policy({0, 0, 0}, {0, 0}, 1, {}, {64, 64, 64});
+    MoeFrequencyPolicy::RuntimeBudget budget;
+    budget.savedUsPerKey.resize(3);
+    budget.maxBytes = 64;
+    const int ids[] = {1, 2};
+    policy.BeginStep();
+    policy.Observe(0, ids, 2);
+    assert(policy.EndStep(&budget).size() == 1);
+    assert(policy.Slot(1) >= 0 && policy.Slot(2) == -1);
+    policy.BeginStep();
+    policy.Observe(0, ids, 2);
+    assert(policy.EndStep(&budget).size() == 1 && policy.Slot(2) >= 0);
+}
+
 // Regression: cudaMemcpyAsync spanning adjacent host registrations may
 // reject the range. Exercise both directions at an unaligned offset.
 int main() {
+    checkDuplexBudget();
     // The prefill loan is per rank, not the full Q width. Reject incomplete
     // heads rather than reserving a loan that the forward cannot bind.
     using fastllm::V41TpPrefillLoanBytes;

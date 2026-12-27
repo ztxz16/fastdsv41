@@ -552,6 +552,10 @@ struct DeviceCache {
     // Only the leading uniform slots are exclusive. The tail can be loaned
     // to prompt workspace without writing the evicted records back.
     std::vector<int> exclusiveOwners;
+    // The direct target is serialized. A separate resident draft can run
+    // while the target admission stream writes the retired homes back.
+    bool mappedBlock32Swap = false, swapPending = false;
+    fastllm::MoeExchangeBudget duplex;
     uint64_t swaps = 0;
     void *ggufWorkspace = nullptr;
     size_t ggufWorkspaceBytes = 0;
@@ -1705,6 +1709,12 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     }
     DeviceCache &cache = *entry;
     if (cache.ready || cache.attempted || !group.block32Weights.empty()) {
+        // The next target step can follow an independent resident draft.
+        // Even eager CPU users must join before dereferencing a moved home.
+        if (cache.swapPending) {
+            checkCudaErrors("Block32 target home ready", cudaEventSynchronize(cache.frequencyReadersDone));
+            cache.swapPending = false;
+        }
         // Cache payload and metadata become visible together. An external
         // event dependency also makes later captured cache users wait safely.
         if (waitForAdmission) WaitCacheAdmission(cache);
@@ -3322,6 +3332,13 @@ void FinishBlock32Load(const std::vector<std::vector<Data *>> &tables,
         group->totalRecords * sizeof(int), cudaMemcpyHostToDevice));
     MountBlock32Exchange(tables, workspaceBytes, false);
     AssertInFastLLM(cache->exclusiveOwners == keys, "Block32 direct load: exchange mount failed");
+    if (cache->mappedBlock32Swap) {
+        // EndStep checks the cost table shape even for a byte-only limit.
+        cache->frequencyRuntime = std::make_unique<fastllm::MoeFrequencyPolicy::RuntimeBudget>();
+        cache->frequencyRuntime->savedUsPerKey.resize(group->totalRecords);
+        checkCudaErrors("Duplex timing start", cudaEventCreate(&cache->frequencyUploadBegin));
+        checkCudaErrors("Duplex timing end", cudaEventCreate(&cache->frequencyUploadEnd));
+    }
     group->stagedBlock32 = false;
     pendingLoad = nullptr;
 }
@@ -4076,7 +4093,15 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
                 }
             }
         }
-        const auto config = fastllm::GetMoeCacheConfig();
+        auto config = fastllm::GetMoeCacheConfig();
+        if (cache->mappedBlock32Swap) {
+            // Per-token observations: require a full verifier window's
+            // worth of heat even for mirrors. Allow a larger burst only
+            // when the resident draft can overlap duplex swaps.
+            config.halfLife = 8;
+            config.minHeat = dsv41::loadOptions().dspark + 1;
+            config.maxReplacements = fastllm::MoeExchangeBudget::maximum;
+        }
         cache->frequency = std::make_unique<fastllm::MoeFrequencyPolicy>(
             std::move(keys), std::move(slots), group->tableKeys.size(), config, std::move(recordBytes));
         if (!cache->exclusiveOwners.empty()) cache->frequency->SetExclusivePrefix(int(cache->exclusiveOwners.size()));
@@ -4114,6 +4139,7 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
             owners.size() * sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         checkCudaErrors("MoE frequency residency", cudaStreamSynchronize(cudaStreamPerThread));
         cache->frequency->SetResidents(owners.data());
+        if (cache->mappedBlock32Swap) cache->duplex = {};
         cache->frequencyResidencyDirty = false;
     }
 }
@@ -5247,7 +5273,7 @@ static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activ
     return cudaGetLastError() == cudaSuccess;
 }
 
-static int EndMoeFrequencyStep(DeviceCache &cache);
+static int EndMoeFrequencyStep(DeviceCache &cache, bool endOfForward = false);
 
 // Complete immutable native caches do not need a CPU routing round trip.
 // Stable expert ordering groups weight reads while routeMap retains each
@@ -6329,7 +6355,36 @@ void *FastllmCudaBeginMoeDecode(fastllm::Data **weights, int weightsBatch, int t
     return cache;
 }
 
-static int EndMoeFrequencyStep(DeviceCache &cache) {
+static void BudgetDuplexAdmissions(DeviceCache &cache) {
+    auto &d = cache.duplex;
+    const auto stats = dsv41::snapshot();
+    const double proposalUs = stats.steps == d.steps + 1 && stats.draftNs >= d.draftNs
+        ? (stats.draftNs - d.draftNs) * .001 : 0;
+    const auto routes = cache.cooperativeStats[1], hits = cache.cooperativeStats[2];
+    float ms = 0;
+    double heat = 0;
+    if (d.previous) {
+        // Never stall the target for profiling. A pending mirror tail can
+        // finish later, before the usual transfer.drain() reuses the buffer.
+        const auto status = cudaEventQuery(cache.frequencyUploadEnd);
+        if (status == cudaSuccess)
+            checkCudaErrors("Duplex admission timing", cudaEventElapsedTime(&ms,
+                cache.frequencyUploadBegin, cache.frequencyUploadEnd));
+        else if (status != cudaErrorNotReady) checkCudaErrors("Duplex timing query", status);
+        // Scores were saved after decay. Until this EndStep only observations
+        // can increase them. The previous admission keys are still in staging.
+        for (int i = 0; i < d.previous; ++i)
+            heat += cache.frequency->Score(cache.changes.host[i]);
+    }
+    const int limit = d.Limit(ms * 1000., proposalUs, heat - d.heat, routes - d.routes, hits - d.hits);
+    cache.frequencyRuntime->maxBytes = uint64_t(limit) * cache.frequencyGroup->layout.recordStride;
+    d.steps = stats.steps;
+    d.draftNs = stats.draftNs;
+    d.routes = routes;
+    d.hits = hits;
+}
+
+static int EndMoeFrequencyStep(DeviceCache &cache, bool endOfForward) {
     cache.frequencyActive = false;
     if (cache.frequencyResidencyDirty) return 0;
     auto &group = *cache.frequencyGroup;
@@ -6354,7 +6409,15 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
             4*largest*budget->uploadUsPerByte);
         budget->maxBytes=uint64_t(cache.frequencyCreditUs/budget->uploadUsPerByte);
     }
-    auto &admissions = cache.frequency->EndStep(budget);
+    // A byte-only limit must not select the EP cost/fence path below.
+    const bool duplex = cache.mappedBlock32Swap && !budget;
+    if (duplex) BudgetDuplexAdmissions(cache);
+    auto &admissions = cache.frequency->EndStep(duplex ? cache.frequencyRuntime.get() : budget);
+    if (duplex) {
+        cache.duplex.previous = int(admissions.size());
+        cache.duplex.heat = 0;
+        for (const auto &a : admissions) cache.duplex.heat += cache.frequency->Score(a.key);
+    }
     if (admissions.empty()) return 0;
     const int exchanged = flrt::moe::TransferBatch::exclusiveFirst(admissions, int(cache.exclusiveOwners.size()));
     int previousDevice = -1;
@@ -6405,7 +6468,13 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         if(!cache.frequencyUploadEnd) checkCudaErrors("MoE upload timing",cudaEventCreate(&cache.frequencyUploadEnd));
     }
     checkCudaErrors("MoE admission transfer", transfer.begin(admissions));
-    if(budget) checkCudaErrors("MoE upload begin",cudaEventRecord(cache.frequencyUploadBegin,stream));
+    if (budget || duplex) checkCudaErrors("MoE upload begin", cudaEventRecord(cache.frequencyUploadBegin, stream));
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+    if (exchanged) {
+        fastllm::SwapBlock32Homes(group, cache, admissions, exchanged, stream);
+        if (concurrent) checkCudaErrors("MoE exchange publish", transfer.finishExclusive());
+    }
+#endif
 #ifndef USE_ROCM
     if (group.exchange) {
         const auto &l = group.layout;
@@ -6420,19 +6489,11 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         if (budget) cache.frequencyUploadBytes += size_t(count) * l.recordStride;
     } else
 #endif
-    for (int i = 0; i < count; ++i) {
+    for (int i = exchanged; i < count; ++i) {
         const auto a = admissions[i];
         const int table = a.key / group.layout.experts, expert = a.key % group.layout.experts;
         const auto &layout = group.LayerLayout(table);
         auto *destination = SlotRecordPtr(cache.records, cache.hostSlotOffsets, a.slot, layout.recordStride);
-#if defined(USE_NUMAS) && !defined(USE_ROCM)
-        if (i < exchanged) {
-            fastllm::SwapBlock32Home(group, cache, a.key, a.slot, destination, stream);
-            if (i + 1 == exchanged && concurrent) {
-                checkCudaErrors("MoE exchange publish", transfer.finishExclusive());
-            }
-        } else
-#endif
         if (!group.rawHostWeights.empty()) {
             CopyRawHostExpert(group,table,expert,destination,stream);
         } else if (NativeGlmGGUFRecords(group) || NativeStandardGGUFRecords(group)) {
@@ -6478,12 +6539,21 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         if(budget) cache.frequencyUploadBytes += layout.recordStride;
     }
     checkCudaErrors("MoE global admission publish", transfer.commit());
+    if (budget || duplex) checkCudaErrors("MoE upload end", cudaEventRecord(cache.frequencyUploadEnd, stream));
     if(budget) {
-        checkCudaErrors("MoE upload end",cudaEventRecord(cache.frequencyUploadEnd,stream));
         cache.frequencyCreditUs=std::max(0.0,cache.frequencyCreditUs-
             cache.frequencyUploadBytes*budget->uploadUsPerByte);
     }
-    checkCudaErrors("MoE admission fence", transfer.fence());
+    if (endOfForward && exchanged && concurrent && cache.mappedBlock32Swap &&
+        !budget && cache.ep.keys.empty()) {
+        // finishExclusive() has recorded frequencyReadersDone immediately
+        // after publishing the new homes. Keep the ordinary tail fence and
+        // move only the host wait to the next access to this target cache.
+        checkCudaErrors("Block32 tail fence", cudaEventRecord(cache.admissionDone, stream));
+        cache.swapPending = true;
+    } else {
+        checkCudaErrors("MoE admission fence", transfer.fence());
+    }
     checkCudaErrors("MoE admission restore device", cudaSetDevice(previousDevice));
     return count;
 }
@@ -6497,7 +6567,7 @@ static void EndDeviceMoeDecode(DeviceCache &cache) {
     if (cache.frequencyGroup && cache.frequencyGroup->layout.deepSeekV41 &&
         cache.frequencyGroup->expertDevices.empty() && Dsv41GpuCacheRequested()) return;
     if (cache.frequency && cache.frequencyActive) {
-        EndMoeFrequencyStep(cache);
+        EndMoeFrequencyStep(cache, true);
         return;
     }
     if (!cache.decode) return;

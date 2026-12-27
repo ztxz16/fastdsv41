@@ -875,7 +875,11 @@ struct NativeMoeMailbox {
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
         __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
-        cache.frequency->Observe(w.table * layout.experts, box.ids(), w.routes);
+        // Duplex target: count reuse across verifier tokens, but still
+        // deduplicate routes within each token. Only admit at step end.
+        const int stride = cache.mappedBlock32Swap ? w.topk : w.routes;
+        for (int i = 0; i < w.routes; i += stride)
+            cache.frequency->Observe(w.table * layout.experts, box.ids() + i, stride);
         const int cpuRoutes = activeRoutes - w.hits - w.stagedRoutes;
         if (group.exchange) {
             const double cpuUs = RunExchangeCpu(w, layout, cpuRoutes);
