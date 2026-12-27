@@ -4226,10 +4226,11 @@ namespace fastllm {
                                                MultiCudaDsparkMarkovRequest *markov, bool draftFp8) {
         if (markov) markov->completed = false;
         const bool native = weight.dataType == DataType::BFLOAT16 && input.dataType == DataType::BFLOAT16;
+        const bool quantized = weight.dataType == DataType::DATA_GGUF_FORMAT || weight.dataType == DataType::EXL3;
         if (input.multiDeviceData || input.dataDevice != DataDevice::CUDA || !input.cudaData ||
             input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != weight.dims[1] ||
             (input.dataType != DataType::FLOAT32 && input.dataType != DataType::BFLOAT16) ||
-            (!native && weight.dataType != DataType::FLOAT32 && weight.dataType != DataType::DATA_GGUF_FORMAT) ||
+            (!native && weight.dataType != DataType::FLOAT32 && !quantized) ||
             MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_NCCL")) return false;
         std::vector<int> devices; std::map<int, int> ratios;
         FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
@@ -4273,7 +4274,7 @@ namespace fastllm {
             // Remember an unsupported checkpoint in the same workspace so the
             // ordinary FP32 fallback does not retry a weight scan every token.
             state->compact = native || compact;
-            if (!state->compact && weight.dataType != DataType::DATA_GGUF_FORMAT) state->type = DataType::FLOAT32;
+            if (!state->compact && !quantized) state->type = DataType::FLOAT32;
             for (size_t index = 0; index < devices.size(); ++index) {
                 const int device = devices[index];
                 auto &rank = state->ranks[index];
@@ -4325,7 +4326,7 @@ namespace fastllm {
                     rank.input, native ? localWeight : rank.compactWeight, rank.output),
                     "MultiCuda BF16 projection with FP32 output failed.");
             } else if (state->type == DataType::BFLOAT16) {
-                // Preserve the ordinary GGUF linear's activation/output dtype
+                // Preserve the ordinary quantized linear activation/output dtype
                 // before gathering FP32 logits into the persistent buffer.
                 DoCudaLinear(rank.input, localWeight, *GetEmptyData(), rank.linearOutput);
                 FastllmBF16ToFloat(rank.linearOutput.cudaData, rank.output.cudaData, rank.linearOutput.Count(0));

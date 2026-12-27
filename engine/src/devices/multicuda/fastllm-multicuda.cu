@@ -40,6 +40,7 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "gguf.h"
+#include "exl3.h"
 
 #include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/cpudevice.h"
@@ -620,6 +621,7 @@ static size_t GetRowContiguousNumaGateUpRowBytes(const fastllm::Data &data, int 
 
 static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
     int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
+    if (data.dataType == fastllm::EXL3) unit = LcmInt(unit, 128);
     if (data.dataType == fastllm::DataType::FP8_E4M3) {
         int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
         if (blockSize > 0) {
@@ -818,14 +820,15 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
 
         if (srcOnGpu) {
             uint64_t bytes = data.GetBytes();
-            // Unpacked immutable model matrices need one allocation per rank,
-            // not an additional source allocation on the loading device.
+            // Immutable model matrices (including self-contained EXL3
+            // records) need one allocation per rank, not a second root copy.
             // Transfer ownership only after every peer copy has been issued.
             const bool transfer = data.isModelWeight && !data.isFake && !data.cudaDataBorrowed &&
                 !data.IsRepacked && !data.cpuData && !data.cudaWorkspace && data.expansionDims.empty() &&
                 data.dims.size() == 2 && data.expansionBytes >= bytes &&
                 data.extraCudaData.empty() && data.extraCudaHalfData.empty() &&
-                (data.dataType == fastllm::FP8_E4M3 || data.dataType == fastllm::FLOAT32);
+                (data.dataType == fastllm::FP8_E4M3 || data.dataType == fastllm::FLOAT32 ||
+                 data.dataType == fastllm::EXL3);
             fastllm::Data *owner = nullptr;
             for (int device : devices) {
                 FastllmCudaSetDevice(device);
@@ -1057,6 +1060,66 @@ DivisionScheme BuildMultiCudaColumnSplitScheme(fastllm::Data &weight, std::vecto
     return divisionScheme;
 }
 
+// An EXL3 part is [K/16, N * twiceBits bytes], suh[K], svh[N].
+// Each 128-wide rotation must stay intact. Gate/up are separate parts
+// with independent scales; grouped WoA owns one entire part per group.
+static cudaError_t SplitExl3(const fastllm::Data &weight, const fastllm::Data &local,
+        const std::vector<std::pair<int, int>> &ranges, int axis,
+        const void *source, void *destination, cudaMemcpyKind kind, int device, int root) {
+    const auto *src = static_cast<const uint8_t *>(source);
+    auto *dst = static_cast<uint8_t *>(destination);
+    const bool grouped = weight.dims.size() == 3;
+    const int parts = weight.blockM, bits = weight.blockK;
+    const int n = grouped ? weight.dims[1] : weight.dims[0] / parts;
+    const int k = weight.dims.back();
+    const size_t stride = fastllm::Exl3PartBytes(n, k, bits);
+    if (grouped) {
+        for (auto [lo, hi] : ranges) {
+            const size_t bytes = (hi - lo) / n * stride;
+            if (!bytes) continue;
+            auto status = cudaMemcpy(dst, src + lo / n * stride, bytes, kind);
+            if (status != cudaSuccess) return status;
+            dst += bytes;
+        }
+        return cudaSuccess;
+    }
+
+    const int rows = local.dims[0] / parts, cols = local.dims[1];
+    const size_t localStride = fastllm::Exl3PartBytes(rows, cols, bits);
+    for (int p = 0; p < parts; ++p, src += stride, dst += localStride) {
+        const auto *su = src + stride - 2 * (k + n);
+        auto *du = dst + localStride - 2 * (cols + rows);
+        // The unsplit dimension retains its original scale vector.
+        auto status = axis == 0 ? cudaMemcpy(du, su, 2 * k, kind) :
+            cudaMemcpy(du + 2 * cols, su + 2 * k, 2 * n, kind);
+        if (status != cudaSuccess) return status;
+        int at = 0;
+        for (auto [begin, end] : ranges) {
+            const int lo = axis ? begin : std::max(begin, p * n) - p * n;
+            const int hi = axis ? end : std::min(end, (p + 1) * n) - p * n;
+            if (hi <= lo) continue;
+            const int count = hi - lo;
+            if (at + count > (axis ? cols : rows))
+                return cudaErrorInvalidValue;
+            if (axis == 0) {
+                status = FastllmCudaMemcpy2D(dst + size_t(at) * bits, size_t(rows) * bits,
+                    src + size_t(lo) * bits, size_t(n) * bits, size_t(count) * bits, k / 16,
+                    kind, device, root);
+                if (status == cudaSuccess)
+                    status = cudaMemcpy(du + 2 * (cols + at), su + 2 * (k + lo), 2 * count, kind);
+            } else {
+                const size_t line = size_t(n) * bits;
+                status = cudaMemcpy(dst + (at / 16) * line, src + (lo / 16) * line, (count / 16) * line, kind);
+                if (status == cudaSuccess) status = cudaMemcpy(du + 2 * at, su + 2 * lo, 2 * count, kind);
+            }
+            if (status != cudaSuccess) return status;
+            at += count;
+        }
+        if (at != (axis ? cols : rows)) return cudaErrorInvalidValue;
+    }
+    return cudaSuccess;
+}
+
 bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias, 
                     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
                     bool explicitDeviceRatios, bool directLocalMemory) {
@@ -1086,6 +1149,27 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
     }
     fastllm::AssertInFastLLM(weight.dataType != fastllm::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
                              "GGUF weight \"" + weight.name + "\" is missing ggmlType before multicuda split.\n");
+    const bool exl3 = weight.dataType == fastllm::EXL3;
+    const bool groupedExl3 = exl3 && weight.dims.size() == 3;
+    if (exl3) {
+        fastllm::Exl3StorageBytes(weight);
+        fastllm::AssertInFastLLM(!groupedExl3 || (splitAxis == 0 && bias.dims.empty()),
+            "EXL3: grouped weights split only across complete output groups.");
+        const int limit = splitAxis ? weight.dims[1] :
+            groupedExl3 ? weight.dims[0] * weight.dims[1] : weight.dims[0];
+        const int unit = groupedExl3 ? weight.dims[1] : 128;
+        for (int device : multiCudaCurrentDevices) {
+            int last = 0;
+            for (auto [lo, hi] : divisionScheme.at(device)) {
+                fastllm::AssertInFastLLM(lo >= 0 && lo <= hi && hi <= limit && !(lo % unit || hi % unit),
+                    "EXL3: split crosses a rotation or group boundary in " + weight.name);
+                if (splitAxis == 0 && !groupedExl3 && weight.blockM > 1) {
+                    fastllm::AssertInFastLLM(lo >= last, "EXL3: projections must retain their order.");
+                    last = hi;
+                }
+            }
+        }
+    }
     bool useCpuWeightSource = weight.cpuData != nullptr;
     if (!useCpuWeightSource &&
         (weight.dataDevice != fastllm::DataDevice::CUDA || weight.cudaData == nullptr ||
@@ -1156,6 +1240,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         }
         state = cudaMemcpy(cudaBiasData, (uint8_t *) bias.cudaData, biasBytes, cudaMemcpyDeviceToDevice);
     }
+    // A freshly staged root tensor can still have a pending upload. A peer
+    // that owns its first groups (layer rotation) must not race that producer.
+    const bool exl3GpuSource = exl3 && (!useCpuWeightSource || hasBias);
+    if (state == cudaSuccess && exl3GpuSource) state = cudaStreamSynchronize(cudaStreamPerThread);
     if (state != cudaSuccess) {
         if (cudaBiasData != nullptr) {
             FastllmCudaFree(cudaBiasData);
@@ -1178,11 +1266,21 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             len += it.second - it.first;
         }
 
+        const auto copyExl3 = [&](void *dst) {
+            return SplitExl3(weight, *weight.multiDeviceDatas.at(deviceId), div, splitAxis,
+                sourceWeightData, dst, GetCudaMemcpyType(mallocType, sourceWeightType), deviceId, rootDevice);
+        };
         void *deviceWeightData;
         float *deviceBiasData;
         cudaError_t state = cudaSuccess;
         if (splitAxis == 0) {
-            weight.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(weight, {len, m});
+            if (groupedExl3) {
+                auto *local = CreateMultiCudaLocalTensor(weight, {len / m, m, weight.dims[2]});
+                local->blockM = len / m;
+                weight.multiDeviceDatas[deviceId] = local;
+            } else {
+                weight.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(weight, {len, m});
+            }
             if (directLocalMemory) {
                 weight.multiDeviceDatas[deviceId]->directMemory = true;
             }
@@ -1192,7 +1290,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
             bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
             SetLocalQKVPackMeta(weight.multiDeviceDatas[deviceId], weight, div);
-            weight.multiDeviceDatas[deviceId]->Allocate();
+            weight.multiDeviceDatas[deviceId]->Allocate(!exl3);
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
@@ -1209,6 +1307,17 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 // handled by the common error path below
             } else if (emptyShard) {
                 // This can happen when the number of GPUs is larger than the number of aligned TP blocks.
+            } else if (exl3) {
+                state = copyExl3(deviceWeightData);
+                if (hasBias && state == cudaSuccess) {
+                    for (auto [lo, hi] : div) {
+                        if (hi == lo) continue;
+                        state = cudaMemcpy(deviceBiasData + curLen, cudaBiasData + lo,
+                            (hi - lo) * sizeof(float), GetCudaMemcpyType(mallocType, 1));
+                        if (state != cudaSuccess) break;
+                        curLen += hi - lo;
+                    }
+                }
             } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884) {
                 // Codes are contiguous in 32-output tiles. FP16 scales are [K/16, N].
                 auto *src = static_cast<const uint8_t*>(sourceWeightData);
@@ -1463,7 +1572,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             bias.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(bias, hasBias ? std::vector<int>{k} : std::vector<int>{});
             bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
             bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
-            weight.multiDeviceDatas[deviceId]->Allocate();
+            weight.multiDeviceDatas[deviceId]->Allocate(!exl3);
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
@@ -1480,6 +1589,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 // handled by the common error path below
             } else if (emptyShard) {
                 // This can happen when the number of GPUs is larger than the number of aligned TP blocks.
+            } else if (exl3) {
+                state = copyExl3(deviceWeightData);
             } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884) {
                 auto *src = static_cast<const uint8_t*>(sourceWeightData);
                 auto *dst = static_cast<uint8_t*>(deviceWeightData);
@@ -1722,6 +1833,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             }
         }
 
+        // Peer D2D copies need not block the host. Do not return the
+        // source to the root pool while another rank can still read it.
+        if (state == cudaSuccess && exl3GpuSource && deviceId != rootDevice && mallocType != 0)
+            state = cudaStreamSynchronize(cudaStreamPerThread);
         if (cudaSuccess != state) {
             if (cudaBiasData != nullptr) {
                 FastllmCudaFree(cudaBiasData);
@@ -1732,10 +1847,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             return false;
         }
     }
-    if (cudaBiasData != nullptr) {
-        FastllmCudaFree(cudaBiasData);
-        cudaBiasData = nullptr;
-    }
+    if (cudaBiasData != nullptr) FastllmCudaFree(cudaBiasData);
 
     if (weight.dataType == fastllm::DataType::FP8_E4M3) {
         for (int i = 0; i < multiCudaCurrentDevices.size(); i++) {
@@ -1749,9 +1861,6 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 len += it.second - it.first;
             }
 
-            float *cudaScales;
-            float *cudaMins;
-            uint8_t *cudaZeropoints;
             auto curDevice = weight.multiDeviceDatas[deviceId];
             curDevice->blockK = weight.blockK;
             curDevice->blockM = weight.blockM;
@@ -1877,9 +1986,6 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     len += it.second - it.first;
                 }
 
-                float *cudaScales;
-                float *cudaMins;
-                uint8_t *cudaZeropoints;
                 auto curDevice = weight.multiDeviceDatas[deviceId];
                 if (splitAxis == 0) {
                     curDevice->group = weight.group;
@@ -2008,16 +2114,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         }
     }
 
-    if (cudaSuccess != state) {
-        checkCudaErrors("Error: CUDA error when split weight!", state);
-        return false;
-    }
-
     cudaSetDevice(rootDevice);
     FastllmCudaFree(weight.cudaData);
-    if (cudaBiasData != nullptr) {
-        FastllmCudaFree(cudaBiasData);
-    }
     ClearGGUFExtraCudaCaches(weight);
     weight.cudaData = nullptr;
     // Preserve the actual (possibly layer-balanced) weight ranges for later
