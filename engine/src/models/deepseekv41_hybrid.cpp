@@ -72,7 +72,10 @@ namespace fastllm {
 
     bool DeepSeekV41Model::CanMountHybridExchange() const {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
-        return executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 && maxBatch == 1 &&
+        const bool draftOnly = maxBatch > 1 && v41DsparkEnabled && draftPlacement == DraftPlacement::Resident &&
+            dsv41::loadOptions().exchangeLimit < INT_MAX && v41DsparkTpDevices.empty() &&
+            V41DeviceMapCudaDeviceCount(deviceMap) == 1;
+        return executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 && (maxBatch == 1 || draftOnly) &&
             dsv41::loadOptions().exchangeLimit > 0 && V41DeviceMapUsesCuda(deviceMap) &&
             NumasMoeGpuPrefillEnabled() && GetCudaSharedExpert() && !V41ReferenceMathEnabled() &&
             !std::getenv("FASTLLM_DSV41_DUMP_DIR");
@@ -84,6 +87,12 @@ namespace fastllm {
     void DeepSeekV41Model::MountHybridExchange() {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         if (!moeExpertCacheAttempted || !CanMountHybridExchange()) return;
+        // Never retire a mutable target home across concurrent requests.
+        // MountBlock32Exchange also requires a complete, fixed draft cache.
+        if (maxBatch > 1) {
+            MountBlock32Exchange(v41DsparkMoeWeights, 0, true);
+            return;
+        }
         // Match the registration order in BeginHybridMoeStep. Layers already
         // resident on CUDA have no cache keys and no host homes to retire.
         std::vector<std::vector<Data *>> host;

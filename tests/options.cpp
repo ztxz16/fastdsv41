@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "launch_policy.h"
 #include <cassert>
 #include <stdexcept>
 
@@ -8,7 +9,63 @@ static ds::Options parse(std::vector<std::string> args) {
     return ds::parse(int(argv.size()), argv.data());
 }
 
+static void hubPlacement() {
+    using namespace fhlaunch;
+    Weights w;
+    w.fixed=9231; w.experts=282285; w.table=193666; w.vision=786; w.draft=681;
+    w.draftLimit=5; w.maxContext=1048576; w.quantMethod=DeepSeek::nativeLayout;
+    Request request(fhlaunch::parse(R"({"schema":1,"sm":120,"gpu_mib":66073,"host_mib":327680})"));
+    Size gs=0,hs=0;
+    auto plans=[&](int gib) {
+        request.host=gib*1024;
+        auto choices=search<DeepSeek>(request,w,gs,hs);
+        for(const auto &p:choices) assert(p.host<=request.host && p.peak()<=request.budget);
+        return choices;
+    };
+    auto launch=[&](int gib) {
+        auto choices=plans(gib);
+        assert(!choices.empty());
+        auto args=choices.front().args;
+        args.insert(args.begin(),{"run","model"});
+        return ::parse(args);
+    };
+    auto normal=launch(320);
+    assert(normal.layers==40 && normal.cache==42 && normal.hostMB==8192 && normal.exchangeLimit==INT_MAX);
+    auto low=launch(254);
+    assert(low.layers==40 && low.cache==42 && low.hostMB==4096 && low.mapEngram);
+    assert(low.dspark==5 && low.directExchange && low.exchangeLimit==1724 && low.context==32768 && low.history);
+    request.sm=89;
+    auto legacy=launch(254);
+    assert(legacy.layers==35 && legacy.cache==8 && !legacy.directExchange && legacy.exchangeLimit==384);
+    request.sm=120;
+    auto fallback=launch(248);
+    assert(!fallback.dspark && fallback.layers==34 && fallback.cache==2);
+    assert(plans(240).empty() && hs>0);
+    request.batch=8;
+    assert(launch(254).dspark==0);
+    request.width=5;
+    assert(plans(254).empty());
+    auto multi=launch(262);
+    assert(multi.batch==8 && multi.dspark==5 && multi.layers==36 && multi.exchangeLimit==384);
+    request.batch=1;
+    request.engram="cpu";
+    assert(plans(254).empty());
+    request.engram="auto";
+    request.cards=2;
+    assert(plans(254).empty());
+    request.cards=1;
+    request.context=65536;
+    assert(plans(254).empty());
+    request.context=0;
+    request.budget=32768;
+    assert(plans(254).empty());
+    request.budget=66073;
+    w.quantMethod.clear();
+    assert(plans(254).empty());
+}
+
 int main() {
+    hubPlacement();
     // 42 GiB holds 2013 target slots, of which 64 must remain loanable.
     auto atLimit = parse({"run","model","--context","32768","--engram","mmap",
                           "--cache","42","--exchange","load:1949"});

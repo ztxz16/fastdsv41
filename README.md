@@ -108,6 +108,9 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 
 - FastLLM Hub Engine API v1 提供 `GET /v1/capabilities` 查询当前实例、协议、上下文与并发上限。`GET /metrics` 返回 Metrics v1 JSON，包括活跃请求、累计用量、逻辑 KV、推测解码与最近一次耗时。按 `instance` 区分重启，未采集字段为 `null`。DSpark 计数扣除热身。逻辑 KV 读取已提交的调度进度，调度锁忙时为空。
 - 在 FastLLM Hub 节点设置可执行文件路径 `FASTLLM_HUB_FASTDSV41` 和本地权重目录 `FASTLLM_HUB_FASTDSV41_DIR`，均使用绝对路径。用 `fastllm-hub run deepseek-v41 --dry-run` 预览启动方案。独立运行可用 `fastdsv41 --hub-help` 查看统一参数。
+- 单卡原版 1214 MXFP4 的 Hub 方案在主存预算不足时可从专家缓存预算中划出显存独占的专家。适用于 mmap Engram、上下文不超过 32K、并发不超过 8、chunk 不超过 4096 且未指定 KV 换出。预算是估计值，不是进程硬限制，需另留系统和文件缓存空间。
+- SM120 单请求、FP4 KV、DSpark 下，显存够用时按主存缺口选择 `--exchange load:N`。N 至少为 384，扣除草稿后还须留出 64 个主专家槽供 Prefill 复用。加载时将 N 个主专家直接写入缓存，草稿在预热前全驻留。日志中 `direct` 表示从未分配主存副本，`released` 表示释放已有副本。仅直传主模型在布局允许时按交换耗时、草稿窗口与复用情况调整替换数，每轮最多 32 个；普通 `--exchange N` 和双卡路径不使用此策略。直传后若无法安全挂载，启动会报错，不会读取缺失的主存权重。
+- 不满足直传条件时，规划器仍可按整层放入显存，`expert_cache` 包含整层权重和剩余缓存；多并发不交换主模型的动态槽。自动模式可能回退到无推测；要强制保留草稿可指定 `--speculative dspark`。
 - 只监听回环地址，不带认证与 TLS。HTTP/1.1，单次连接一个请求，POST 用 Content-Length，正文不超过 8 MiB。不支持 chunked 请求体。另有 `GET /v1/models`、`POST /tokenize` 和 `POST /v1/completions`（prompt 为原文或 token 数组）。一个进程只加载一个模型。
 - 常用参数：`max_tokens` / `max_completion_tokens`、`min_tokens`、`temperature`、`top_p`、`top_k`、`repetition_penalty`、`last_n`、`stop_token_ids`、`stop`。默认贪心。HTTP 生成接口对非零 `frequency_penalty`、`presence_penalty` 返回 400，乘法重复惩罚请用 `repetition_penalty`。离线套件保留原有别名。字符串停止按解码字节跨批匹配；用量和 ids 计最后一次已取出的整批（可包含停止串及其后本批 token），返回文本不含停止串。
 - 消息支持 system / user / assistant / tool、文本块、`thinking`、`enable_thinking`、`reasoning_effort`（none/low/high/max 或 1–100）、`chat_template_kwargs.enable_thinking`。思考内容在聊天 API 单列为 `reasoning_content`；CLI 保留完整解码文本。
