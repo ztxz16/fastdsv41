@@ -174,6 +174,21 @@ build/fastdsv41 "$EXL3" --threads 120 --load-threads 48 --layers 40 --engram cpu
 - 快速迭代可用 `--engram mmap`。表只读映射，按需缺页，文件必须保留且不得改写或截断。冷盘或内存紧张时可能拖慢首轮；映射失败退回常驻读取。正式部署优先使用 `cpu`。
 - 短窗口对支持的 mul1 格式直接读压缩权重，按 128 元素旋转，保持原有精度边界。其他位宽、非标准布局或受限线程池仍走原实现。
 
+### EXL3 双卡混推
+
+1214 EXL3 2.9 bpw 复用同上版本的 Engram。下例按每卡可用 24 GiB、单请求、固定 DSpark 5 配置。先用约 4K 输入、32 个输出 token 的一条代表性请求预热，再跑实际请求；不要把整个测试集放到 `--warm`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 build/fastdsv41 "$EXL3" --tp 2 --cache 11,13 --chunk 4096 \
+  --threads 96 --load-threads 48 --layers 40 --engram cpu --exchange off \
+  --kv fp4 --context 73728 --batch 1 --dspark 5 --confidence 0 \
+  --device-mb 1280 --host-mb 16384 --warm "$WARM" --suite "$SUITE"
+```
+
+- 优先长提示可将第一行的并行和缓存参数替换为 `--pp 2 --cache 13,14 --chunk 8192`。若仍需 TP2，可用 `--tp 2 --cache 10,11 --chunk 8192`。不要只放大分块而保留原缓存预算。
+- `--cache` 按可见设备顺序指定每卡专家预算（GiB），**包含**草稿。兼容的等长 EXL3 草稿记录在预算允许时自动驻留，TP2 使用首卡，PP2 使用末卡。本例 384 个草稿专家共约 6.34 GiB。预算不足或布局不兼容时保留按需缓存和主机计算。
+- 上述预算在 SM120 上按 SM86 算子路径、每卡限制 24 GiB 验证，并非实卡通用默认值。若有桌面占用或增加上下文、并发或工作区，请先调低对应卡的 `--cache`。
+
 ### 已知边界
 
 引擎面向单机部署。参数能否组合使用取决于模型、精度、设备和可用内存。封池可阻止项目对象的直接分配和池外回退。第三方共享库内部仍可能分配内存。

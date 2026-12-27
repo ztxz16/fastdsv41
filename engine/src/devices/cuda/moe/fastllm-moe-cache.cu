@@ -1886,7 +1886,11 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     // leave SMs free for draft layers and foreground kernels.
     if (properties.major == 7 && properties.minor == 5) cache.admissionCopyBlocks = 16;
     else if (properties.major >= 12 && group.layout.deepSeekV41) cache.admissionCopyBlocks = 32;
-    if (!ppPlacement || group.fullyResident) PreloadCompleteNativeCache(group, cache);
+    // EXL3 draft tables can have a single owner even when the verifier
+    // spans several GPUs. Partial tables retain the normal admission path.
+    if (!ppPlacement || group.fullyResident || (group.layout.weightType == fastllm::EXL3 &&
+            std::all_of(group.cacheDevices.begin(), group.cacheDevices.end(), [=](int d) { return d == device; })))
+        PreloadCompleteNativeCache(group, cache);
     fastllm::AssertInFastLLM(!group.fullyResident || cache.completeNative,
         "resident draft: failed to populate the complete draft expert cache");
     if (canBorrowReservation && cache.slotOffsets && cache.mappedKeyToSlot) {

@@ -2945,12 +2945,17 @@ namespace fastllm {
         std::unique_lock<std::mutex> graphLock(v41CudaGraphMutex, std::defer_lock);
         const std::vector<int> graphDevices = v41DsparkTpDevices.empty()
             ? std::vector<int>{FastllmCudaGetDevice()} : v41DsparkTpDevices;
-        // A forced resident TP draft keeps every routed expert on its root.
+        // Native resident and auto-placed EXL3 TP drafts can run entirely on the root.
         // Capture those local kernels with the existing TP attention/head;
         // they need neither CPU mailboxes nor the packet-output restriction.
-        residentDraft = v41DsparkTpDevices.empty() || draftPlacement == DraftPlacement::Resident;
-        if (residentDraft) for (auto &table : v41DsparkMoeWeights)
-            residentDraft &= FastllmCudaMoeCacheFullyResident(table.data(), int(table.size()));
+        const bool autoExl3 = draftPlacement == DraftPlacement::Auto && v41DsparkTpDevices.size() == 2;
+        if (v41DsparkTpDevices.empty() || draftPlacement == DraftPlacement::Resident || autoExl3) {
+            residentDraft = !v41DsparkMoeWeights.empty() &&
+                std::all_of(v41DsparkMoeWeights.begin(), v41DsparkMoeWeights.end(), [autoExl3](auto &table) {
+                    return (!autoExl3 || (table.size() >= 4 && table[2] && table[2]->dataType == EXL3)) &&
+                        FastllmCudaMoeCacheFullyResident(table.data(), int(table.size()));
+                });
+        }
         // The draft backbone keeps its host experts on the root even with TP
         // attention/head. EP keeps its persistent packet path; native children
         // must all belong to that same root cache owner.

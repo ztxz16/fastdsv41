@@ -89,8 +89,8 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         MoeCacheConfig cache;
         cache.replacementMargin = 4;
         SetMoeCacheConfig(cache);
-    } else if (!o.gpu && o.tp == 1 && o.pp == 1 && o.dspark > 0 && o.graph &&
-               (ggufDraft || !gguf)) {
+    } else if (!o.gpu && o.dspark > 0 && o.graph && (ggufDraft || !gguf) &&
+               (ranks == 1 || (dualExl3 && o.batch == 1))) {
         // A verifier sees several consecutive tokens at once. Require a
         // margin before replacing a resident expert on a change of topic.
         MoeCacheConfig cache;

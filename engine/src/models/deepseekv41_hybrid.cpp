@@ -201,8 +201,10 @@ namespace fastllm {
                 for (int stage = 0; stage < int(draftWeights.size()); ++stage) {
                     const int layer = std::max(0, block_cnt - v41DsparkLayers + stage);
                     const std::string pre = "mtp." + std::to_string(stage) + ".ffn";
-                    if (!UsesHostMoe(SelectSpecialWeightDevice(pre + ".experts.0.gateup.weight", layer)) ||
-                        (!MoeHasNativeFp32Output(draftWeights[stage][2], HybridMoeMath::DeepSeekV41) &&
+                    const auto &table = draftWeights[stage];
+                    if (table.size() < 4 || table.size() % 2 || !table[2] || !table[3] ||
+                        !UsesHostMoe(SelectSpecialWeightDevice(pre + ".experts.0.gateup.weight", layer)) ||
+                        (!MoeHasNativeFp32Output(table[2], HybridMoeMath::DeepSeekV41) &&
                          !quantizedLinearNames.count(pre + ".experts.0.w1.weight"))) {
                         draftWeights.clear(); break;
                     }
@@ -272,21 +274,42 @@ namespace fastllm {
                 // PP places the draft after the final target stage.
                 draftDevice = tp ? v41DsparkTpDevices.front() :
                     stages.empty() ? FastllmCudaGetDevice() : stages.back().device;
-                const uint64_t reserve = draftBytes + record;
+            } else if (automaticDraft && supported && compatible && draftType == EXL3 &&
+                       maxBatch == 1 && record && record % 128 == 0 &&
+                       (tp ? tpOwners.size() == 2 && tpOwners == v41DsparkTpDevices :
+                             stages.size() == 2 && hybridMoeStageOwned)) {
+                // EXL3 keeps the draft local even with a TP head. Reserve only
+                // complete, uniform records and leave at least 1/4 for target.
+                // Under pressure the backend can still admit a partial table.
+                const int owner = tp ? tpOwners.front() : stages.back().device;
+                const uint64_t budget = GetMoeCudaCacheDeviceBytes(owner);
+                const auto uniform = [record](const auto &table) {
+                    for (size_t i = 2; i < table.size(); i += 2) {
+                        auto *gu = table[i], *down = table[i + 1];
+                        if (!gu || !down || gu->dataType != EXL3 || down->dataType != EXL3 ||
+                            gu->GetBytes() + down->GetBytes() != record) return false;
+                    }
+                    return true;
+                };
+                if (draftBytes <= budget - budget / 4 &&
+                    std::all_of(draftWeights.begin(), draftWeights.end(), uniform)) draftDevice = owner;
+            }
+            if (draftDevice >= 0) {
+                const uint64_t reserve = fullDraft ? draftBytes + record : draftBytes;
                 AssertInFastLLM(GetMoeCudaCacheDeviceBytes(draftDevice) >= reserve,
                     "resident draft: draft GPU cache budget is too small; increase --cache");
                 for (int device = 0; device < FastllmCudaGetDeviceCount(); ++device) {
                     draftBudgets[device] = device == draftDevice ? reserve : 0;
                     mainBudgets[device] = GetMoeCudaCacheDeviceBytes(device) - draftBudgets[device];
                 }
-                // A fully resident draft takes slots only on the root. Divide
+                // A resident TP draft takes slots only on the root. Divide
                 // uniform host layers by the remaining target cache capacity.
                 bool uniform = tpOwners.size() == 2 && block_cnt > 1 && tpOwners == v41DsparkTpDevices &&
                     weights.size() >= size_t(block_cnt);
                 for (int i = 0; uniform && i < block_cnt; ++i) {
                     const auto &table = weights[i];
                     uniform = UsesHostMoe(SelectMoeDeviceForLayer(i)) && table.size() >= 4 && table[2] && table[3] &&
-                        table[2]->dataType == NVFP4_BLOCK_32_E8M0 && table[3]->dataType == NVFP4_BLOCK_32_E8M0 &&
+                        table[2]->dataType == draftType && table[3]->dataType == draftType &&
                         table[2]->dims == weights.front()[2]->dims && table[3]->dims == weights.front()[3]->dims;
                 }
                 if (uniform) {
@@ -294,10 +317,12 @@ namespace fastllm {
                     if (left > 0 && right > 0)
                         hybridMoeTpSplit = std::clamp(int(block_cnt * left / (left + right) + 0.5), 1, block_cnt - 1);
                 }
+            }
+            if (fullDraft) {
                 // Explicit byte reservations replace payload-proportional sharing.
                 draftFraction = 1.0;
                 printf("[Fastllm] DSpark full GPU residency: device %d, %.3f GiB reserved within the expert cache budget.\n",
-                    draftDevice, reserve / double(1ULL << 30));
+                    draftDevice, draftBudgets.at(draftDevice) / double(1ULL << 30));
             }
             if (automaticDraft && !tp && FastllmCudaGetDeviceCount() == 1 && draftBytes && compatible &&
                 (draftType == EXL3 || nativeDraft)) {
@@ -350,14 +375,13 @@ namespace fastllm {
                     "CUDA shared experts and ordinary math; using the configured backend.\n");
             }
             if (supported && !draftWeights.empty()) {
-                HybridMoeCachePlan draftCache(HybridMoeMath::DeepSeekV41, swiglu_limit,
-                    draftFraction);
+                HybridMoeCachePlan draftCache(HybridMoeMath::DeepSeekV41, swiglu_limit, draftFraction);
+                const int owner = draftDevice < 0 && !tpOwners.empty() ? tpOwners.front() : draftDevice;
                 for (size_t stage = 0; stage < draftWeights.size(); ++stage) {
                     auto &table = draftWeights[stage];
                     table[0] = table[1] = nullptr;
                     draftCache.Add(table, SelectSpecialWeightDevice("mtp." + std::to_string(stage) +
-                        ".ffn.experts.0.gateup.weight", std::max(0, block_cnt - v41DsparkLayers + int(stage))),
-                        fullDraft ? draftDevice : tpOwners.empty() ? -1 : tpOwners.front());
+                        ".ffn.experts.0.gateup.weight", std::max(0, block_cnt - v41DsparkLayers + int(stage))), owner);
                 }
                 if (!draftCache.Prepare([this] { WarmupNumaMoeWeights(true); }, false, draftBudgets, fullDraft)) {
                     AssertInFastLLM(!fullDraft, "resident draft: complete draft expert cache preparation failed");
