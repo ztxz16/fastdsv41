@@ -54,6 +54,7 @@ add_library(dsv41_engine SHARED
     src/devices/cuda/cudaworkspace.cpp
     src/devices/cuda/fastllm-cuda-mtp.cu
     src/devices/cuda/fastllm-cuda-sampling.cu
+    src/devices/cuda/fastllm-cuda-speculative-sampling.cu
     src/devices/cuda/fastllm-cuda-vision.cu
     src/devices/cuda/fastllm-cuda.cu
     src/devices/cuda/fastllm-ggml-cuda.cu
@@ -273,7 +274,7 @@ get_target_property(all dsv41_engine SOURCES)
 foreach(src IN LISTS all)
     if(src MATCHES "[.]cu$")
         if(DSV41_PARALLEL_NVCC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
-            if(src MATCHES "/(fastllm-moe-gguf-cache|naive-n05-kernels|fastllm-gguf-t8-extended-iq2|fastllm-gguf-mmvq-k|fastllm-cuda)[.]cu$")
+            if(src MATCHES "/(fastllm-moe-gguf-cache|naive-n05-kernels|fastllm-gguf-t8-extended-iq2|fastllm-gguf-mmvq-k|fastllm-cuda|fastllm-cuda-speculative-sampling)[.]cu$")
                 set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS "--split-compile=16")
             elseif(src MATCHES "/(fastllm-(gguf-|linear-fp8|moe-|ggml-cuda)|exl3[.]cu|deepseekv41-kernels)")
                 set_property(SOURCE ${src} APPEND PROPERTY COMPILE_OPTIONS "--split-compile=4")
