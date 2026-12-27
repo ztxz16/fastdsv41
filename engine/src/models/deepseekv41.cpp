@@ -7705,9 +7705,12 @@ namespace fastllm {
                 } else {
                     logits.ToDevice(DataDevice::CPU);
                 }
-                gateBias.ToDevice(DataDevice::CPU);
+                // Text graphs capture the gate bias by address. Image routing
+                // must read a copy, not move the weight out of those graphs.
+                Data cpuBias;
+                V41ReplicaToCpu(cpuBias, gateBias, f.tpDevices);
                 const float *raw = (const float*)logitsCpu->cpuData;
-                const float *bias = (const float*)gateBias.cpuData;
+                const float *bias = (const float*)cpuBias.cpuData;
                 std::vector<int> indices((uint64_t)f.seqlen * num_experts_per_tok);
                 std::vector<float> scores((uint64_t)f.seqlen * num_experts_per_tok);
                 std::vector<float> original(num_experts), select(num_experts);

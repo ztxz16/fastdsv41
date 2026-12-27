@@ -56,6 +56,7 @@ struct Result {
 struct Runtime {
     Options o;
     std::unique_ptr<fastllm::basellm> model;
+    bool imageInput=false;
     std::mutex tokenizer;
     explicit Runtime(Options options);
     Request request(const Json& obj);

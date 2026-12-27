@@ -3441,9 +3441,11 @@ namespace fastllm {
                     }
                     if (!routed) {
                         logits.ToDevice(DataDevice::CPU);
-                        gateBias.ToDevice(DataDevice::CPU);
+                        // The resident draft graph may still read this weight.
+                        Data cpuBias;
+                        V41ReplicaToCpu(cpuBias, gateBias, v41DsparkTpDevices);
                         const float *raw = (const float*)logits.cpuData;
-                        const float *bias = (const float*)gateBias.cpuData;
+                        const float *bias = (const float*)cpuBias.cpuData;
                         std::vector<int> indices((uint64_t)rows * v41DsparkTopk);
                         std::vector<float> scores((uint64_t)rows * v41DsparkTopk);
                         std::vector<float> original(v41DsparkExperts), select(v41DsparkExperts);

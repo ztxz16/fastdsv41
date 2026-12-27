@@ -121,6 +121,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         model->ConfigureKvMem(cfg);
     }
     if (deferred) ds->Prepare(); // Always finish deferred Engram reads, including fallback.
+    imageInput = !gguf && o.dp == 1 && model->weight.weight.count("image_start");
     const double load=std::chrono::duration<double>(Clock::now()-start).count();
     fprintf(stderr,"WEIGHTS %.3fs\n",load);
     if(!o.gpu)
@@ -219,7 +220,7 @@ Request Runtime::request(const Json& obj) {
         }
     }
     if (!obj["images"].is_null()) {
-        if (o.dp>1 || o.path.find(".gguf")!=std::string::npos || !model->weight.weight.count("image_start"))
+        if (!imageInput)
             throw std::invalid_argument("images require a 1214 HF vision tower with DP=1");
         expandImages(q,obj["images"]);
     }

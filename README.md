@@ -114,6 +114,15 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 - 支持基础函数 schema、历史工具调用和工具结果、解析完整的 DSML calls，`tool_choice` 支持 auto/none。带工具的 SSE 会等整段完成再发，避免把不完整的调用当文本；不执行工具。不是完整的 ftllm server：无强制语法、指定函数、严格结构化生成、Anthropic 接口或完整媒体适配。多工具顺序、复杂模板、特殊标记字面量等未验证等价。需要精确模板时直接提供 ids。
 - 图像：1214 HF 视觉塔、DP=1、关闭 KVMem，见 `bench/image.jsonl`。顶层 `images` 是 1–8 张 RGB8 图，行优先十六进制；`{"type":"image"}` 可指定占位，否则放在第一个 user 标记后。使用 `--warm bench/image.jsonl --suite bench/image.jsonl` 先覆盖视觉路径。不下载 URL，不解码 PNG/JPEG；双线性预处理不保证与 PIL 像素一致。媒体请求不按纯文本键复用。
 
+图文混跑回归（需 `BUILD_TESTING=ON` 和 CUDA）：在专用的 1214 HF 实例上开启 CUDA Graph，使用 `--port 18741 --batch 8 --dspark 5 --kvmem 0 --warm bench/image.jsonl`。等出现 `API` 后，在另一终端运行：
+
+```bash
+cmake --build build --target api_mixed_test
+build/api_mixed_test 18741 4
+```
+
+每轮依次发起 3 路文本、4 路图文混合、8 路文本请求，检查请求标记、颜色，并在批次间验证流式工具名、参数和思考回答。该测试需要真实权重，不随常规 CTest 自动运行。
+
 ## 4. 布局和资源参数
 
 |参数|用途|

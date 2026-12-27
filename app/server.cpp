@@ -101,7 +101,7 @@ void handle(Runtime& rt,Socket& s,Telemetry& telemetry) {
         if(caps || target=="GET /metrics") {
             const auto& o=rt.o;
             fhv1::Profile profile{"fastdsv41",model,o.context,o.batch,o.history,true,false,false,
-                                  o.dspark?"dspark":"none"};
+                                  o.dspark?"dspark":"none",rt.imageInput};
             fhv1::Sample sample;
             if(!caps) {
                 const auto stats=dsv41::snapshot();
