@@ -4278,14 +4278,10 @@ namespace fastllm {
     }
 
     namespace {
-        int V41DecodeCudaGraphWarmupRounds() {
-            static const int rounds = []() -> int {
-                const char *env = std::getenv("FASTLLM_DSV41_CUDA_GRAPH_WARMUP");
-                int v = env != nullptr && env[0] != '\0' ? atoi(env) : 0;
-                return v > 0 ? v : 2;
-            }();
-            return rounds;
-        }
+        // Capture needs two eager passes. Keep the capture threshold and
+        // synthetic warmup schedule in sync (including the final replay).
+        constexpr int kV41GraphWarmups = 2;
+        constexpr int kV41SmallGraphRows = 8;
 
         bool V41DecodeCudaGraphVerbose() {
             static const bool v = V41EnvFlag("FASTLLM_DSV41_CUDA_GRAPH_DEBUG");
@@ -5410,8 +5406,7 @@ namespace fastllm {
                         (int)graphState->segments.size() == kV41GraphSegmentsPerLayer * block_cnt) {
                         graphReplay = true;
                     } else if (!graphState->disabled && (v41CudaGraphWarmingUp || verifyGraph) &&
-                               graphState->warmupRounds >= std::max(graphState->devices.size() == 1 ? 2 : 1,
-                                                                  V41DecodeCudaGraphWarmupRounds())) {
+                               graphState->warmupRounds >= kV41GraphWarmups) {
                         graphCapture = true;
                     }
                     if (v41AttentionRankRuntime) {
@@ -6205,7 +6200,7 @@ namespace fastllm {
                 return;
             }
         }
-        if (state->disabled || state->warmupRounds < std::max(1, V41DecodeCudaGraphWarmupRounds())) return;
+        if (state->disabled || state->warmupRounds < kV41GraphWarmups) return;
         const int original = FastllmCudaGetDevice();
         bool prepared = true;
         for (int device : f.tpDevices) {
@@ -8875,8 +8870,8 @@ namespace fastllm {
     void DeepSeekV41Model::WarmUpGraphs() {
 #ifdef USE_CUDA
         if (GetFastllmEnv().cudaGraph && v41MoeCudaGraphCompatible) {
-            // Capture common decode sizes before accepting requests. Unknown
-            // batch sizes and invalidated graphs fall back to eager execution.
+            // Capture common decode sizes before accepting requests. TryPaddedDecode
+            // covers intervening sizes when a compatible full graph exists.
             std::vector<int> batches;
             int limit = std::max(1, this->maxBatch);
             // DP ownership follows KV load, so a real batch can have more
@@ -8888,6 +8883,7 @@ namespace fastllm {
                 if (batch > limit / 2) break;
             }
             if (batches.back() != limit) batches.push_back(limit);
+            constexpr int rounds = kV41GraphWarmups + 3;
             v41CudaGraphWarmingUp = true;
             try {
                 for (int batch : batches) {
@@ -8904,7 +8900,6 @@ namespace fastllm {
                     LastTokensManager last(batch, 64);
                     Data ids(DataType::FLOAT32, {1, batch}, std::vector<float>(batch, 1));
                     // Initial token, eager warmups, capture, and a replay.
-                    const int rounds = V41DecodeCudaGraphWarmupRounds() + 3;
                     std::vector<DeepSeekV41Segment> segments(batch);
                     for (int step = 0; step < rounds; ++step) {
                         for (int i = 0; i < batch; ++i) {
@@ -8918,26 +8913,33 @@ namespace fastllm {
                     BuildFullDecodeGraph(batch, segments);
                 }
                 if (v41DsparkEnabled) {
+                    const bool localHybrid = executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 &&
+                        v41DsparkTpDevices.empty() && deviceMap.size() == 1 && FastllmCudaMoeCacheRequested();
+                    const bool adaptive = UseAdaptiveDspark();
+                    const int width = v41DsparkTokens + 1;
                     printf("[Warmup] DeepSeek-V4.1 verification graph cache: %s, peak %lld rows.\n",
-                           UseAdaptiveDspark() ? "adaptive widths" : "geometric warm shapes + one transient",
-                           (long long)this->maxBatch * (v41DsparkTokens + 1));
+                           adaptive ? "adaptive widths" : localHybrid && maxBatch > 1 ?
+                           "padded warm shapes" : "geometric warm shapes + one transient",
+                           (long long)maxBatch * width);
                     std::vector<std::pair<int, int>> verifyShapes;
-                    for (int batch : batches) if (batch <= this->maxBatch)
-                        verifyShapes.emplace_back(batch, v41DsparkTokens + 1);
-                    // Adaptive block proposals have at least one draft. Keep the
-                    // anchor-only transient and all exact draft widths (no padding).
-                    if (UseAdaptiveDspark())
-                        for (int rows = v41DsparkTokens; rows >= 1; --rows) {
-                            if (GetMoeCpuCacheBytes() && rows > 3) continue;
-                            verifyShapes.emplace_back(1, rows);
-                        }
-                    // A request without a draft verifies just its anchor. Warm this
-                    // transient shape last so the first request uses the quantized FFN too.
-                    // Fixed-width verification also needs the tail graph for a
-                    // request without a draft (in particular each PP stage).
-                    // Its Engram buffers and MoE mailboxes must exist at seal.
-                    if (!UseAdaptiveDspark())
-                        verifyShapes.emplace_back(1, 1);
+                    bool smallCovered = false;
+                    for (int batch : batches) if (batch <= maxBatch) {
+                        verifyShapes.emplace_back(batch, width);
+                        if (batch > 1 && int64_t(batch) * width == kV41SmallGraphRows) smallCovered = true;
+                    }
+                    // A shortened multi-request verifier may need the small-row
+                    // math path even when every full-width batch uses >8 rows.
+                    // This graph is keyed by total rows, not by proposal width.
+                    if (localHybrid && maxBatch > 1 && int64_t(maxBatch) * width > kV41SmallGraphRows && !smallCovered)
+                        verifyShapes.emplace_back(2, kV41SmallGraphRows / 2);
+                    // Single-request graphs have a distinct ABI. Cover truncated
+                    // proposals as the last request drains, without fake tokens.
+                    const bool variable = adaptive ||
+                        (localHybrid && (maxBatch > 1 || v41DsparkConfidenceThreshold > 0));
+                    // Always warm the anchor-only graph last (including PP).
+                    int tail = variable ? v41DsparkTokens : 1;
+                    if (adaptive && GetMoeCpuCacheBytes()) tail = std::min(tail, 3);
+                    for (int rows = tail; rows >= 1; --rows) verifyShapes.emplace_back(1, rows);
                     for (const auto &shape : verifyShapes) {
                         const int batch = shape.first, count = shape.second;
                         AssertInFastLLM(batch <= INT_MAX / count, "verification warmup rows overflow");
@@ -8964,7 +8966,7 @@ namespace fastllm {
                         // one further replay. Commit between forwards just as a
                         // real verifier does; both full and partial prefixes are
                         // exercised without running a draft or counting accepts.
-                        for (int step = 0; step < V41DecodeCudaGraphWarmupRounds() + 3; ++step) {
+                        for (int step = 0; step < rounds; ++step) {
                             std::vector<DeepSeekV41SpecScratch> scratch(batch);
                             for (int i = 0; i < batch; ++i) {
                                 auto &s = scratch[i]; auto &seg = segments[i];
@@ -8981,8 +8983,7 @@ namespace fastllm {
                                 // Each accepted length has a distinct projection shape. Capture
                                 // those contexts on the final synthetic TP verifier, not mid-decode.
                                 // No draft head runs, so neither proposals nor RNG counters advance.
-                                if (step == V41DecodeCudaGraphWarmupRounds() + 2 && batch == 1 && count > 1 &&
-                                    count == v41DsparkTokens + 1 && v41AttentionDP == 1 &&
+                                if (step == rounds - 1 && batch == 1 && count == width && count > 1 && v41AttentionDP == 1 &&
                                     executionMode == ExecutionMode::Gpu && v41DsparkTpDevices.size() > 1 &&
                                     scratch[i].commitKV && v41DsparkFreeStates.empty() &&
                                     FastllmCudaRuntimeArch() == 120) {

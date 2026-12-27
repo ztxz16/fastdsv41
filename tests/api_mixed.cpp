@@ -92,7 +92,13 @@ void probe() {
     const auto &s = result["content"].string_value();
     check(!result["reasoning_content"].string_value().empty() && (s == "38" || s == "38."), "bad thinking response");
 }
+double replays() {
+    auto count = parse(request("/metrics"))["graph"]["batch_replays"];
+    check(count.is_number(), "missing target graph replay counter");
+    return count.number_value();
+}
 void batch(int n, bool mixed) {
+    const auto before = replays();
     std::vector<std::future<void>> jobs;
     for (int i = 0; i < n; ++i) jobs.emplace_back(std::async(std::launch::async, [=] {
         if (mixed && i % 2 == 0) {
@@ -109,6 +115,7 @@ void batch(int n, bool mixed) {
         }
     }));
     for (auto &job : jobs) job.get();
+    check(replays() > before, "no full graph replay in batch " + std::to_string(n));
     probe();
 }
 }

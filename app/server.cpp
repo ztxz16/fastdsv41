@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "dsv41_graph_stats.h"
 #include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include <algorithm>
 #include <atomic>
@@ -86,6 +87,12 @@ std::string readRequest(const Socket& s,std::string& target) {
 struct Telemetry {
     fhv1::Meter meter;
     const dsv41::Stats baseline=dsv41::snapshot();
+    // Only target full graphs, excluding synthetic warmup and draft launches.
+    static uint64_t targetReplays() {
+        return dsv41::decodeGraphs.load(std::memory_order_relaxed) +
+               dsv41::verifyGraphs.load(std::memory_order_relaxed);
+    }
+    const uint64_t initialReplays=targetReplays();
 };
 void handle(Runtime& rt,Socket& s,Telemetry& telemetry) {
     bool stream=false;
@@ -123,6 +130,7 @@ void handle(Runtime& rt,Socket& s,Telemetry& telemetry) {
                 }
                 sample.proposed=stats.draft-telemetry.baseline.draft;
                 sample.accepted=stats.accepted-telemetry.baseline.accepted;
+                sample.batchReplays=Telemetry::targetReplays()-telemetry.initialReplays;
             }
             fhv1::Json json;
             const auto payload=json.render(profile,telemetry.meter,caps,sample);

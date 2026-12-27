@@ -189,6 +189,11 @@ struct V41FullGraph {
     // Private warmup requests supply independent KV for padding. They never
     // enter the scheduler or prefix cache and never alias a serving request.
     std::vector<DeepSeekV41Segment> padding;
+    std::mutex paddingMutex;
+    void RetainPadding(const std::vector<DeepSeekV41Segment> &segments) {
+        padding = segments;
+        for (auto &s : padding) s.spec = nullptr;
+    }
     std::vector<void *> moeHandles;
     std::vector<std::vector<void *>> rankMoeHandles;
     std::vector<void *> rankUntimedExecs;
@@ -201,6 +206,10 @@ struct V41FullGraph {
     const void *embeddingWeightAddress = nullptr;
     std::vector<float> hostTokens;
     std::vector<std::unique_ptr<V41FullLayer>> layers;
+    // Split attention can need projections folded into a single operation
+    // during segmented capture. Keep their extra scratch out of that graph's
+    // address signature; existing buffers are still checked on every replay.
+    std::map<std::string, Data> extraReductions;
     std::map<int, std::unique_ptr<V41FullEngram>> engrams;
     std::unique_ptr<V41FullEngramWorker> engramWorker;
     Data topk, candidates, head, norm, normFloat, headLogits, logits, requests, gatheredLogits;
@@ -982,8 +991,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
             std::all_of(segments.begin(), segments.end(), [&](const auto &s) {
                 return s.seqlen == v41DsparkTokens + 1;
             }))) {
-            g->padding = segments;
-            for (auto &s : g->padding) s.spec = nullptr;
+            g->RetainPadding(segments);
             // Retained scratch must not count as live KV load when placing
             // subsequent warmup batches or real requests on attention groups.
             auto &requests = parallel.requests;
@@ -1339,6 +1347,9 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
         auto capture = [&](const std::function<void()> &body) {
             std::vector<size_t> allocations;
             {
+                // A growable eager dequantization buffer cannot be captured.
+                // Exercise the graph-owned allocation during the recorded warmup.
+                FastllmCudaGraphPreparation preparation(g->hybrid);
                 FastllmCudaAllocationRecorder recorder(g->hybrid ? &allocations : nullptr);
                 body(); // Warm GEMM plans and persistent operands before capture.
             }
@@ -1357,7 +1368,8 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
             }
             if (!V41CaptureGraphSegment(*g->pieces, body))
                 throw std::runtime_error("full graph child capture " + std::to_string(g->pieces->segments.size()) +
-                    (attentionOnly ? " (attention)" : " (main)"));
+                    (attentionOnly ? " (attention)" : " (main)") +
+                    (g->pieces->captureError.empty() ? "" : ": " + g->pieces->captureError));
             const auto &s = g->pieces->segments.back();
             for (size_t rank = 0; rank < children.size(); ++rank)
                 children[rank].push_back(s.graphs[rank]);
@@ -1779,6 +1791,10 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                 Data *qQuant = !weightOnlyQuery && needIndexer &&
                     quantizedLinearNames.count(prefix + ".attn.wq_b.weight") &&
                     quantizedLinearNames.count(prefix + ".attn.indexer.wq_b.weight") ? &ws.qNormQuantized : nullptr;
+                auto reduction = [&](const std::string &name) -> Data & {
+                    auto it = ws.reductionBuffers.find(name);
+                    return it != ws.reductionBuffers.end() ? it->second : g->extraReductions[name];
+                };
                 auto linearGraph = [&](Data &input, const std::string &name, Data &output,
                                        Data *scratch = nullptr, bool inputQuantized = false) {
                     if (!scratch && !inputQuantized && name.find(".attn.") != std::string::npos &&
@@ -1786,7 +1802,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                         inputQuantized = true;
                     LinearWithActivationQuant(input, name, output, false,
                         scratch != nullptr ? scratch : &ws.quantizedActivations[name],
-                        inputQuantized, &ws.reductionBuffers[name], scratch != nullptr, true);
+                        inputQuantized, &reduction(name), scratch != nullptr, true);
                 };
                 void *const expectedAttnPre = ws.attnPre.cudaData;
                 void *const expectedAttnPost = ws.attnPost.cudaData;
@@ -1801,7 +1817,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                             projected = TryCudaV41CompressorProjection(ws.attnInput, weight[cpre + ".wkv.weight"],
                                 ratio > 1 ? &weight[cpre + ".wgate.weight"] : nullptr,
                                 (*state->compressorWeights)[l], ws.rawKVAll, ws.rawScoreAll,
-                                ws.reductionBuffers[cpre + ".projection"]);
+                                reduction(cpre + ".projection"));
                         }
                         if (!projected) {
                             Data &xFloat = ws.attnInputFloat;
@@ -2578,6 +2594,13 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
         if (!g->ownerFfn.empty())
             fprintf(stderr, "[Fastllm] owner-local EP8 full %s batch=%d layers=%d\n",
                     verifying ? "verify" : "decode", batch, endLayer-firstLayer);
+        // Only retain synthetic requests, never a user's KV from lazy capture.
+        // Segmented verification reads each chunk's offset and length at replay.
+        if (v41CudaGraphWarmingUp && hybrid && !pipeline && !g->tensorParallel &&
+            g->devices.size() == 1) {
+            if (verifying) state->retainedVerification = true;
+            if (segments.size() > 1) g->RetainPadding(segments);
+        }
         state->fullDecode = g;
         if (!attentionOnly) fprintf(stderr,
                 "[Fastllm] DeepSeek-V4.1 full %s graph ready: %s=%d, ranks=%zu, one graph "
@@ -2608,57 +2631,85 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
         const std::vector<GenerationConfig> &configs, const LastTokensManager &last,
         std::vector<std::vector<float>*> *logits, std::vector<std::pair<Data*, Data*>> &past,
         std::vector<int> &result) {
-    if (executionMode != ExecutionMode::Gpu || v41AttentionDP <= 1 || v41CudaGraphWarmingUp ||
-        !GetFastllmEnv().cudaGraph || segments.empty()) return false;
+    if (segments.size() < 2 || v41CudaGraphWarmingUp || !GetFastllmEnv().cudaGraph) return false;
+    const bool local = executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 &&
+        v41DsparkTpDevices.empty() && deviceMap.size() == 1;
+    if (!local && (executionMode != ExecutionMode::Gpu || v41AttentionDP <= 1)) return false;
     const bool verify = segments.front().spec && segments.front().spec->wantAllTokens;
     const int width = verify ? v41DsparkTokens + 1 : 1;
-    if (verify) {
-        if (segments.size() < 2 || segments.size() >= size_t(v41DpVerifyCapacity) ||
-            width < 2 || ids.dataDevice != CPU || ids.dataType != FLOAT32 ||
-            ids.Count(0) != segments.size() * width ||
+    if (ids.dataType != FLOAT32 || (verify && (width < 2 || ids.dataDevice != CPU))) return false;
+    if (local) {
+        if (segments.size() > size_t(maxBatch) ||
+            (RetainDsparkBatch(segments.size()) && ids.Count(0) == segments.size() * width)) return false;
+    } else if (verify) {
+        if (segments.size() >= size_t(v41DpVerifyCapacity) ||
             !CudaV41DistributedVerify(v41DsparkTpDevices, v41AttentionDP)) return false;
-    } else if (segments.size() <= 8) return false;
-    const int liveRows = int(segments.size()) * width;
-    std::vector<int> counts(v41AttentionDP, 0);
+    } else if (segments.size() <= kV41SmallGraphRows) return false;
+    int liveRows = 0;
+    std::vector<int> counts(local ? 0 : v41AttentionDP);
     for (const auto &s : segments) {
-        if (!s.state || s.seqlen != width || s.startPos < 1 ||
-            s.state->attentionGroup < 0 || s.state->attentionGroup >= v41AttentionDP) return false;
+        if (!s.state || s.startPos < 1 || s.offset != liveRows || s.seqlen < 1 ||
+            s.seqlen > width || (!local && s.seqlen != width)) return false;
+        liveRows += s.seqlen;
         if (verify ? (!s.spec || !s.spec->deferWindow || !s.spec->wantAllTokens || s.spec->resolveDraftIds)
                    : s.spec != nullptr) return false;
-        ++counts[s.state->attentionGroup];
+        if (!local) {
+            const int group = s.state->attentionGroup;
+            if (group < 0 || group >= v41AttentionDP) return false;
+            ++counts[group];
+        }
     }
+    if (ids.Count(0) != size_t(liveRows)) return false;
+    std::unique_lock<std::mutex> slots(v41CudaGraphMutex, std::try_to_lock);
+    if (!slots.owns_lock()) return false;
     std::shared_ptr<V41FullGraph> graph;
     for (auto &slot : v41CudaGraphSlots) {
         if (!slot.second || (verify ? slot.first >= 0 : slot.first < liveRows)) continue;
         auto state = V41GetCudaGraphState(slot.second);
         if (!state->captured || state->disabled || !state->fullDecode) continue;
         auto g = std::static_pointer_cast<V41FullGraph>(state->fullDecode);
-        if (!g->attentionRuntime || g->verifying != verify || g->batch < liveRows ||
-            g->padding.size() * width != size_t(g->batch) || (graph && graph->batch <= g->batch)) continue;
-        if (verify && (!g->replays || !g->capturesInput || !g->ownerInputIds.empty() || !g->inputPackets.empty() ||
-            (liveRows <= 8) != (g->batch <= 8) ||
+        if ((local ? !g->hybrid : !g->attentionRuntime) || g->verifying != verify ||
+            g->batch < liveRows || (graph && graph->batch <= g->batch) || g->padding.empty()) continue;
+        // Never cross the small-row linear kernel's quantization boundary.
+        if (liveRows <= kV41SmallGraphRows && g->batch > kV41SmallGraphRows) continue;
+        if (verify && (!g->replays || !g->ownerInputIds.empty() || !g->inputPackets.empty() ||
             FastllmV41VerificationGraphKey(g->batch, true) != slot.first)) continue;
-        bool fits = true;
-        for (int group = 0; group < v41AttentionDP; ++group) {
-            const auto &local = g->attentionGraphs[group * g->attentionRuntime->Layout().attentionTP];
-            fits &= counts[group] * width <= (local ? local->batch : 0);
+        if (!local) {
+            if ((verify && !g->capturesInput) || g->padding.size() * width != size_t(g->batch)) continue;
+            bool fits = true;
+            for (int group = 0; group < v41AttentionDP; ++group) {
+                const auto &owner = g->attentionGraphs[group * g->attentionRuntime->Layout().attentionTP];
+                fits &= counts[group] * width <= (owner ? owner->batch : 0);
+            }
+            if (!fits) continue;
         }
-        if (!fits) continue;
         if (g->batch == liveRows) return false;
         graph = std::move(g);
     }
     if (!graph) return false;
+    // Forward reacquires the slot lock. Protect the graph's private KV until
+    // Rewind completes, without holding the model lock across a forward.
+    std::unique_lock<std::mutex> padding(graph->paddingMutex, std::try_to_lock);
+    if (!padding.owns_lock()) return false;
+    slots.unlock();
     auto padded = segments;
-    std::vector<DeepSeekV41SpecScratch> scratch(verify ? graph->padding.size() - segments.size() : 0);
-    std::vector<int> used(v41AttentionDP, 0);
+    std::vector<DeepSeekV41SpecScratch> scratch;
+    if (verify) scratch.reserve(graph->padding.size());
+    int offset = liveRows;
     for (const auto &s : graph->padding) {
-        const int group = s.state->attentionGroup;
-        if (used[group]++ < counts[group]) continue;
+        if (offset == graph->batch) break;
+        if (!local) {
+            const int group = s.state->attentionGroup;
+            if (counts[group] > 0) { --counts[group]; continue; }
+        }
         auto dummy = s;
         dummy.startPos = dummy.state->totalLen;
-        dummy.offset = padded.size() * width; dummy.seqlen = width; dummy.spec = nullptr;
+        dummy.offset = offset;
+        dummy.seqlen = std::min(s.seqlen, graph->batch - offset);
+        offset += dummy.seqlen;
+        dummy.spec = nullptr;
         if (verify) {
-            auto &spec = scratch[padded.size() - segments.size()];
+            auto &spec = scratch.emplace_back();
             spec.verifyPadding = spec.deferWindow = spec.wantAllTokens = true;
             spec.prevRawTail.resize(block_cnt);
             spec.prevBlocks.resize(block_cnt);
@@ -2666,7 +2717,7 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
         }
         padded.push_back(std::move(dummy));
     }
-    if (padded.size() * width != size_t(graph->batch)) return false;
+    if (offset != graph->batch) return false;
     // Rewind only private scratch metadata. Kernels may overwrite its next KV
     // position; no real request ever reads these values. Bound scratch context
     // and allocation across arbitrarily many replays, including eager fallback.
@@ -2697,11 +2748,12 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
         }
     } rewind;
     for (size_t i = segments.size(); i < padded.size(); ++i) rewind.Save(*padded[i].state);
-    Data host; host.CopyFrom(ids); host.ToDevice(CPU);
-    const auto *values = reinterpret_cast<const float *>(host.cpuData);
-    std::vector<float> tokens(values, values + ids.Count(0));
-    tokens.resize(graph->batch, 1.f);
-    Data paddedIds(FLOAT32, {1, int(tokens.size())}, tokens);
+    Data host;
+    if (ids.dataDevice != CPU) { host.CopyFrom(ids); host.ToDevice(CPU); }
+    const auto *values = reinterpret_cast<const float *>(ids.dataDevice == CPU ? ids.cpuData : host.cpuData);
+    std::vector<float> tokens(graph->batch, 1.f);
+    std::copy_n(values, liveRows, tokens.begin());
+    Data paddedIds(FLOAT32, {1, graph->batch}, tokens);
     auto paddedConfigs = configs;
     paddedConfigs.resize(padded.size());
     for (size_t i = configs.size(); i < padded.size(); ++i) {
@@ -2709,13 +2761,14 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
     }
     auto paddedLast = last;
     paddedLast.units.resize(padded.size());
-    auto paddedLogits = logits ? *logits : std::vector<std::vector<float>*>();
-    paddedLogits.resize(padded.size(), nullptr);
+    std::vector<std::vector<float>*> paddedLogits;
+    if (logits) { paddedLogits = *logits; paddedLogits.resize(padded.size(), nullptr); }
     std::vector<Data> storage((padded.size() - segments.size()) * block_cnt * 2);
     auto paddedPast = past;
     for (size_t i = 0; i < storage.size(); i += 2) paddedPast.emplace_back(&storage[i], &storage[i+1]);
-    result = ForwardGpu(padded, paddedIds, nullptr, nullptr, paddedConfigs, paddedLast,
-        logits ? &paddedLogits : nullptr, paddedPast);
+    auto forward = local ? &DeepSeekV41Model::ForwardHybrid : &DeepSeekV41Model::ForwardGpu;
+    result = (this->*forward)(padded, paddedIds, nullptr, nullptr, paddedConfigs, paddedLast,
+                              logits ? &paddedLogits : nullptr, paddedPast);
     result.resize(segments.size());
     return true;
 }
@@ -3111,9 +3164,9 @@ bool DeepSeekV41Model::TryFullDecodeGraph(ForwardWorkspace &f, bool inputsPrepar
         v41DpVerifyCapacity = std::max(v41DpVerifyCapacity, int(g->padding.size()));
     (g->verifying ? dsv41::verifyGraphs : dsv41::decodeGraphs).fetch_add(1, std::memory_order_relaxed);
     ++g->replays;
-    if (V41DecodeCudaGraphVerbose() && g->replays <= 2)
-        fprintf(stderr, "[Fastllm] DeepSeek-V4.1 full graph replay: batch=%d attention_dp=%d ranks=%zu\n",
-            g->batch, v41AttentionDP, g->devices.size());
+    if (V41DecodeCudaGraphVerbose() && !v41CudaGraphWarmingUp)
+        fprintf(stderr, "[Fastllm] DeepSeek-V4.1 full graph replay: batch=%d attention_dp=%d ranks=%zu verify=%d\n",
+            g->batch, v41AttentionDP, g->devices.size(), int(g->verifying));
     if (g->attentionRuntime) {
         for (size_t r = 0; r < g->attentionGraphs.size(); ++r)
             if (g->attentionGraphs[r]) V41FullAdvance(*g->attentionGraphs[r], attentionSegments[r]);
