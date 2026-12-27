@@ -10,6 +10,9 @@ static ds::Options parse(std::vector<std::string> args) {
 
 int main() {
     auto defaults = parse({"run", "model"});
+    assert(!defaults.cacheWeights && parse({"run", "model", "--cache-weights"}).cacheWeights);
+    try { parse({"run", "model.gguf", "--cache-weights"}); assert(false); }
+    catch (const std::invalid_argument &) {}
     assert(defaults.loadThreads == 12 && defaults.dspark == 5 && !defaults.confidence);
     assert(defaults.exchangeLimit == INT_MAX && defaults.fast && !defaults.mapEngram);
     auto disk = parse({"run", "model.gguf", "--ssd-cache", "30"});

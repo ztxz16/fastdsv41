@@ -121,6 +121,7 @@ curl -N -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/comple
 |`--tp N` / `--pp N`|张量并行 / 按层顺序切卡，互斥。GPU 号按 CUDA_VISIBLE_DEVICES 重排|
 |`--gpu --tp N --ep N --dp N`|GPU 专家，DP 需要全组 EP 且不与 KVMem 组合。DP 不是请求并发数|
 |`--threads 96 --load-threads 12`|主机推理线程数、HF 权重加载并发（默认混推 12，全 GPU 24）。主机分片自动选择|
+|`--cache-weights`|仅限 safetensors，默认关闭。内存充足、频繁重启时可搭配 `--engram mmap`，让非 Engram 权重复用系统文件页缓存，不创建额外文件。首次加载可能更慢，内存紧张时缓存会被回收；不改变 Engram 策略|
 |`--cache 36 --layers 40`|混推每卡专家 GiB 预算和混推层数；可按设备传 `--cache 36,36`。完整草稿在其所在卡预算内扣除|
 |`--ssd-cache N`|单卡 GGUF 混推（batch 1、40 层）：以 N GiB 主存缓存磁盘专家，不是进程总内存上限。默认 `--engram disk --host-mb 8704 --device-mb 640`。不指定 `--cache` 时 GPU 专家缓存为 384 MiB；启动时可用显存 ≤12 GiB 时降至 192 MiB，注意力分块至多 1024 行。|
 |`--exchange auto`|Block32 混推单请求：off 保留主存副本；auto 为主模型保留动态替换空间；正整数限制每卡每组独占槽数。以日志中的 released 为准，非启动峰值|

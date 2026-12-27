@@ -11,7 +11,7 @@ struct LoadOptions {
     uint64_t exchangeBudget = 0; // Bytes of resident Engram to defer until explicit TP placement.
     int exchangeLimit = INT_MAX; // auto; 0 disables exchange
     std::optional<float> confidence; // auto unless explicitly set (including zero)
-    bool gpu = false, fast = true, mapEngram = false;
+    bool gpu = false, fast = true, mapEngram = false, cacheWeights = false;
 };
 void configureLoad(const LoadOptions &options);
 const LoadOptions &loadOptions();

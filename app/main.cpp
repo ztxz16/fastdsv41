@@ -20,7 +20,7 @@ Options parse(int argc,char** argv) {
              "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
-             "  --load-threads N --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill --path-stats\n"
+             "  --load-threads N [--cache-weights] --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill --path-stats\n"
              "  --base DIR --draft GGUF --projector GGUF; without a task, read JSON Lines from stdin");
         exit(0);
     }
@@ -49,6 +49,7 @@ Options parse(int argc,char** argv) {
         else if(key=="--layers") o.layers=number(0,40);
         else if(key=="--threads") o.threads=number(1,1024);
         else if(key=="--load-threads") o.loadThreads=number(1,64);
+        else if(key=="--cache-weights") o.cacheWeights=true;
         else if(key=="--ssd-cache") o.ssdCache=number(1,512);
         else if(key=="--cache") {
             o.cacheExplicit=true;
@@ -100,7 +101,9 @@ Options parse(int argc,char** argv) {
         else if(key=="--draft") o.draft=arg();
         else throw std::invalid_argument("unknown option "+key);
     }
-    if (o.ssdCache && (o.path.find(".gguf")==std::string::npos || o.gpu || o.tp!=1 ||
+    if (o.cacheWeights && o.isGguf())
+        throw std::invalid_argument("--cache-weights requires a safetensors checkpoint");
+    if (o.ssdCache && (!o.isGguf() || o.gpu || o.tp!=1 ||
                        o.pp!=1 || o.batch!=1 || o.layers!=40))
         throw std::invalid_argument("--ssd-cache requires single-card hybrid GGUF, batch 1, all 40 layers");
     if (o.ssdCache) {
@@ -140,7 +143,7 @@ Options parse(int argc,char** argv) {
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
         (o.kv!="fp4" && o.kv!="fp8" && o.kv!="bf16"))
         throw std::invalid_argument("incompatible layout or memory options");
-    if (o.path.find(".gguf") == std::string::npos && !o.gpu && !o.mapEngram && o.engram == "cpu" && o.dspark &&
+    if (!o.isGguf() && !o.gpu && !o.mapEngram && o.engram == "cpu" && o.dspark &&
         o.tp == 2 && o.batch == 1 && o.layers > 0 && o.exchangeLimit > 0 && o.exchangeLimit < INT_MAX) {
         // Exchange is limited per rank. Defer no more than the requested
         // cache footprint, preserving parallel I/O for the rest of Engram.

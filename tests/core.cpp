@@ -50,8 +50,18 @@ int main() {
     assert(error);
     error=false;
     try { dsv41::readRange(path,2,copy.data(),len); } catch(...) { error=true; }
-    unlink(path);
     assert(error);
+    dsv41::LoadOptions cached;
+    cached.cacheWeights=true;
+    dsv41::configureLoad(cached);
+    std::fill(copy.begin(),copy.end(),77);
+    dsv41::readTensor(path,93,copy.data()+1,len-93);
+    assert(copy.front()==77 && copy[len-92]==77 && !memcmp(input.data()+93,copy.data()+1,len-93));
+    error=false;
+    try { dsv41::readTensor(path,2,copy.data(),len); } catch(...) { error=true; }
+    assert(error);
+    unlink(path);
+    dsv41::configureLoad({});
     dsv41::reserveHost(64u<<20);
     reject([] { void *(*volatile f)(size_t)=malloc; (void)f(1); });
     reject([] { void *volatile p=::operator new(128u<<20); (void)p; });

@@ -26,6 +26,7 @@ struct Options : dsv41::LoadOptions {
     double temp=0, topP=1, penalty=1;
     int topK=0;
     std::vector<int> perRank;
+    bool isGguf() const { return path.find(".gguf")!=std::string::npos; }
 };
 Options parse(int argc,char **argv);
 struct Image { int h,w; std::vector<float> data; };

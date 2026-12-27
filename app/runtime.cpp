@@ -53,7 +53,7 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     SetGpuMemRatio(0.99f);
     ContextOptions context;
     context.maxLength=o.context;
-    const bool gguf = o.path.find(".gguf")!=std::string::npos;
+    const bool gguf = o.isGguf();
     if (gguf)
         model=CreateLLMModelFromGGUFFile(o.path,o.base,o.draft,o.projector,context);
     else
