@@ -8597,11 +8597,14 @@ namespace fastllm {
             if ((ws != &localWorkspace && !f.diskLayerMajor) || dumpDebug || seqlen <= window_size) return;
             if (tp) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-                const int minRows = dsv41::loadOptions().exchangeBudget ? 4096 : 24576;
+                // A ragged exchange chunk must obey the same lifetime bounds as
+                // the full warmup chunk. The per-tensor size check below keeps
+                // small buffers out of the early-release path.
                 if (executionMode != ExecutionMode::Hybrid || f.tpDevices.size() != 2 ||
                     !f.single || maxBatch != 1 || !boundedPrefill || f.graphActive ||
                     f.dsparkVerify || f.pipeline || f.prefill || v41AttentionParallel ||
-                    v41AttentionRankRuntime || seqlen < minRows) return;
+                    v41AttentionRankRuntime ||
+                    (!dsv41::loadOptions().exchangeBudget && seqlen < 24576)) return;
                 // Each ordered TP dispatch joins its consumers back to the
                 // corresponding caller stream. Release only owned per-rank
                 // intermediates, never borrowed slots or root aliases.
