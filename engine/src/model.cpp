@@ -3220,6 +3220,47 @@ namespace fastllm {
         return fileList;
     }
 
+}
+namespace dsv41 {
+// Plan with the native remapper so packed experts and both layouts of
+// the disk-backed Engram table are charged to the right device.
+void inspectGGUF(const std::string &path, const std::string &draft,
+                 uint64_t &fixed, uint64_t &experts, uint64_t &table, int &limit) {
+    using namespace fastllm;
+    json11::Json header;
+    ReadGGUFMetaData(path,header);
+    const auto &p=header["params"];
+    if (p["general.architecture"]!="deepseek41" || p["deepseek41.embedding_length"]!=5120 ||
+        p["deepseek41.block_count"]!=40 || p["general.version"]!="1214")
+        throw std::invalid_argument("expected DeepSeek V4.1 Flash 1214 GGUF");
+    const auto shards=GenerateGGUFFileList(path);
+    if (shards.empty() || shards.front()!=path || shards.size()>256 ||
+        (shards.size()>1 && p["split.count"].int_value()!=int(shards.size())))
+        throw std::invalid_argument("expected complete DeepSeek GGUF starting at shard 1");
+    for (const auto &shard : shards) {
+        if (!FileExists(shard)) throw std::invalid_argument("missing DeepSeek GGUF shard");
+        std::vector<ReadGGUFTask> tasks;
+        AppendGGUFTasks("deepseek_v41",shard,tasks);
+        for (const auto &task:tasks) {
+            const auto bytes=ggml_nbytes(&task.tensor);
+            if (task.name=="engram_combined.weight" || task.name.find(".engram.embed.")!=std::string::npos)
+                table+=bytes;
+            else if (task.name.find(".experts.")!=std::string::npos) experts+=bytes;
+            else fixed+=bytes;
+        }
+    }
+    if (!draft.empty()) {
+        json11::Json aux;
+        ReadGGUFMetaData(draft,aux);
+        const auto &m=aux["params"];
+        if (m["general.architecture"]!="dflash" || m["dflash.embedding_length"]!=5120 ||
+            m["dflash.block_size"]!=limit || m["general.version"]!="1214")
+            throw std::invalid_argument("incompatible DSpark 1214 GGUF");
+    } else limit=0;
+}
+}
+
+namespace fastllm {
     std::string ConvertGGUFTypeToFastllmType(const std::string &type) {
         static std::map <std::string, std::string> ggufTypeToFastllmTypeDict = {
             {"deepseek41", "deepseek_v41"}, {"deepseek_v41_text", "deepseek_v41"},

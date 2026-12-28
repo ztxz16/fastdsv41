@@ -1,6 +1,10 @@
 #pragma once
 #include <fastllm_runtime/hub/launch_v1.h>
 #include "devices/moe_exchange.h"
+#include <cstdlib>
+namespace dsv41 {
+void inspectGGUF(const std::string &,const std::string &,uint64_t &,uint64_t &,uint64_t &,int &);
+}
 namespace fhlaunch {
 struct DeepSeek : LaunchDefaults {
     static constexpr const char *name="fastdsv41", *method="dspark", *port="--port";
@@ -9,14 +13,35 @@ struct DeepSeek : LaunchDefaults {
     static constexpr int depth=5;
     using Layout=fastllm::Block32Layout;
     static constexpr const char *nativeLayout="mxfp4-1214";
-    static constexpr const char *description=R"({"schema":1,"engine":"fastdsv41","family":"deepseek_v41","sm":120,"kv":["fp4","fp8","bf16"],"memory":["strict"],"speculative":["dspark"],"precision":[],"parallel":["tp","pp"],"engram":["mmap","cpu"],"protocols":["chat/completions","completions"]})";
-    static Weights inspect(const Path &dir) {
+    static constexpr const char *description=R"({"schema":1,"engine":"fastdsv41","family":"deepseek_v41","sm":120,"formats":["gguf","safetensors"],"kv":["fp4","fp8","bf16"],"memory":["strict"],"speculative":["dspark"],"precision":[],"parallel":["tp","pp"],"engram":["mmap","cpu"],"protocols":["chat/completions","completions"]})";
+    static Weights inspect(const Path &model) {
+        const bool gguf=model.extension()==".gguf" && std::filesystem::is_regular_file(model);
+        Path dir=gguf?std::filesystem::absolute(model).parent_path():model;
+        if(gguf && !std::filesystem::is_regular_file(dir/"config.json")) dir=dir.parent_path();
         auto config=metadata(dir/"config.json");
         require(text(config["model_type"])=="deepseek_v41","expected DeepSeek V4.1");
         auto &t=config["text_config"];
         Weights w;
         w.maxContext=integer(t,"max_position_embeddings",2048,1048576,98304);
         w.draftLimit=integer(t,"dspark_block_size",0,7);
+        if(gguf) {
+            require(std::filesystem::is_regular_file(dir/"tokenizer.json"),"missing DeepSeek tokenizer");
+            const char *draft=std::getenv("FASTLLM_HUB_FASTDSV41_DSPARK_FILE");
+            if(draft && *draft) {
+                require(Path(draft).is_absolute() && std::filesystem::is_regular_file(draft) &&
+                        Path(draft).extension()==".gguf","missing DSpark GGUF");
+                w.draftDir=draft;
+                w.draft=mib(std::filesystem::file_size(draft));
+            }
+            uint64_t fixed=0, experts=0, table=0;
+            dsv41::inspectGGUF(model.string(),w.draftDir,fixed,experts,table,w.draftLimit);
+            require(fixed && experts && table,"incomplete DeepSeek GGUF or Engram table");
+            w.fixed=mib(fixed);
+            w.experts=mib(experts);
+            w.table=mib(table);
+            w.quantMethod="gguf:"+dir.string();
+            return w;
+        }
         w.scan(dir,"model.safetensors.index.json");
         const auto &q=config["quantization_config"];
         if(q["expert_dtype"].string_value()=="fp4" && q["scale_fmt"].string_value()=="ue8m0" &&
@@ -76,6 +101,10 @@ struct DeepSeek : LaunchDefaults {
         if(p.width) p.arg("--exchange",Layout::experts);
     }
     static void fit(Plan &p,const Request &r,const Weights &w) {
+        if(w.quantMethod.compare(0,5,"gguf:")==0) {
+            p.arg("--base",w.quantMethod.substr(5));
+            if(p.width) p.arg("--draft",w.draftDir);
+        }
         p.dtype=r.kv=="auto"?"fp4":r.kv;
         p.resident=r.resident;
         Size resident=r.resident?r.resident:p.context;
