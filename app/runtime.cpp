@@ -1,5 +1,6 @@
 #include "dsv41_graph_stats.h"
 #include "runtime.h"
+#include "sampling.h"
 #include "deepseekv41.h"
 #include "kvmem.h"
 #include "moe_cache_config.h"
@@ -173,13 +174,6 @@ std::string takeUtf8(std::string& bytes, bool finish) {
     return s;
 }
 
-static double param(const Json& obj,const std::string& key,double fallback,double lo,double hi,bool integer=false) {
-    const auto& field=obj[key];
-    double v=field.is_null()?fallback:field.number_value();
-    if ((!field.is_null() && !field.is_number()) || !std::isfinite(v) || v<lo || v>hi || (integer && v!=std::floor(v)))
-        throw std::invalid_argument("invalid "+key);
-    return v;
-}
 Request Runtime::request(const Json& obj) {
     Request q;
     q.name=obj["name"].string_value();
@@ -189,16 +183,9 @@ Request Runtime::request(const Json& obj) {
                                o.limit,1,o.context,true);
     c.output_token_least=param(obj,"min_tokens",0,0,c.output_token_limit,true);
     q.stops=stopStrings(obj);
-    if (!obj["presence_penalty"].is_null() && obj["presence_penalty"]!=0)
-        throw std::invalid_argument("additive presence_penalty is unsupported");
+    c.repeat_penalty=repetitionPenalty(obj,o.penalty);
     c.temperature=param(obj,"temperature",o.temp,0,5);
     c.top_p=param(obj,"top_p",o.topP,1e-6,1);
-    c.repeat_penalty=param(obj,"repetition_penalty",o.penalty,1e-6,10);
-    // Match ftllm's V4.1 alias. It is a repeat multiplier, not an additive logit penalty.
-    if (!obj["frequency_penalty"].is_null() && obj["frequency_penalty"]!=0) {
-        if(!obj["repetition_penalty"].is_null())throw std::invalid_argument("choose one repetition penalty");
-        c.repeat_penalty=param(obj,"frequency_penalty",o.penalty,1e-6,10);
-    }
     c.top_k=param(obj,"top_k",o.topK,0,o.vocab,true);
     c.last_n=param(obj,"last_n",64,1,o.context,true);
     if (!obj["stop_token_ids"].is_null()) {

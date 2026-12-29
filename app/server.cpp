@@ -156,10 +156,6 @@ void handle(Runtime& rt,Socket& s,Telemetry& telemetry) {
         if((!chat && obj.count("tools")) || obj.count("response_format") ||
             (obj.count("n") && obj.at("n").number_value()!=1))
             throw std::invalid_argument("unsupported generation option");
-        // The CLI suite retains its legacy alias. The HTTP contract never
-        // interprets an additive penalty as a multiplicative one.
-        if(target!="POST /tokenize" && !json["frequency_penalty"].is_null() && json["frequency_penalty"]!=0)
-            throw std::invalid_argument("additive frequency_penalty unavailable, use repetition_penalty explicitly");
         auto q=rt.request(obj);
         if(target=="POST /tokenize") {
             s.reply("200 OK",Obj{{"ids",List(q.ids.begin(),q.ids.end())}});return;
