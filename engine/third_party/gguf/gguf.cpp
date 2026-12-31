@@ -865,6 +865,25 @@ namespace fastllm {
         }
     }
 
+    void ImportCanonicalGGUF(Data &weight, const ggml_tensor &tensor, const std::string &fileName,
+                             uint64_t offset) {
+        weight.isGGUFData = true;
+        weight.dataType = DATA_GGUF_FORMAT;
+        weight.dims = tensor.dims;
+        weight.ggmlTensor = new ggml_tensor(tensor);
+        weight.ggmlType = tensor.type;
+        weight.expansionBytes = ggml_nbytes(&tensor);
+        weight.cpuData = new uint8_t[weight.expansionBytes];
+        ReadGGUFTensorBytes(fileName, offset, weight.cpuData, weight.expansionBytes);
+    }
+
+    void PackGGUFMXFP4(const uint8_t *source, uint8_t *codes, uint8_t *scales, size_t blocks) {
+        for (size_t b = 0; b < blocks; ++b) {
+            scales[b] = source[b * 17];
+            PackGGUFFP4Group(source + b * 17 + 1, codes + b * 16, 8);
+        }
+    }
+
     static void ImportGGUFNVFP4(Data &weight, const ggml_tensor &tensor, const std::string &fileName,
                                 uint64_t offset, GGUFWeightReplaceRule::GGUFWeightReplaceType mode, float outer) {
         using Rule = GGUFWeightReplaceRule;
@@ -970,12 +989,7 @@ namespace fastllm {
             AssertInFastLLM(scales != nullptr, "MXFP4 GGUF compact allocation failed.");
             std::vector<uint8_t> source(blocks * 17);
             ReadGGUFTensorBytes(fileName, offset, source.data(), source.size());
-            for (size_t b = 0; b < blocks; ++b) {
-                const uint8_t *src = source.data() + b * 17;
-                uint8_t *dst = weight->cpuData + b * 16;
-                scales[b] = src[0];
-                PackGGUFFP4Group(src + 1, dst, 8);
-            }
+            PackGGUFMXFP4(source.data(), weight->cpuData, scales, blocks);
             return;
         }
         // Keep the source-format marker even when a GGUF tensor is imported as
@@ -1017,17 +1031,10 @@ namespace fastllm {
             if (weight->dataType != DataType::DATA_GGUF_FORMAT) {
                 weight->Resize(tensor->dims);
                 weight->Allocate();
+                ReadGGUFTensorBytes(fileName, offset, weight->cpuData, ggml_nbytes(tensor));
             } else {
-                weight->dims = tensor->dims;
-                weight->ggmlTensor = (void*)(new ggml_tensor());
-                weight->ggmlType = tensor->type;
-
-                weight->expansionBytes = ggml_nbytes(tensor);
-                weight->cpuData = new uint8_t[ggml_nbytes(tensor)];
-                (*(ggml_tensor*)weight->ggmlTensor) = *tensor;
+                ImportCanonicalGGUF(*weight, *tensor, fileName, offset);
             }
-
-            ReadGGUFTensorBytes(fileName, offset, weight->cpuData, ggml_nbytes(tensor));
         } else if (replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32 ||
                    replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP16 ||
                    replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceBF16) {

@@ -2,7 +2,9 @@
 #include "dsv41_memory.h"
 #include "fastllm.h"
 #include "dsv41_io.h"
+#include "moe_cache_config.h"
 #include "cudaworkspace.h"
+#include "devices/cuda/fastllm-bfloat16-silu.cuh"
 #include <cuda_runtime_api.h>
 #include <cuda.h>
 #include <cstdio>
@@ -190,6 +192,9 @@ void reserveDevice(int rank,size_t bytes,bool ggufPp) {
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
     const bool disk = fastllm::GetMoeCpuCacheBytes() != 0;
+    // Disk cache misses can first select the native MXFP4 decoder after
+    // warmup. Its immutable lookup table must exist before CUDA is sealed.
+    if (disk && !FastllmCudaBFloat16SiluTable()) throw std::runtime_error("cannot initialize disk MoE SiLU table");
     if (disk || transfers.compactSlack || transfers.capacity || transfers.repackWarmup || ggufPp) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
         if (disk) {

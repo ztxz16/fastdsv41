@@ -44,7 +44,7 @@ static bool NativeV41Matrix(int type, const uint8_t *const *weights, int part,
         switch (type) {
             STREAM_MATRIX(IQ1_S) STREAM_MATRIX(IQ1_M) STREAM_MATRIX(Q2_0)
             STREAM_MATRIX(Q3_K) STREAM_MATRIX(Q4_K)
-            STREAM_MATRIX(IQ2_XXS) STREAM_MATRIX(IQ2_XS) STREAM_MATRIX(IQ2_S) STREAM_MATRIX(IQ3_XXS)
+            STREAM_MATRIX(IQ2_XXS) STREAM_MATRIX(IQ2_XS) STREAM_MATRIX(IQ2_S) STREAM_MATRIX(IQ3_XXS) STREAM_MATRIX(IQ3_S) STREAM_MATRIX(MXFP4)
             default: return false;
         }
 #undef STREAM_MATRIX
@@ -54,7 +54,7 @@ static bool NativeV41Matrix(int type, const uint8_t *const *weights, int part,
         LaunchNativeMatrix<GGML_TYPE_##T>(weights, part, w, experts, columns, width, stream); break;
         NATIVE_MATRIX(IQ1_S) NATIVE_MATRIX(IQ1_M) NATIVE_MATRIX(Q2_0)
         NATIVE_MATRIX(Q3_K) NATIVE_MATRIX(Q4_K)
-        NATIVE_MATRIX(IQ2_XXS) NATIVE_MATRIX(IQ2_XS) NATIVE_MATRIX(IQ2_S) NATIVE_MATRIX(IQ3_XXS)
+        NATIVE_MATRIX(IQ2_XXS) NATIVE_MATRIX(IQ2_XS) NATIVE_MATRIX(IQ2_S) NATIVE_MATRIX(IQ3_XXS) NATIVE_MATRIX(IQ3_S) NATIVE_MATRIX(MXFP4)
 #undef NATIVE_MATRIX
         default: return false;
     }

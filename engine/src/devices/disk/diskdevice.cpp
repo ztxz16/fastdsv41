@@ -5,6 +5,8 @@
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "blocks/baseblock.h"
 #include "gguf.h"
+#include "ggufdirectmerge.h"
+#include "moe_cache_config.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
 #include "utils/autotune.h"
@@ -264,6 +266,8 @@ namespace fastllm {
 
     static thread_local DiskDirectScratch diskDirectScratch;
 
+    static DiskWeightAllocation AcquireDiskGGUFBuffer(size_t bytes);
+
     class DiskDirectRange {
     public:
         DiskDirectRange(const DiskWeightPart &part, uint64_t offset, uint64_t bytes,
@@ -284,6 +288,12 @@ namespace fastllm {
             size_t requiredBytes = prefixBytes + (size_t)bytes;
             const int fd = GetDiskFileCache().Get(part.fileName, true, kind);
             bufferBytes = (requiredBytes + alignment - 1) / alignment * alignment;
+            // A late routing decision can require a new O_DIRECT size after
+            // the serving allocator is sealed. Use the existing aligned arena.
+            if (!readBuffer && kind == DiskReadKind::Weight && GetMoeCpuCacheBytes()) {
+                staging = AcquireDiskGGUFBuffer(bufferBytes);
+                readBuffer = staging.get();
+            }
             buffer = readBuffer ? readBuffer : (allowScratch ? diskDirectScratch.Acquire(bufferBytes) : nullptr);
             if (readBuffer) {
                 usesExternalBuffer = true;
@@ -338,6 +348,7 @@ namespace fastllm {
         size_t prefixBytes = 0;
         bool usesScratch = false;
         bool usesExternalBuffer = false;
+        DiskWeightAllocation staging;
     };
 
     class DiskExpertReadBatch;
@@ -717,13 +728,18 @@ namespace fastllm {
         return payload;
     }
 
+    static bool DiskGGUFMxfp4(const Data &weight) {
+        return weight.dataType == NVFP4 && !weight.diskWeightParts.empty() &&
+               weight.diskWeightParts.front().sourceDataType == DataType(DATA_GGUF_FORMAT + GGML_TYPE_MXFP4);
+    }
+
     struct DiskNativeReadPlan {
         struct Range { const DiskWeightPart *part; uint64_t offset; };
         std::vector<Range> ranges;
         size_t prefix = 0, bytes = 0;
 
         explicit DiskNativeReadPlan(const Data &weight) {
-            if (weight.dataType != NVFP4 || !weight.scales.empty() ||
+            if (weight.dataType != NVFP4 || DiskGGUFMxfp4(weight) || !weight.scales.empty() ||
                 weight.dims.size() != 2 || weight.blockK <= 0 || weight.blockM <= 0 ||
                 weight.GetBytes() < (1ULL << 20) || !DiskDirectIoEnabled()) return;
             const uint64_t payload = GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]);
@@ -903,6 +919,37 @@ namespace fastllm {
             loaded->IsRepacked = false;
             loaded->disableGGUFRepack = weight->disableGGUFRepack;
             loaded->forceGGUFFp32Dequant = weight->forceGGUFFp32Dequant;
+            return guard.release();
+        }
+
+        // MXFP4 GGUF interleaves one E8M0 scale and 16 bytes of codes.
+        // Read into the same page arena as other disk GGUF experts. Publish
+        // the native pointer only after both gate/up file ranges are valid.
+        if (DiskGGUFMxfp4(*weight)) {
+            AssertInFastLLM(weight->dims.size() == 2 && weight->blockK == 1 && weight->blockM == 32 &&
+                weight->dims[1] % 32 == 0 && weight->scales.empty(), "Invalid MXFP4 disk layout.");
+            const auto bytes = loaded->GetBytes();
+            const auto payload = GetNVFP4WeightBytes(weight->dims[0], weight->dims[1]);
+            AssertInFastLLM(bytes == payload + payload / 16, "Invalid MXFP4 disk size.");
+            std::unique_ptr<uint8_t[]> owned;
+            if (!storage) owned.reset(new uint8_t[bytes]);
+            auto *codes = storage ? ReserveDiskGGUF(*storage, bytes, weight->diskWeightParts.size() == 1) : owned.get();
+            size_t offset = 0;
+            for (const auto &part : weight->diskWeightParts) {
+                const auto blocks = part.bytes / 17;
+                AssertInFastLLM(!part.isScalePart && part.sourceDataType == weight->diskWeightParts.front().sourceDataType &&
+                    part.dims.size() == 2 && part.dims[1] == weight->dims[1] && part.fileOffset >= 0 &&
+                    blocks * 17 == part.bytes && blocks == DiskPartCount(part) / 32 &&
+                    blocks <= payload / 16 - offset, "Invalid MXFP4 disk range.");
+                DiskWeightStorage scratch;
+                const auto *packed = LoadDiskGGUFPart(part, scratch);
+                PackGGUFMXFP4(packed, codes + offset * 16, codes + payload + offset, blocks);
+                offset += blocks;
+            }
+            AssertInFastLLM(offset == payload / 16, "Incomplete MXFP4 disk tensor.");
+            loaded->expansionSize = loaded->Count(0);
+            loaded->expansionBytes = bytes;
+            loaded->cpuData = storage ? codes : owned.release();
             return guard.release();
         }
 
@@ -1810,7 +1857,14 @@ namespace fastllm {
             std::lock_guard<std::mutex> lock(impl->mutex);
             impl->batchQueue.push_back(batch);
         }
-        impl->ready.notify_all();
+        // A decode lookup typically has only 24 rows. Avoid a full prefill
+        // pool wake-up for these short, already prepared batches.
+        if (rows.size() <= 32 && impl->workers.size() > 4) {
+            for (size_t i = 0; i < std::min<size_t>(4, rows.size()); ++i)
+                impl->ready.notify_one();
+        } else {
+            impl->ready.notify_all();
+        }
         return ticket;
     }
 
@@ -3322,7 +3376,7 @@ namespace fastllm {
                         // read, using the same direct-I/O policy as ReadDiskExpert.
                         DiskExpertReadScope scope;
                         const DiskNativeReadPlan direct(*w);
-                        const uint64_t allocated = DiskGGUFUsesMappedStorage(*w)
+                        const uint64_t allocated = (DiskGGUFUsesMappedStorage(*w) || DiskGGUFMxfp4(*w))
                             ? DiskGGUFAllocationBytes(w->GetBytes(), w->diskWeightParts.size() == 1)
                             : direct.bytes ? direct.bytes : w->GetBytes();
                         if (allocated > remaining - bytes) { fits = false; break; }

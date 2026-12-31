@@ -1049,6 +1049,7 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
     if (layer->hidden <= 0 || layer->inter <= 0 || (native
         ? layer->hidden % 32 || layer->inter % 32
         : !FastllmCudaMoeGGUFCacheSupported(layer->gateType, layer->hidden) ||
+          !(layer->downType == GGML_TYPE_MXFP4 && layer->inter % 32 == 0) &&
           !FastllmCudaMoeGGUFCacheSupported(layer->downType, layer->inter))) return {};
     std::vector<const uint8_t *> pointers(2*layer->experts, nullptr);
     layer->hostPointers.assign(2*layer->experts, nullptr);

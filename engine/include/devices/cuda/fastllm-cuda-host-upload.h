@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fastllm-cuda-driver-entry.h"
+#include "dsv41_memory.h"
 #include <cuda.h>
 #include <algorithm>
 #include <cstring>
@@ -21,6 +22,8 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+extern "C" void FastllmCudaHostFreeSafe(void *ptr);
 
 namespace fastllm { namespace cuda {
 
@@ -183,7 +186,7 @@ public:
         for (auto &s : slots_) {
             if (s.pending) cudaEventSynchronize(s.done);
             if (s.done) cudaEventDestroy(s.done);
-            if (s.host) cudaFreeHost(s.host);
+            if (s.host) FastllmCudaHostFreeSafe(s.host);
         }
     }
     cudaError_t Copy(void *destination, const void *source, size_t bytes, cudaStream_t stream) {
@@ -193,10 +196,11 @@ public:
             auto &s = slots_[next_++ % 4];
             if (!s.attempted) {
                 s.attempted = true;
-                if (cudaHostAlloc(&s.host, chunkBytes, cudaHostAllocPortable) != cudaSuccess) {
+                s.host = dsv41::mappedHost(chunkBytes);
+                if (!s.host) {
                     cudaGetLastError(); s.host = nullptr;
                 } else if (cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming) != cudaSuccess) {
-                    cudaGetLastError(); cudaFreeHost(s.host); s.host = nullptr;
+                    cudaGetLastError(); FastllmCudaHostFreeSafe(s.host); s.host = nullptr;
                 }
             }
             const size_t n = std::min(bytes, chunkBytes);
@@ -324,8 +328,9 @@ public:
             return false;
         }
         for (auto &s : slots_) {
-            if (cudaHostAlloc(&s.host, sizeof(HostUploadSignal) + chunkBytes,
-                    cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
+            // A new upload stream may first be used after the serving pool is sealed.
+            s.host = static_cast<HostUploadSignal *>(dsv41::mappedHost(sizeof(HostUploadSignal) + chunkBytes));
+            if (!s.host ||
                 cudaHostGetDevicePointer(&s.mapped, s.host, 0) != cudaSuccess ||
                 cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError(); return false;
@@ -350,7 +355,7 @@ public:
         for (auto &s : slots_) {
             // Event state remains valid when the generation counter wraps.
             if (s.done) { cudaEventSynchronize(s.done); cudaEventDestroy(s.done); }
-            if (s.host) cudaFreeHost(s.host);
+            if (s.host) FastllmCudaHostFreeSafe(s.host);
         }
     }
     cudaError_t Copy(void *destination, const void *source, size_t bytes, cudaStream_t stream) {

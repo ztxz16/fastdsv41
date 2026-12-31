@@ -2235,10 +2235,9 @@ namespace fastllm {
                 table->ggufWeight = &embedding;
                 if (embedding.isDiskWeight) {
                     table->diskWeight = &embedding;
-                    // The layer-major path can submit thousands of random
-                    // rows per chunk. Size the reader once, before sealing.
-                    const int readers = GetMoeCpuCacheBytes()
-                        ? std::clamp(GetThreads() / 2, 4, 32) : 4;
+                    // Prompt chunks can submit tens of thousands of random rows.
+                    // Leave threads for the expert reader when it shares the SSD.
+                    const int readers = std::clamp(GetThreads() / (GetMoeCpuCacheBytes() ? 2 : 1), 4, 32);
                     table->diskValueReader = std::make_unique<DiskEmbeddingRowReader>(embedding, 0, readers);
                 } else AssertInFastLLM(embedding.cpuData != nullptr, "GGUF Engram requires host lookup storage.");
                 engramTables.push_back(std::static_pointer_cast<void>(table));

@@ -225,9 +225,11 @@ bool FastllmCudaV41GGUFStreamedSupported(int gateType, int downType,
         return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
             type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
             type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
-            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS;
+            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+            type == GGML_TYPE_IQ3_S;
     };
-    if (rows <= 32 || !supported(gateType) || !supported(downType) ||
+    if (rows <= 32 || !supported(gateType) ||
+        (!supported(downType) && downType != GGML_TYPE_MXFP4) ||
         hidden <= 0 || hidden > 24576 || hidden%256 ||
         inter <= 0 || inter > 24576 || inter%256 ||
         experts <= 0 || experts > 1024 || topk <= 0 || topk > 32 ||

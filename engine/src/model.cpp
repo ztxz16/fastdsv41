@@ -44,6 +44,7 @@
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/deepseekv41-fusion.h"
+#include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
@@ -2648,7 +2649,13 @@ namespace fastllm {
 
     static void SetDiskGGUFWeightMeta(Data &weight, const ggml_tensor &tensor,
                                       const std::string &fileName, uint64_t offset) {
-        if (tensor.type == ggml_type::GGML_TYPE_F32) {
+        if (tensor.type == GGML_TYPE_MXFP4) {
+            AssertInFastLLM(tensor.dims.size() == 2 && tensor.dims[1] % 32 == 0,
+                            "MXFP4 GGUF import requires a block-aligned matrix.");
+            weight.dataType = NVFP4;
+            weight.blockK = 1;
+            weight.blockM = 32;
+        } else if (tensor.type == ggml_type::GGML_TYPE_F32) {
             weight.dataType = DataType::FLOAT32;
         } else if (tensor.type == ggml_type::GGML_TYPE_F16) {
             weight.dataType = DataType::FLOAT16;
@@ -2675,7 +2682,8 @@ namespace fastllm {
         part.fileName = fileName;
         part.fileOffset = (long long)offset;
         part.bytes = ggml_nbytes(&tensor);
-        part.sourceDataType = weight.dataType;
+        part.sourceDataType = tensor.type == GGML_TYPE_MXFP4
+            ? DataType(DATA_GGUF_FORMAT + GGML_TYPE_MXFP4) : weight.dataType;
         part.dims = tensor.dims;
         weight.diskWeightParts.push_back(part);
     }
@@ -4675,6 +4683,28 @@ namespace fastllm {
             RegisterNumas(&weight, type);
         };
 #endif
+        // Mixed GGUF gate + MXFP4 down must share one CUDA expert table.
+        // Uniform MXFP4 layers keep the native Marlin path.
+        auto canonicalMxfp4Down = [&](const std::string &name, const ReadGGUFTask &task) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (task.tensor.type != GGML_TYPE_MXFP4 || model->model_type != "deepseek_v41" ||
+                task.replaceType != GGUFWeightReplaceRule::GGUFWeightReplaceDirect ||
+                task.tensor.dims.size() != 2 || name.size() < 10 ||
+                name.compare(name.size() - 10, 10, ".w2.weight") || !model->moeLinears.count(name))
+                return false;
+            auto device = GetMoeWeightSelectedDevice(model, name, mergeIndex);
+            std::map<int,int> ratios;
+            if (!DeviceNameMatchesType(device, "multicuda") ||
+                ParseDeviceIds(device, "multicuda", ratios).size() != 3) return false;
+            const auto gate = readGGUFTaskDict.find(name.substr(0, name.size() - 10) + ".w1.weight");
+            if (gate == readGGUFTaskDict.end() || gate->second->tensor.type == GGML_TYPE_MXFP4) return false;
+            return FastllmCudaV41GGUFGroupedWorkspaceBytes(gate->second->tensor.type, task.tensor.type,
+                4096, task.tensor.dims[0], task.tensor.dims[1], model->num_experts, model->num_experts_per_tok) != 0;
+#else
+            return false;
+#endif
+        };
+
         auto loadGGUFWeights = [&](const std::vector<std::string> &loadTensors) {
             if (loadTensors.empty()) {
                 return;
@@ -4803,11 +4833,15 @@ namespace fastllm {
                             auto *task = readGGUFTaskDict[weightName];
                             tensorBytes = ggml_nbytes(&task->tensor);
                             const WeightType diskType = GetDiskLazyWeightType(model, weightName, tensorBytes, mergeIndex);
-                            if (diskType != WeightType::NONE && task->tensor.type != GGML_TYPE_MXFP4 &&
+                            if (diskType != WeightType::NONE &&
+                                (task->tensor.type != GGML_TYPE_MXFP4 || (model->model_type == "deepseek_v41" &&
+                                 GetMoeCpuCacheBytes() && IsDiskMoeWeight(model, weightName, mergeIndex))) &&
                                 task->tensor.type != GGML_TYPE_NVFP4 &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
                                 task->weight->weightType = diskType;
+                            } else if (canonicalMxfp4Down(weightName, *task)) {
+                                ImportCanonicalGGUF(*task->weight, task->tensor, task->fileName, task->offset);
                             } else {
                                 const auto scale = nvfp4Scales.find(task->tensor.name);
                                 WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,

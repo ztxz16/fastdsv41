@@ -3093,6 +3093,8 @@ __global__ void AwqMarlinMoeDecodeDownH2048N256Top8Kernel(
 
 struct MarlinLayerCache {
     std::shared_ptr<const fastllm::V41PeerBalance> peerBalance;
+    uint8_t **indexed = nullptr;
+    std::vector<uint8_t *> indexedStorage;
     static constexpr int kSmallBatchRows = 8;
     static constexpr int kV41BatchRows = 256;
     int batchRows = kSmallBatchRows;
@@ -3169,6 +3171,10 @@ static void ReleaseCacheStorage(MarlinLayerCache &cache) {
         originalDevice != cache.device) {
         restoreDevice = cudaSetDevice(cache.device) == cudaSuccess;
     }
+    ReleaseDirect(cache.indexed);
+    cache.indexed = nullptr;
+    for (auto *pointer : cache.indexedStorage) ReleaseDirect(pointer);
+    cache.indexedStorage.clear();
     ReleaseDirect(cache.gateWeight);
     ReleaseDirect(cache.downWeight);
     ReleaseDirect(cache.gateScale);
@@ -3254,8 +3260,65 @@ static bool AllocateMarlinMoeScratch(MarlinLayerCache &cache, size_t packScratch
            cache.numTokensPadded && cache.workspace && cache.temporaryOutput && cache.gateOutput && cache.downOutput;
 }
 
+// TP and memory-constrained PP both keep one matrix per original allocation.
+static void PackMarlinMatrixInPlace(fastllm::Data &w, uint32_t *scratch, cudaStream_t stream) {
+    const int n = w.dims[0], k = w.dims[1];
+    const int words = n * (k / 8), scales = n * (k / 32);
+    auto *q = static_cast<uint32_t *>(w.cudaData);
+    auto *scale = reinterpret_cast<uint8_t *>(q + words);
+    // The reduction workspace stages one permutation at a time.
+    // Both the packed matrix and its permuted scales land at their original addresses.
+    TransposePackedMarlinWordsKernel<<<(words + 255) / 256, 256, 0, stream>>>(q, scratch, n, k / 8);
+    if (cudaGetLastError() != cudaSuccess || !FastllmCudaGptqMarlinRepackStream(scratch, q, k, n, stream))
+        throw std::runtime_error("Failed to repack MXFP4 weights in place.");
+    PermuteMarlinE8M0ScalesKernel<<<(scales + 255) / 256, 256, 0, stream>>>(scale, (uint8_t *)scratch, n, k / 32);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(scale, scratch, scales, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+        throw std::runtime_error("Failed to permute MXFP4 scales in place.");
+}
+
+static bool PrepareIndexedMarlinKernel() {
+    const int smem = GetMarlinMoeSharedMemorySize(64, 128);
+    int threads = 0;
+    auto kernel = GetMarlinMoeKernel(64, 128, threads, 8, false, true);
+    cudaFuncAttributes image{};
+    return kernel && cudaFuncGetAttributes(&image, kernel) == cudaSuccess &&
+        (image.ptxVersion ? image.ptxVersion : image.binaryVersion) >= 80 &&
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess;
+}
+
+static bool BuildIndexedLayer(fastllm::Data **weights, MarlinLayerCache &cache) {
+    if (!PrepareIndexedMarlinKernel()) { cudaGetLastError(); return false; }
+    const int n = cache.experts;
+    std::vector<uint8_t *> pointers(2 * n);
+    std::set<void *> unique;
+    for (int i = 0; i < n; ++i) for (int part = 0; part < 2; ++part) {
+        auto &w = *weights[2 + 2 * i + part];
+        if (w.cudaDataBorrowed || w.isFake || w.IsRepacked || w.cudaNativeNvfp4Layout ||
+            !w.extraCudaData.empty() || !w.extraCudaHalfData.empty() ||
+            w.dataDevice != fastllm::CUDA || w.dataDeviceIds.size() != 1 ||
+            w.dataDeviceIds[0] != cache.device || !unique.insert(w.cudaData).second) return false;
+        pointers[part * n + i] = static_cast<uint8_t *>(w.cudaData);
+    }
+    // Allocate and validate everything before overwriting the source layout.
+    auto stream = cudaStreamPerThread;
+    const size_t bytes = pointers.size() * sizeof(uint8_t *);
+    cache.indexed = static_cast<uint8_t **>(TryAllocateMarlinStorage(bytes));
+    if (!cache.indexed || !AllocateMarlinMoeScratch(cache, size_t(cache.hidden) * cache.intermediate) ||
+        cudaMemcpyAsync(cache.indexed, pointers.data(), bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemsetAsync(cache.workspace, 0, size_t(cache.sms) * 4 * sizeof(int), stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    auto *scratch = reinterpret_cast<uint32_t *>(cache.temporaryOutput);
+    for (int i = 0; i < 2 * n; ++i) PackMarlinMatrixInPlace(*weights[i + 2], scratch, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("MXFP4 in-place weight repack failed.");
+    cache.indexedStorage = std::move(pointers);
+    for (int i = 0; i < 2 * n; ++i) weights[i + 2]->cudaData = nullptr;
+    cache.ready = true;
+    return true;
+}
+
 static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
-                            int topk, MarlinLayerCache &cache) {
+                            int topk, MarlinLayerCache &cache, bool localV41) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) != 0 ||
         topk <= 0 || topk > 16 || weights[2] == nullptr || weights[3] == nullptr ||
         weights[2]->dims.size() != 2 || weights[3]->dims.size() != 2) {
@@ -3308,6 +3371,14 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     cache.intermediate = intermediate;
     cache.topk = topk;
     cache.sms = sms;
+    if (localV41) {
+        const size_t repackBytes = (gateWeightBytes + downWeightBytes + gateScaleBytes + downScaleBytes) * experts;
+        size_t available = 0, total = 0;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
+        // Leave space for the prompt scratch while processing the first layer.
+        if (available < repackBytes + (512ull << 20))
+            return BuildIndexedLayer(weights, cache);
+    }
     int minor = 0;
     cache.foldMxfp4Bias = cache.computeMajor == 9 && sms == 78 &&
         hidden == 5120 && intermediate == 2304 &&
@@ -3426,7 +3497,7 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
 }
 
 static std::shared_ptr<MarlinLayerCache> GetOrBuildLayerCache(
-        fastllm::Data **weights, int weightsBatch, int topk, int batchRows) {
+        fastllm::Data **weights, int weightsBatch, int topk, int batchRows, bool localV41) {
     if (weights == nullptr || weightsBatch < 4 || weights[2] == nullptr) {
         return {};
     }
@@ -3462,7 +3533,7 @@ static std::shared_ptr<MarlinLayerCache> GetOrBuildLayerCache(
             failed = true;
         } else if (!cache->ready) {
             cache->batchRows = batchRows;
-            failed = !BuildLayerCache(weights, weightsBatch, topk, *cache);
+            failed = !BuildLayerCache(weights, weightsBatch, topk, *cache, localV41);
             if (failed) {
                 // Prevent another waiter from retrying this same cache between
                 // build failure and registry removal.
@@ -6157,7 +6228,9 @@ static bool RunMarlinMoe(const fastllm::Data &input, fastllm::Data &w1,
     }
 
     auto owner = preparedRank ? nullptr : GetOrBuildLayerCache(weights, weightsBatch, topk,
-            deepSeekV41 ? MarlinLayerCache::kV41BatchRows : MarlinLayerCache::kSmallBatchRows);
+            deepSeekV41 ? MarlinLayerCache::kV41BatchRows : MarlinLayerCache::kSmallBatchRows,
+            deepSeekV41 && ownerCount == 1);
+    if (owner && owner->indexed) expertTable = owner->indexed;
     auto *cache = preparedRank ? preparedRank : owner.get();
     if (cache == nullptr || !cache->ready || input.dims.back() != cache->hidden) {
         return false;
@@ -6247,7 +6320,7 @@ static bool RunMarlinMoe(const fastllm::Data &input, fastllm::Data &w1,
     void *gateOutput = cache->gateOutput, *downOutput = cache->downOutput;
     float *temporaryOutput = cache->temporaryOutput;
     if ((deepSeekV41 || (situ && expertTable)) && rows >= 512 && !FastllmCudaGraphIsCapturingFast() &&
-        PrepareMarlinMoePrefillKernel(cache->device, situ && expertTable)) {
+        PrepareMarlinMoePrefillKernel(cache->device, expertTable != nullptr)) {
         const int candidateRows = std::min(rows, situ ? 4096 : 2048);
         const int routes = candidateRows * topk;
         const size_t paddedRoutes = (size_t)routes + cache->experts * 31;
@@ -6708,12 +6781,8 @@ std::shared_ptr<Mxfp4MarlinRank> PrepareMxfp4MarlinRank(int device,
     }
     if (!inter) return {};
     const int smem = GetMarlinMoeSharedMemorySize(64, 128);
-    int threads = 0, sms = 0;
-    auto kernel = GetMarlinMoeKernel(64, 128, threads, 8, false, true);
-    cudaFuncAttributes image{};
-    if (!kernel || cudaFuncGetAttributes(&image, kernel) != cudaSuccess ||
-        (image.ptxVersion ? image.ptxVersion : image.binaryVersion) < 80 ||
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+    int sms = 0;
+    if (!PrepareIndexedMarlinKernel() ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
         cudaGetLastError();
         return {};
@@ -6754,19 +6823,7 @@ void PackMxfp4MarlinRank(Mxfp4MarlinRank &rank, const std::vector<std::vector<Da
     auto stream = cudaStreamPerThread;
     for (const auto &ws : layers) for (size_t slot = 2; slot < ws.size(); ++slot) {
         auto &w = *ws[slot];
-        const int n = w.dims[0], k = w.dims[1];
-        const int words = n * (k / 8), scales = n * (k / 32);
-        auto *q = static_cast<uint32_t *>(w.cudaData);
-        auto *scale = reinterpret_cast<uint8_t *>(q + words);
-        // The rank's existing reduction workspace stages one permutation at a time.
-        // Both the packed matrix and its permuted scales land at their original addresses.
-        TransposePackedMarlinWordsKernel<<<(words + 255) / 256, 256, 0, stream>>>(q, scratch, n, k / 8);
-        if (cudaGetLastError() != cudaSuccess || !FastllmCudaGptqMarlinRepackStream(scratch, q, k, n, stream))
-            throw std::runtime_error("Failed to repack MXFP4 TP weights in place.");
-        PermuteMarlinE8M0ScalesKernel<<<(scales + 255) / 256, 256, 0, stream>>>(scale, (uint8_t *)scratch, n, k / 32);
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(scale, scratch, scales, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-            throw std::runtime_error("Failed to permute MXFP4 TP scales in place.");
+        PackMarlinMatrixInPlace(w, scratch, stream);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("MXFP4 TP weight repack failed.");
     for (const auto &ws : layers) for (size_t slot = 2; slot < ws.size(); ++slot) {
