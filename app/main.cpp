@@ -10,13 +10,14 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <cstring>
 
 namespace ds {
 Options parse(int argc,char** argv) {
     Options o;
     if (argc<2 || std::string(argv[1])=="--help") {
-        puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N] [--gpu --ep N --dp N]\n"
+        puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N [--pp-split L1,L2,...]] [--gpu --ep N --dp N]\n"
              "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N|load:N --kvmem N\n"
              "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
@@ -52,23 +53,28 @@ Options parse(int argc,char** argv) {
         else if(key=="--load-threads") o.loadThreads=number(1,64);
         else if(key=="--cache-weights") o.cacheWeights=true;
         else if(key=="--ssd-cache") o.ssdCache=number(1,512);
-        else if(key=="--cache") {
-            o.cacheExplicit=true;
+        else if(key=="--cache" || key=="--pp-split") {
+            const bool split = key=="--pp-split";
+            auto &values = split ? o.ppSplit : o.perRank;
             const auto x=arg();
             size_t start=0;
-            o.perRank.clear();
+            values.clear();
             for(;;) {
                 size_t end=x.find(',',start);
                 auto field=x.substr(start,end-start);
                 size_t used=0;
                 int n=std::stoi(field,&used);
-                if(used!=field.size() || n<0 || n>512)throw std::invalid_argument(key);
-                o.perRank.push_back(n);
+                if(used!=field.size() || n<(split?1:0) || n>(split?40:512))
+                    throw std::invalid_argument(key);
+                values.push_back(n);
                 if(end==std::string::npos)break;
                 start=end+1;
             }
-            o.cache=*std::max_element(o.perRank.begin(),o.perRank.end());
-            if(o.perRank.size()==1)o.perRank.clear();
+            if(!split) {
+                o.cacheExplicit=true;
+                o.cache=*std::max_element(values.begin(),values.end());
+                if(values.size()==1)values.clear();
+            }
         }
         else if(key=="--context") o.context=number(128,4194304);
         else if(key=="--kvmem") o.resident=number(0,4194304);
@@ -102,6 +108,9 @@ Options parse(int argc,char** argv) {
         else if(key=="--draft") o.draft=arg();
         else throw std::invalid_argument("unknown option "+key);
     }
+    if (!o.ppSplit.empty() && (o.pp<2 || o.ppSplit.size()!=size_t(o.pp) ||
+            std::accumulate(o.ppSplit.begin(),o.ppSplit.end(),0)!=40))
+        throw std::invalid_argument("--pp-split requires one positive layer count per PP rank, totaling 40");
     if (o.cacheWeights && o.isGguf())
         throw std::invalid_argument("--cache-weights requires a safetensors checkpoint");
     if (o.ssdCache && (!o.isGguf() || o.gpu || o.tp!=1 ||

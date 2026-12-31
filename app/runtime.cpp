@@ -34,10 +34,18 @@ Runtime::Runtime(Options options): o(std::move(options)) {
         for (int i=1;i<o.tp;i++) group += "," + std::to_string(i);
         devices[group]=1;
     } else {
-        for (int i=0;i<o.pp;i++) devices["cuda:"+std::to_string(i)]=1;
+        for (int i=0;i<o.pp;i++) devices["cuda:"+std::to_string(i)]=o.ppSplit.empty()?1:o.ppSplit[i];
     }
     SetDeviceMap(devices);
-    SetMoeDeviceMap(devices);
+    auto experts=devices;
+    if (!o.ppSplit.empty() && !o.gpu && o.layers>0 && o.layers<40) {
+        experts.clear();
+        for (int i=0;i<o.pp;i++) {
+            const int count=o.residentExperts(i);
+            if (count) experts["cuda:"+std::to_string(i)]=count;
+        }
+    }
+    SetMoeDeviceMap(experts);
     if (!o.gpu) {
         SetLayeredMoeDeviceMap({{o.ssdCache ? "disk" : "host",1}});
         SetMoeCpuCacheBytes(uint64_t(o.ssdCache)<<30);

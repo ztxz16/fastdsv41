@@ -176,7 +176,7 @@ size_t deviceHeadroom() {
         throw std::runtime_error("cannot query CUDA workspace");
     return available;
 }
-void reserveDevice(int rank,size_t bytes) {
+void reserveDevice(int rank,size_t bytes,bool ggufPp) {
     if (!rank) {
         pools=transfers.capacity?8:1;
         for(int i=0;i<pools;++i) pinned[i].start(regular/pools);
@@ -190,7 +190,7 @@ void reserveDevice(int rank,size_t bytes) {
     // their bytes, not merely the exact allocation sizes seen during warmup.
     // The pool retains live data and graph-pinned/protected addresses.
     const bool disk = fastllm::GetMoeCpuCacheBytes() != 0;
-    if (disk || transfers.compactSlack || transfers.capacity || transfers.repackWarmup) {
+    if (disk || transfers.compactSlack || transfers.capacity || transfers.repackWarmup || ggufPp) {
         size_t recovered = FastllmCudaReleaseIdleCachedBuffers(rank);
         if (disk) {
             // Disk MoE uses variable-size streamed groups and long-prefix
@@ -207,9 +207,12 @@ void reserveDevice(int rank,size_t bytes) {
         }
     }
     const auto available=deviceHeadroom();
-    if (disk && available > (96ull<<20)) {
-        const size_t streamed = std::min(available - size_t(96ull<<20), size_t(3ull<<30));
-        bytes = std::max(bytes, streamed);
+    if ((disk || ggufPp) && available > (96ull<<20)) {
+        // Short warmup prompts miss the grouped GGUF scratch used at PP
+        // boundaries. Leave space for ragged rows and overlapping lifetimes
+        // in the sealed pool, without raising the required device budget.
+        size_t target = size_t(ggufPp ? 4 : 3) << 30;
+        bytes = std::max(bytes, std::min(available - size_t(96ull<<20), target));
     }
     if(available<bytes)
         throw std::runtime_error("insufficient workspace; reduce --cache or --device-mb");

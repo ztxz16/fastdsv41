@@ -2,6 +2,7 @@
 #include "model.h"
 #include "dsv41_io.h"
 #include "chat.h"
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -25,7 +26,14 @@ struct Options : dsv41::LoadOptions {
     bool history=false, graph=true, think=false, raw=false;
     double temp=0, topP=1, penalty=1;
     int topK=0;
-    std::vector<int> perRank;
+    std::vector<int> perRank, ppSplit;
+    // Routed GPU layers form a prefix. Keep their boundaries aligned with
+    // the full pipeline even when the last stages offload some experts.
+    int residentExperts(int rank) const {
+        int left = 40 - (gpu ? 0 : layers);
+        for (int i = 0; i < rank; ++i) left -= ppSplit[i];
+        return std::clamp(left, 0, ppSplit[rank]);
+    }
     bool isGguf() const { return path.find(".gguf")!=std::string::npos; }
 };
 Options parse(int argc,char **argv);

@@ -19,5 +19,5 @@ void reserveTransfers(size_t outputBytes,int ranks,bool repackWarmup = false);
 // host arena on graph rebuild after seal. Release via FastllmCudaHostFree.
 void *mappedHost(size_t bytes);
 size_t deviceHeadroom();
-void reserveDevice(int rank, size_t bytes);
+void reserveDevice(int rank, size_t bytes, bool ggufPp = false);
 }

@@ -12,8 +12,9 @@ void freeze(Runtime& rt) {
     if (rt.o.exchangeBudget) malloc_trim(0);
 #endif
     dsv41::reserveHost(size_t(rt.o.hostMB)<<20);
+    const bool ggufPp = !rt.o.gpu && rt.o.isGguf() && rt.o.pp>1 && !rt.o.graph;
     for(int gpu=0;gpu<std::max(rt.o.tp,rt.o.pp);++gpu)
-        dsv41::reserveDevice(gpu,size_t(rt.o.deviceMB)<<20);
+        dsv41::reserveDevice(gpu,size_t(rt.o.deviceMB)<<20,ggufPp);
     DisableCudaMalloc();
     extern void sealExternal();
     sealExternal();
