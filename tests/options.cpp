@@ -80,6 +80,62 @@ int main() {
         try { parse(args); assert(false); }
         catch (const std::invalid_argument &) {}
     }
+    auto tp3 = parse({"run", "model.gguf", "--tp", "3", "--ep", "3", "--layers", "7",
+                      "--cache", "0,0,2", "--dspark", "0"});
+    assert(tp3.tp==3 && tp3.ep==3 && tp3.graph && tp3.layers==7 && tp3.perRank.size()==3);
+    for (const auto &extra : std::vector<std::vector<std::string>>{
+             {"--no-graph"}, {"--batch","2"}, {"--dspark","1"}, {"--ep","1"}, {"--gpu"}}) {
+        std::vector<std::string> args{"run","model.gguf","--tp","3","--ep","3","--layers","7","--dspark","0"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        assert(!parse(args).graph);
+    }
+    assert(!parse({"run","model","--tp","3","--ep","3","--layers","7","--dspark","0"}).graph);
+    auto direct3 = parse({"run","model.gguf","--tp","3","--ep","3","--layers","8","--cache","0,2,0",
+                          "--engram","disk","--dspark","0","--exchange","load:92"});
+    assert(direct3.directExchange && direct3.exchangeLimit==92 && !direct3.ssdCache && direct3.graph);
+    assert((direct3.perRank==std::vector<int>{0,2,0}));
+    for (auto extra : std::vector<std::vector<std::string>>{
+             {"--dspark","1"}, {"--ssd-cache","24"}, {"--batch","2"}, {"--ep","1"},
+             {"--cache","0"}, {"--cache","0,0,0"}, {"--cache","1,2"}, {"--engram","cpu"},
+             {"--exchange","load:0"}, {"--exchange","load:15360"}, {"--gpu"}, {"--pp","3"}}) {
+        std::vector<std::string> args{"run","model.gguf","--tp","3","--ep","3","--layers","8",
+                                      "--cache","1","--engram","disk","--dspark","0","--exchange","load:20"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        try { parse(args); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
+    auto disk3=parse({"run","model.gguf","--tp","3","--ep","3","--layers","14","--ssd-cache","36","--dspark","0"});
+    assert(disk3.graph && disk3.engram=="disk" && disk3.layers==14 && disk3.ssdCache==36);
+    assert(!parse({"run","model.gguf","--tp","3","--ep","3","--layers","14","--ssd-cache","38",
+                   "--dspark","0","--no-graph"}).graph);
+    for (auto extra : std::vector<std::vector<std::string>>{
+             {"--dspark","1"}, {"--batch","2"}, {"--ep","1"}}) {
+        std::vector<std::string> args{"run","model.gguf","--tp","3","--ep","3","--layers","14",
+                                      "--ssd-cache","38","--dspark","0"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        try { parse(args); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
+    for (auto bad : {"0", "40"}) {
+        try { parse({"run","model.gguf","--tp","3","--ep","3","--layers",bad}); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
+    try { parse({"run","model.gguf","--tp","3","--ep","3","--gpu","--dp","3"}); assert(false); }
+    catch (const std::invalid_argument &) {}
+    auto split = parse({"run", "model.gguf", "--pp-split", "12,11,17", "--pp", "3",
+                        "--layers", "7", "--cache", "0,0,2"});
+    assert(split.residentExperts(0)==12 && split.residentExperts(1)==11 && split.residentExperts(2)==10);
+    assert(split.cache==2 && split.perRank[2]==2);
+    split.layers=20;
+    assert(split.residentExperts(1)==8 && split.residentExperts(2)==0);
+    split.layers=39;
+    assert(split.residentExperts(0)==1 && split.residentExperts(1)==0 && split.residentExperts(2)==0);
+    try { parse({"run","model","--pp-split","40"}); assert(false); }
+    catch (const std::invalid_argument &) {}
+    for (auto bad : {"10,30", "0,20,20", "12,11,16", "12,11,18", "12,11,17,"}) {
+        try { parse({"run","model","--pp","3","--pp-split",bad}); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
     auto defaults = parse({"run", "model"});
     assert(!defaults.cacheWeights && parse({"run", "model", "--cache-weights"}).cacheWeights);
     try { parse({"run", "model.gguf", "--cache-weights"}); assert(false); }

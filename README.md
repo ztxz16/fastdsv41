@@ -138,20 +138,65 @@ build/api_mixed_test 18741 4
 |参数|用途|
 |---|---|
 |`--tp N` / `--pp N`|张量并行 / 按层顺序切卡，互斥。GPU 号按 CUDA_VISIBLE_DEVICES 重排|
+|`--tp 3 --ep 3 --layers N`|实验性三卡混推，N 为 1 到 39，要求 `--dp 1`。64 个注意力头固定按 24、24、16 分配，8 个输出组按 3、3、2 分配。前 40−N 层的路由专家每卡 128 个，末尾 N 层卸载到主机或磁盘。GGUF 主机或磁盘混推在 `--batch 1 --dspark 0` 时默认尝试完整解码图，其他 TP3 配置关闭图。|
+|`--pp-split 12,11,17`|可选，配合 `--pp 3` 指定各卡的连续层数，每项为正且合计 40。混推只将末尾 `--layers` 指定层的路由专家放在主机，其他专家跟随所属层。示例中若混推 7 层，三卡分别常驻 12、11、10 层路由专家。|
 |`--gpu --tp N --ep N --dp N`|GPU 专家，DP 需要全组 EP 且不与 KVMem 组合。DP 不是请求并发数|
 |`--threads 96 --load-threads 12`|主机推理线程数、HF 权重加载并发（默认混推 12，全 GPU 24）。主机分片自动选择|
 |`--cache-weights`|仅限 safetensors，默认关闭。内存充足、频繁重启时可搭配 `--engram mmap`，让非 Engram 权重复用系统文件页缓存，不创建额外文件。首次加载可能更慢，内存紧张时缓存会被回收；不改变 Engram 策略|
 |`--cache 36 --layers 40`|混推每卡专家 GiB 预算和混推层数；可按设备传 `--cache 36,36`。完整草稿在其所在卡预算内扣除|
-|`--ssd-cache N`|单卡 GGUF 混推（batch 1、40 层）：以 N GiB 主存缓存磁盘专家，不是进程总内存上限。默认 `--engram disk --host-mb 8704 --device-mb 640`。不指定 `--cache` 时 GPU 专家缓存为 384 MiB；启动时可用显存 ≤12 GiB 时降至 192 MiB，注意力分块至多 1024 行。|
+|`--ssd-cache N`|为磁盘专家预留 N GiB 主存缓存。支持 batch 1 的单卡 GGUF 混推（40 层）和三卡 TP3 EP3 GGUF 混推（1 到 39 层，`--dspark 0`）。进程还需要工作区及其他主机内存。默认 `--engram disk --host-mb 8704 --device-mb 640`。未指定 `--cache` 时 GPU 专家缓存为 384 MiB，启动可用显存 ≤12 GiB 时降至 192 MiB 并限制注意力分块至多 1024 行。|
 |`--exchange auto`|Block32 混推单请求：off 保留主存副本；auto 为主模型保留动态替换空间；正整数限制每卡每组独占槽数。以日志中的 released 为准，非启动峰值|
+|`--exchange load:N`|显式加载直装。单卡原版 MXFP4 的条件见上文。1214 GGUF 三卡混推中 N 是每卡可直装的 MXFP4 专家上限，实际数量还受所在卡的缓存、量化格式和工作区限制。需开启锁页内存，不能与 `--ssd-cache` 同用。|
 |`--engram cpu`|默认 CPU 常驻；Linux 可用 mmap 加速迭代，另有 disk / cuda 接口|
 |`--kv fp4 --kvmem 4096`|KV 精度另有 fp8/bf16；驻留 token 数为 0 时关闭 KVMem，非零时分层存储|
 |`--chunk 4096 --context 98304 --batch 1`|预填充分块、单请求输入与输出总上限、最大并发。调大前重新核算显存|
 |`--dspark 5 --confidence auto`|0 关闭、1–7 指定草稿上限，阈值可给 0–1；实际采用的宽度取决于布局和图支持，并非所有组合都动态|
 |`--no-fast-prefill --no-graph`|分别关闭近似的有界 SWA 回放和 CUDA Graph；不是禁用所有量化|
 |`--history`|启用文本前缀缓存，默认关闭。已观察到冷热路径续写不完全一致|
-|`--host-mb 4096 --device-mb 3072`|预留 CPU arena 和每卡补充工作区的 MiB；封池后不自动扩容|
+|`--host-mb 4096 --device-mb 3072`|指定 CPU 内存池和每卡补充工作区的 MiB 数。关闭 CUDA Graph 的 GGUF 多卡 PP 混推会回收预热时的空闲块，显存允许时将每卡工作区补足到 4 GiB。实际预留量见各卡的 `DEVICE` 日志，封池后不自动扩容。|
 |`--base DIR --draft GGUF --projector GGUF`|主模型传第一片 GGUF，外接草稿用 --draft；下例不含视觉塔|
+
+#### 1214 版 UD-Q3_K_XL 的三卡混推
+
+该 GGUF 的路由专家权重约 253 GiB，三张 80 GB 卡仍需卸载部分专家。以下配置用三张 RTX PRO 5000 72 GB 测过，`$M` 指向第一片 GGUF。运行前用 `CUDA_VISIBLE_DEVICES` 选择三张空闲卡。
+
+```bash
+common=(--tp 3 --ep 3 --engram disk --dspark 0 --kv fp4 --context 16384
+        --chunk 2048 --batch 1 --host-mb 4096 --cache 1)
+
+# 主机内存充足，实测峰值 RSS 约 111 GiB
+FT_PINNED_WEIGHT=1 "$BIN" "$M" "${common[@]}" --layers 15 --threads 96 \
+  --load-threads 12 --device-mb 1728 --port 5200
+
+# 主机内存有限，优先使用本地高速 SSD。两条命令选一条运行
+FT_PINNED_WEIGHT=0 "$BIN" "$M" "${common[@]}" --layers 14 --threads 40 \
+  --load-threads 6 --ssd-cache 38 --device-mb 768 --port 5200
+```
+
+磁盘混推会持续读取未命中的专家。可把公共参数里的 `--cache 1` 换成 `--cache 0,0,2`，仅在第三张卡保留 2 GiB 专家缓存。即使专家缓存为零，前两张卡仍需容纳常驻层、KV 和工作区。上述磁盘配置通过了 Linux 进程数据段 64 GiB 限额测试，整机仍需为系统、文件缓存和其他进程留空间。三卡磁盘模式会回收预热空闲显存。显存充足时，每卡预留池至少为 3 GiB，专家缓存超过 1 GiB 的卡按该卡缓存预算加 2 GiB 预留。请查看启动日志的 `DEVICE` 和 `MEMORY`，增大上下文或分块后重新核算。
+
+**仅让 Engram 按需读盘**
+
+三卡 GGUF 可以显式指定 `--exchange load:N`。加载器按 TP 的注意力头和输出组切分投影，将选中的完整 MXFP4 专家直接写入各卡最终缓存。其余卸载专家留在主存。启动仍须读入 GGUF，服务期间不从文件换入专家。权重保持原始量化精度。
+
+使用 `--tp 3 --ep 3 --batch 1 --dspark 0 --engram disk`，开启 `FT_PINNED_WEIGHT=1`，省略 `--ssd-cache`。缓存按卡内各类专家的字节比例划分，直装部分还会预留换入和预填充工作区。某张卡可以没有直装槽，但三张卡合计至少要有一个。加载时查看 `Block32 exchange target cuda:... direct` 确认实际独占数量。若某一类专家的缓存为零，完整解码图可能回退。
+
+下面的配置用于三卡约 80 GiB 的容量验证。用实际部署的预热 JSONL 替换 `$WARM`。日志中每卡的 `free_before` 还未扣除 `--device-mb` 预留。
+
+```bash
+export OMP_NUM_THREADS=1 MALLOC_ARENA_MAX=4 FT_PINNED_WEIGHT=1
+export FASTLLM_DSV41_PREFIX_CACHE_MAX_RECORDS=2 FASTLLM_DSV41_PREFIX_CACHE_MIN_TOKENS=32
+"$BIN" "$M" --tp 3 --ep 3 --layers 9 --cache 2,2,3 --exchange load:384 \
+  --threads 40 --load-threads 3 --engram disk --dspark 0 --kv fp4 \
+  --context 16384 --chunk 512 --batch 1 --history --host-mb 256 --device-mb 256 \
+  --warm "$WARM" --port 5200
+```
+
+这组在 RTX PRO 5000 上用额外显存模拟三卡容量，限制 Linux 进程数据段为 64 GiB，实际直装 98、98、50 个专家。用 `--suite` 测试了最长 16,320 token 输入，峰值 RSS 约 60.46 GiB，最紧的一张卡预留工作区后剩约 584 MiB。若显存不足，可改为 `--cache 1,2,2`，该配置峰值 RSS 约 61.86 GiB，显存最少剩约 1,084 MiB。真实 64 GiB 主机还要给操作系统、驱动和文件缓存留空间。不同显卡、驱动和 NUMA 拓扑下先验证加载峰值和预热后的显存余量。
+
+混推日志出现 `full decode graph ready` 表示完整解码图建立成功。三卡均能直接互访且通信自检通过时，可使用 P2P 归约，否则保留 NCCL。使用 `--no-graph` 可比较逐算子执行，预填充占比高的任务也值得对照测试。图重放、不同专家计算路径及跨卡归约顺序可能导致输出逐 token 不同。
+
+GGUF 混推默认尝试锁定主机专家权重以加快上传。主存紧张时可用 `FT_PINNED_WEIGHT=0` 关闭。测试 `--engram disk` 时建议记录磁盘读延迟、进程峰值内存和系统可用内存，分别统计首次输入与重复输入的速度。磁盘上查表用的文件页仍可能被系统缓存。
 
 ### GGUF 单卡混推
 
