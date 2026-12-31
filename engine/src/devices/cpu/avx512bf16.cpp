@@ -10,7 +10,11 @@
 
 #include "utils.h"
 #include "fastllm.h"
+// Only IQ4_XS storage is needed. Loader and template globals must not
+// run constructors compiled with AVX-512 before CPU dispatch.
+#define FASTLLM_GGUF_TYPES_ONLY
 #include "gguf.h"
+#undef FASTLLM_GGUF_TYPES_ONLY
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>

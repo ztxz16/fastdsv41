@@ -21,6 +21,13 @@
 #include "mxfp4gemv.h"
 
 namespace fastllm {
+    // The dispatcher reads data, never code in this ISA-specific object.
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    extern const bool avx2KernelsBuilt = true;
+#else
+    extern const bool avx2KernelsBuilt = false;
+#endif
+
 #ifdef __AVX2__
     // BF16到FP32的转换辅助函数
     inline __m256 bf16_to_fp32_avx2(__m128i bf16_data) {
@@ -356,6 +363,7 @@ namespace fastllm {
         float *outputData,
         int n, int m, int k, int st, int end) 
     {
+#ifdef __AVX2__
         int i = 0;
         for (; i + 4 < n; i += 5) {
             LinearBFloat16BFloat16_AVX2_Row_Kernel<5>(inputData, weightData, biasData, outputData, i, m, k, st, end);
@@ -371,6 +379,9 @@ namespace fastllm {
         
         AddBiasAVX2(outputData, biasData, n, k, st, end);
         return true;
+#else
+        return false;
+#endif
     }
 
     bool FastllmGemmFP8Block128_AVX2(
@@ -1217,6 +1228,7 @@ namespace fastllm {
 
     bool LinearFloat32Float16_AVX2_Kernel(float *inputData, uint16_t *weightData, float *biasData, float *outputData,
                         int n, int m, int k, int st, int end) {
+#ifdef __AVX2__
         int i = 0;
         for (; i + 4 < n; i += 5) {
             LinearFloat32Float16_AVX2_Row_Kernel<5>(inputData, weightData, biasData, outputData, i, m, k, st, end);
@@ -1230,6 +1242,9 @@ namespace fastllm {
         }
         AddBiasAVX2(outputData, biasData, n, k, st, end);
         return true;
+#else
+        return false;
+#endif
     }
 
 #ifdef __AVX2__
@@ -1589,13 +1604,13 @@ namespace fastllm {
     // code points, split into their two bytes, duplicated across both
     // 128-bit lanes because vpshufb indexes per lane.
     // codes: 0, 0.5, 1, 1.5, 2, 3, 4, 6 then the negatives.
-    alignas(32) static const uint8_t kNVFP4Block32LoByteTable[32] = {
+    alignas(32) static constexpr uint8_t kNVFP4Block32LoByteTable[32] = {
         0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
         0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
         0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
         0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0
     };
-    alignas(32) static const uint8_t kNVFP4Block32HiByteTable[32] = {
+    alignas(32) static constexpr uint8_t kNVFP4Block32HiByteTable[32] = {
         0x00, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40,
         0x80, 0xBF, 0xBF, 0xBF, 0xC0, 0xC0, 0xC0, 0xC0,
         0x00, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40,
@@ -1651,20 +1666,21 @@ namespace fastllm {
     // the original multiply for subnormal / overflow / infinity cases.
     struct NVFP4Block32ScaledByteTableAVX2 {
         alignas(64) uint8_t bytes[256][32] = {};
-        NVFP4Block32ScaledByteTableAVX2() {
+        constexpr NVFP4Block32ScaledByteTableAVX2() {
             for (int scale = 2; scale <= 252; scale++) {
                 for (int code = 0; code < 16; code++) {
-                    float value = kNVFP4E2M1ValueTableAVX2[code] *
-                        NVFP4E8M0ScaleToFloatAVX2(scale);
-                    uint32_t bits;
-                    memcpy(&bits, &value, sizeof(bits));
-                    bytes[scale][code] = (uint8_t)(bits >> 16);
-                    bytes[scale][code + 16] = (uint8_t)(bits >> 24);
+                    // The scale changes only the BF16 exponent. Preserve both
+                    // signed zeros and keep this table entirely in read-only data.
+                    const int bf16 = (kNVFP4Block32HiByteTable[code] << 8) |
+                                     kNVFP4Block32LoByteTable[code];
+                    const int scaled = (code & 7) ? bf16 + (scale - 127) * 128 : bf16;
+                    bytes[scale][code] = uint8_t(scaled);
+                    bytes[scale][code + 16] = uint8_t(scaled >> 8);
                 }
             }
         }
     };
-    static const NVFP4Block32ScaledByteTableAVX2 kNVFP4Block32ScaledBytesAVX2;
+    static constexpr NVFP4Block32ScaledByteTableAVX2 kNVFP4Block32ScaledBytesAVX2{};
 
     static inline void NVFP4Block32DecodeScaled_AVX2(const uint8_t *packed, __m256 *out) {
         // Preserve subnormal/overflow behavior under every MXCSR mode.
@@ -2000,7 +2016,7 @@ namespace fastllm {
     // by the upper byte of a normal binary16 or a signed zero.
     struct Block32HalfHighBytes {
         alignas(16) uint8_t table[256][16]{};
-        Block32HalfHighBytes() {
+        constexpr Block32HalfHighBytes() {
             const int high[8] = {0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46};
             for (int s = 114; s <= 140; ++s) {
                 for (int i = 0; i < 16; ++i) {
@@ -2009,7 +2025,7 @@ namespace fastllm {
             }
         }
     };
-    static const Block32HalfHighBytes block32HalfBytes;
+    static constexpr Block32HalfHighBytes block32HalfBytes{};
 
     bool Mxfp4Avx2GemvAvailable() {
         unsigned eax, ebx, ecx, edx;

@@ -132,99 +132,49 @@ namespace fastllm {
         bool hasAVX512F = false;
         bool hasAVX512BF16 = false;
         bool hasAVX512VNNI = false;
-        bool hasAMX = false; // New flag for AMX
+        bool hasAMX = false;
 
         CPUInstructInfo() {
 #ifndef __aarch64__
 #if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
-            std::array<int, 4> regs; // For EAX, EBX, ECX, EDX
-            
-            // Step 1: Check OSXSAVE bit (CPUID EAX=1, ECX bit 27)
-            bool os_supports_xsave = false;
-            #if defined(_MSC_VER)
-            __cpuid(regs.data(), 1);
-            #else 
-            __get_cpuid(1, (unsigned int*)&regs[0], (unsigned int*)&regs[1], (unsigned int*)&regs[2], (unsigned int*)&regs[3]);
-            #endif
-            if (regs[2] & (1 << 27)) {
-                os_supports_xsave = true;
-            }
-            
-            bool os_avx_enabled = false;
-            bool os_avx512_enabled = false;
-            bool os_amx_enabled = false; // OS state support for AMX
-
-            if (os_supports_xsave) {
+            auto cpuid = [](unsigned leaf, unsigned subleaf) {
+                std::array<unsigned, 4> r{};
 #if defined(_MSC_VER)
-                uint64_t xcr0 = _xgetbv(0);
+                int regs[4];
+                __cpuidex(regs, leaf, subleaf);
+                std::memcpy(r.data(), regs, sizeof(regs));
 #else
-                uint64_t xcr0 = fastllm_xgetbv(0);
+                __cpuid_count(leaf, subleaf, r[0], r[1], r[2], r[3]);
 #endif
-                
-                // Check for AVX support (bits 1 and 2)
-                if ((xcr0 & 0x6) == 0x6) {
-                    os_avx_enabled = true;
-                    
-                    // Check for AVX512 support (bits 1,2,5,6,7)
-                    // OPMASK(5), ZMM_Hi256(6), Hi16_ZMM(7)
-                    if ((xcr0 & 0xE6) == 0xE6) {
-                        os_avx512_enabled = true;
-                    }
-
-                    // Check for AMX support (bits 17 and 18)
-                    // Bit 17: XTILECFG state
-                    // Bit 18: XTILEDATA state
-                    // Both must be 1 for AMX to be usable
-                    if ((xcr0 & ((1 << 17) | (1 << 18))) == ((1 << 17) | (1 << 18))) {
-                        os_amx_enabled = true;
-                    }
+                return r;
+            };
+            // Match the complete requirements of each kernel object, including
+            // the CPU features that the compiler can use outside intrinsics.
+            constexpr unsigned avxState = (1u << 27) | (1u << 28); // OSXSAVE, AVX
+            constexpr unsigned fmaF16c = (1u << 12) | (1u << 29);
+            const auto cpu = cpuid(1, 0);
+            if ((cpu[2] & avxState) == avxState && cpuid(0, 0)[0] >= 7) {
+#if defined(_MSC_VER)
+                const uint64_t xcr0 = _xgetbv(0);
+#else
+                const uint64_t xcr0 = fastllm_xgetbv(0);
+#endif
+                const auto ext = cpuid(7, 0);
+                const bool ymm = (xcr0 & 0x6) == 0x6 && (cpu[2] & fmaF16c) == fmaF16c &&
+                                 (ext[1] & (1u << 5));
+                extern const bool avx2KernelsBuilt;
+                hasAVX2 = ymm && avx2KernelsBuilt;
+                constexpr unsigned fBwVl = (1u << 16) | (1u << 30) | (1u << 31);
+                hasAVX512F = ymm && (xcr0 & 0xe6) == 0xe6 && (ext[1] & fBwVl) == fBwVl;
+                if (hasAVX512F) {
+                    hasAVX512VNNI = (ext[2] & (1u << 11)) != 0;
+                    hasAVX512BF16 = ext[0] >= 1 && (cpuid(7, 1)[0] & (1u << 5));
+                    constexpr unsigned tileBf16 = (1u << 24) | (1u << 22);
+                    hasAMX = hasAVX512BF16 && (ext[3] & tileBf16) == tileBf16 &&
+                             (xcr0 & 0x60000) == 0x60000;
                 }
             }
-            
-            if (os_avx_enabled) {
-                // CPUID with EAX=7, ECX=0 for extended features
-                #if defined(_MSC_VER)
-                __cpuidex(regs.data(), 7, 0);
-                #else 
-                __get_cpuid_count(7, 0, (unsigned int*)&regs[0], (unsigned int*)&regs[1], (unsigned int*)&regs[2], (unsigned int*)&regs[3]);
-                #endif
-                
-                // AVX2: EAX=7, ECX=0, EBX bit 5
-                hasAVX2 = (regs[1] & (1 << 5)) != 0;
-                
-                // Only check AVX512 features if OS supports AVX512 states
-                if (os_avx512_enabled) {
-                    // AVX512F: EAX=7, ECX=0, EBX bit 16
-                    hasAVX512F = (regs[1] & (1 << 16)) != 0;
-                    
-                    // AVX512VNNI: EAX=7, ECX=0, ECX bit 11
-                    hasAVX512VNNI = (regs[2] & (1 << 11)) != 0;
-                    
-                    // AMX-TILE is the base requirement (EAX=7, ECX=0, EDX bit 24)
-                    if(os_amx_enabled) {
-                        bool hasAMX_TILE = (regs[3] & (1 << 24)) != 0;
-                        // Current AMX kernels require AMX-BF16 (EDX bit 22).
-                        bool hasAMX_BF16 = (regs[3] & (1 << 22)) != 0;
-
-                        hasAMX = hasAMX_TILE && hasAMX_BF16;
-                    }
-
-                    // AVX512_BF16: EAX=7, ECX=1, EAX bit 5
-                    #if defined(_MSC_VER)
-                    __cpuidex(regs.data(), 7, 1);
-                    #else 
-                    __get_cpuid_count(7, 1, (unsigned int*)&regs[0], (unsigned int*)&regs[1], (unsigned int*)&regs[2], (unsigned int*)&regs[3]);
-                    #endif
-                    hasAVX512BF16 = (regs[0] & (1 << 5)) != 0;
-                    
-                    // Dependencies
-                    hasAVX512BF16 = hasAVX512BF16 && hasAVX512F;
-                    hasAVX512VNNI = hasAVX512VNNI && hasAVX512F;
-                    // Current AMX kernels use BF16 tile compute and live in an AVX512BF16 target file.
-                    hasAMX = hasAMX && hasAVX512BF16;
-                }
-            }
-#endif             
+#endif
             std::string x[2] = {"OFF", "ON"};
             std::fprintf(stderr, "CPU Instruction Info: [AVX2: %s] [AVX512F: %s] [AVX512_VNNI: %s] "
                          "[AVX512_BF16: %s] [AMX: %s]\n", x[hasAVX2].c_str(), x[hasAVX512F].c_str(),
@@ -233,7 +183,6 @@ namespace fastllm {
         }
     };
 
-    // static CPUInstructInfo cpuInstructInfo;
 
     struct FP16ToFP32Manager {
         float dict[65536];

@@ -236,8 +236,10 @@ target_compile_definitions(dsv41_engine PUBLIC USE_CUDA USE_NUMAS PRIVATE
     FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
     FASTLLM_ENABLE_DSV4_WOA_DEEPGEMM_SM120
     FASTLLM_USE_MAYA_EXL3)
+# Keep startup and dispatch usable on a different x86-64 CPU. Only the
+# individual kernels below may opt into wider instructions.
 target_compile_options(dsv41_engine PRIVATE
-    "$<$<COMPILE_LANGUAGE:CXX>:$<$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>:-march=native>;-pthread;-ffunction-sections;-fdata-sections>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-march=x86-64;$<$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>:-mtune=native>;-pthread;-ffunction-sections;-fdata-sections>"
     "$<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>")
 target_link_libraries(dsv41_engine PUBLIC fastllm::host PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver CUDA::cudart nccl dl pthread)
 target_link_options(dsv41_engine PRIVATE -Wl,--gc-sections -Wl,--no-undefined)
@@ -343,6 +345,9 @@ set_property(SOURCE
 set_property(SOURCE
     src/fastllm.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-DFASTLLM_ENABLE_BASALT_I8_SM120;-DFASTLLM_ENABLE_CUTLASS_MXFP8_SM120")
+set_property(SOURCE
+    src/devices/cpu/avx2.cpp
+    APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 set_property(SOURCE
     src/devices/cpu/amx.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-mavx512bf16;-mavx512f;-mavx512bw;-mavx512vl;-mamx-tile;-mamx-bf16")

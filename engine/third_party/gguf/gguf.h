@@ -13,7 +13,9 @@
 
 #include "utils.h"
 #include "fastllm.h"
+#ifndef FASTLLM_GGUF_TYPES_ONLY
 #include "basellm.h"
+#endif
 
 #ifdef __aarch64__
 #include "arm_neon.h"
@@ -2140,6 +2142,7 @@ static void mul_mat_q5_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
 template <int nrc_y>
 static void mul_mat_q6_k_r4_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x);
 
+#ifndef FASTLLM_GGUF_TYPES_ONLY
 namespace fastllm {
     // Packed host lookup rows must have a decoder and a whole number of blocks.
     // Repacked matmul-only types deliberately have no row decoder.
@@ -2260,4 +2263,5 @@ namespace fastllm {
     void ReadGGUF(basellm *model, const std::string &fileName, std::vector <ReadGGUFTask> &tasks);
 }
 
+#endif // FASTLLM_GGUF_TYPES_ONLY
 #endif // FASTLLM_GGUF_H
