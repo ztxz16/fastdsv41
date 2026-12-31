@@ -49,8 +49,8 @@ namespace fastllm {
     void DeepSeekV41Model::Prepare() {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         const bool direct = PendingBlock32Load();
-        const bool tp = !deferredEngram.empty() && dsv41::loadOptions().exchangeBudget &&
-            v41DsparkTpDevices.size() == 2;
+        const bool tp = PendingTp3HostLayers() || (!deferredEngram.empty() &&
+            dsv41::loadOptions().exchangeBudget && v41DsparkTpDevices.size() == 2);
         if ((direct || tp) && CanMountHybridExchange() && FastllmCudaMoeCacheRequested()) {
             ApplyDeviceMap(deviceMap, 1, block_cnt);
             PrepareForwardWeights();
@@ -58,7 +58,8 @@ namespace fastllm {
             // Register caches without starting a decode admission step.
             HybridMoeDecodeStep step;
             BeginHybridMoeStep(step, tp, true, tp ? 1 : 2, false);
-            if (direct) FinishBlock32Load(weights, v41DsparkMoeWeights, PrefillLoanBytes(GetChunkedPrefillSize()));
+            if (direct && !tp)
+                FinishBlock32Load(weights, v41DsparkMoeWeights, PrefillLoanBytes(GetChunkedPrefillSize()));
             else MountHybridExchange();
         }
 #endif
@@ -99,6 +100,10 @@ namespace fastllm {
         for (int layer = 0; layer < block_cnt; ++layer)
             if (UsesHostMoe(SelectMoeDeviceForLayer(layer))) host.push_back(weights.at(layer));
         const int tokens = GetChunkedPrefillSize();
+        if (PendingTp3HostLayers()) {
+            FinishBlock32Load(host, v41DsparkMoeWeights, PrefillLoanBytes(tokens));
+            return;
+        }
         auto loanBytes = [&]() -> size_t {
             const size_t fallback = PrefillLoanBytes(tokens);
             if (!dsv41::loadOptions().exchangeBudget) return fallback;

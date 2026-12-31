@@ -112,38 +112,114 @@ namespace fastllm {
 // withdraw only after join. Each matrix has one writer and one fixed slot.
 static Block32Load *pendingLoad = nullptr;
 struct Block32Load : Block32Layout {
-    int count, slots;
-    uint8_t *records = nullptr;
+    struct Rank {
+        uint8_t *records = nullptr;
+        int slots = 0;
+        std::vector<int> keys;
+    };
+    int count = 0, tail = 0, chunk = 0;
+    Rank ranks[3];
+    struct Location { int device = -1, slot = -1; };
+    std::vector<Location> locations;
+    std::vector<int> localLayer;
     std::vector<const Data *> staged;
-    // A balanced suffix leaves a nonempty, probeable CPU prefix in every layer.
-    int slot(int key) const { return (experts - 1 - key % experts) * layers + key / experts; }
+    // A balanced suffix leaves a probeable CPU prefix in each native layer.
+    void allocate(int device, const std::vector<int> &owned, int slots, int direct) {
+        auto &rank = ranks[device];
+        rank.slots = slots;
+        rank.keys.reserve(direct);
+        for (int i = 0; i < direct; ++i) {
+            const int layer = owned[i % owned.size()];
+            const int key = (layer + 1) * experts - 1 - i / int(owned.size());
+            rank.keys.push_back(key);
+            locations[key] = {device, i};
+        }
+        CudaDeviceScope scope(std::vector<int>{device});
+        checkCudaErrors("Block32 final cache", cudaMalloc(&rank.records, slots * stride));
+    }
     bool owns(int key, int part, const Data *w) const {
-        const int i = slot(key);
-        return i < count && staged[2 * i + part] == w;
+        return key >= 0 && size_t(key) < locations.size() && locations[key].slot >= 0 &&
+               staged[2 * key + part] == w;
     }
     ~Block32Load() {
-        if (records) cudaFree(records);
         if (pendingLoad == this) pendingLoad = nullptr;
+        for (int d = 0; d < 3; ++d) if (ranks[d].records) {
+            CudaDeviceScope scope(std::vector<int>{d});
+            cudaFree(ranks[d].records);
+        }
     }
 };
 
-std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget) {
-    const auto slots = Block32Layout::targetSlots(budget);
-    AssertInFastLLM(!pendingLoad && Block32Layout::fits(count, slots),
-                    "Invalid direct Block32 load plan");
-    checkCudaErrors("Block32 load device", cudaSetDevice(0));
-    AssertInFastLLM(FastllmCudaRuntimeArch() == 120 && MoePrefillCacheEnabled() && !Dsv41GpuCacheRequested(),
-                    "Block32 direct load requires SM120 and hybrid prefill caching");
+std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget, int hostLayers, int chunk) {
+    AssertInFastLLM(!pendingLoad && count > 0 && MoePrefillCacheEnabled() && !Dsv41GpuCacheRequested(),
+                    "Block32 direct load requires hybrid prefill caching and a positive slot count");
     auto load = std::make_shared<Block32Load>();
     load->count = count;
-    load->slots = int(slots);
-    load->staged.resize(2 * count);
-    checkCudaErrors("Block32 load cache", cudaMalloc(&load->records, load->slots * load->stride));
+    if (hostLayers) {
+        AssertInFastLLM(NumasMoeWeightsArePinned(),
+                        "TP3 direct exchange requires mapped host weights (FT_PINNED_WEIGHT=1)");
+        AssertInFastLLM(hostLayers > 0 && hostLayers < Block32Layout::layers && chunk > 0,
+                        "Invalid TP3 Block32 load plan");
+        // Per-device budgets depend on the GGUF directory, available only after parsing.
+        load->tail = hostLayers;
+        load->chunk = chunk;
+    } else {
+        const auto slots = Block32Layout::targetSlots(budget);
+        AssertInFastLLM(Block32Layout::fits(count, slots), "Invalid direct Block32 load plan");
+        checkCudaErrors("Block32 load device", cudaSetDevice(0));
+        AssertInFastLLM(FastllmCudaRuntimeArch() == 120, "Single-GPU Block32 direct load requires SM120");
+        load->locations.resize(load->layers * load->experts);
+        load->staged.resize(2 * load->locations.size());
+        load->localLayer.resize(load->layers);
+        std::iota(load->localLayer.begin(), load->localLayer.end(), 0);
+        load->allocate(0, load->localLayer, int(slots), count);
+    }
     pendingLoad = load.get();
     return load;
 }
 
 bool PendingBlock32Load() { return pendingLoad != nullptr; }
+
+int PendingTp3HostLayers() { return pendingLoad ? pendingLoad->tail : 0; }
+
+void PlanTp3Block32Load(const std::vector<uint64_t> &bytes, const std::vector<bool> &native,
+                        size_t prefillBytesPerToken) {
+    AssertInFastLLM(PendingTp3HostLayers() > 0, "No pending TP3 load.");
+    auto &load = *pendingLoad;
+    AssertInFastLLM(bytes.size() == size_t(load.tail) &&
+        bytes.size() == native.size() && load.localLayer.empty(), "Invalid TP3 GGUF directory.");
+    // Match HybridMoeOwner and the linked cache family's per-format budget.
+    // A group key counts only native Block32 layers, not the full model.
+    std::vector<int> owned[3];
+    uint64_t total[3] = {}, part[3] = {};
+    load.localLayer.assign(load.layers, -1);
+    int layers = 0;
+    for (int i = 0; i < load.tail; ++i) {
+        const int device = i * 3 / load.tail;
+        total[device] += bytes[i];
+        if (!native[i]) continue;
+        AssertInFastLLM(bytes[i] == load.stride * load.experts, "Invalid TP3 MXFP4 layer size.");
+        part[device] += bytes[i];
+        owned[device].push_back(layers);
+        load.localLayer[load.layers - load.tail + i] = layers++;
+    }
+    load.locations.resize(layers * load.experts);
+    load.staged.resize(2 * load.locations.size());
+    // Use the model's prefill loan size before allocating the final slots.
+    const size_t scratch = size_t(load.chunk) * prefillBytesPerToken;
+    const int reserve = std::max(MoeDecodeScheduler::maxExperts, int((scratch + load.stride - 1) / load.stride));
+    int staged = 0;
+    for (int d = 0; d < 3; ++d) {
+        if (owned[d].empty()) continue;
+        const auto budget = uint64_t(GetMoeCudaCacheDeviceBytes(d) * (static_cast<long double>(part[d]) / total[d]));
+        const int slots = int(std::min<uint64_t>(budget / load.stride, owned[d].size() * load.experts));
+        const int count = std::min(load.count, slots - reserve);
+        if (count <= 0) continue;
+        load.allocate(d, owned[d], slots, count);
+        staged += count;
+    }
+    AssertInFastLLM(staged, "No TP3 direct slots. Increase --cache on a rank with host MXFP4 layers.");
+}
 
 bool StageBlock32Load(const Data &dest, const Data &first, const Data *up,
                       const uint8_t *scales, const uint8_t *upScales) {
@@ -153,16 +229,19 @@ bool StageBlock32Load(const Data &dest, const Data &first, const Data *up,
     if (sscanf(dest.name.c_str(), "layers.%d.ffn.experts.%d.%n", &layer, &expert, &at) != 2 ||
         !at || layer < 0 || layer >= load->layers || expert < 0 || expert >= load->experts ||
         dest.name.compare(at, std::string::npos, up ? "gateup.weight" : "w2.weight")) return false;
-    const int slot = load->slot(layer * load->experts + expert);
-    if (slot >= load->count) return false;
+    const int local = load->localLayer.at(layer);
+    if (local < 0) return false;
+    const int key = local * load->experts + expert;
+    const auto loc = load->locations[key];
+    if (loc.slot < 0) return false;
     // Cache layout: [gate, up, gate scales, up scales] [down, down scales].
     const size_t v = load->values, s = v / 16;
-    auto &entry = load->staged[2 * slot + !up];
+    auto &entry = load->staged[2 * key + !up];
     AssertInFastLLM(!entry && !dest.isFake && !dest.cudaData && first.dims[0] == (up ? load->inter : load->hidden) &&
         first.dims[1] == (up ? load->hidden : load->inter) && scales && (!up || upScales) &&
         first.blockM == 32 && first.blockK == 1, "Unexpected Block32 load format");
-    checkCudaErrors("Block32 load device", cudaSetDevice(0));
-    uint8_t *out = load->records + slot * load->stride + (up ? 0 : 2 * (v + s));
+    CudaDeviceScope scope(std::vector<int>{loc.device});
+    uint8_t *out = load->ranks[loc.device].records + loc.slot * load->stride + (up ? 0 : 2 * (v + s));
     auto copy = [&](const uint8_t *src, size_t len) {
         checkCudaErrors("Block32 load matrix", cudaMemcpyAsync(out, src, len, cudaMemcpyHostToDevice, cudaStreamPerThread));
         out += len;
@@ -1058,7 +1137,7 @@ bool BindNumaWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &we
 #ifndef USE_ROCM
         const auto *load = fastllm::pendingLoad;
         if (load && layout.planarMxfp4 && layout.experts == load->experts &&
-            group.totalRecords == load->layers * load->experts && load->slot(index / 2) < load->count) {
+            group.totalRecords == load->locations.size() && load->locations[index / 2].slot >= 0) {
             if (!load->owns(index / 2, part, &weight) || layout.recordStride != load->stride ||
                 layout.downOffset != load->stride * 2 / 3) return false;
             group.stagedBlock32 = true;
@@ -1787,11 +1866,15 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         // Transfer ownership of the final cache. Its allocation is already
         // reflected in cudaMemGetInfo; do not charge it twice.
         auto *load = fastllm::pendingLoad;
-        if (!load || device || !load->records || slots != size_t(load->slots) ||
+        if (!load || device < 0 || device >= (load->tail ? 3 : 1) ||
             !group.mappedWeights || !group.cpuDecodeReady || !physical.fits(metadataBytes) ||
-            ppPlacement || group.exchange || !group.layerLayouts.empty()) return nullptr;
-        cache.records = std::exchange(load->records, nullptr);
-        usableBytes += load->stride * slots;
+            ppPlacement != bool(load->tail) || group.exchange || !group.layerLayouts.empty()) return nullptr;
+        auto &rank = load->ranks[device];
+        if (!rank.keys.empty()) {
+            if (!rank.records) return nullptr;
+            cache.records = std::exchange(rank.records, nullptr);
+            usableBytes += load->stride * rank.slots;
+        }
     }
     if (group.exchange && group.exchange->load) {
         auto &load = *group.exchange->load;
@@ -1820,6 +1903,10 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         for (size_t slot = 0; slot < slots; ++slot)
             cache.hostSlotOffsets[slot] = slot * group.layout.recordStride;
     }
+#ifndef USE_ROCM
+    if (group.stagedBlock32 && cache.records &&
+        slots != size_t(fastllm::pendingLoad->ranks[device].slots)) return nullptr;
+#endif
     fastllm::AssertInFastLLM(!group.fullyResident || slots == group.totalRecords,
         "resident draft: insufficient free GPU memory for the complete draft expert cache");
     if (!streamOnly && smallHybridCache && slots < minimumSlots) {
@@ -3302,42 +3389,62 @@ void FinishBlock32Load(const std::vector<std::vector<Data *>> &tables,
                        const std::vector<std::vector<Data *>> &draft, size_t workspaceBytes) {
     AssertInFastLLM(pendingLoad != nullptr, "No pending Block32 load");
     auto &load = *pendingLoad;
-    // The host budget and asynchronous admissions both require a separate,
-    // fully resident draft. Check the owner directory, not a sample tensor.
-    auto *draftGroup = draft.empty() ? nullptr : FindGroup(draft.front().data(), int(draft.front().size()));
-    auto *draftCache = draftGroup && draftGroup->fullyResident ? GetDeviceCache(*draftGroup) : nullptr;
-    AssertInFastLLM(draftCache && draftCache->completeNative && draftGroup->totalRecords == load.experts,
-                    "Block32 direct load: resident draft unavailable");
-    MountBlock32Exchange(draft, 0, true);
-    AssertInFastLLM(draftCache->exclusiveOwners.size() == draftGroup->totalRecords,
-                    "Block32 direct load: draft not mounted");
-
-    auto *group = tables.empty() ? nullptr : FindGroup(tables[0].data(), int(tables[0].size()));
-    AssertInFastLLM(group && group->stagedBlock32 && group->tableKeys.size() == load.layers,
-                    "Block32 direct load: incomplete registration");
-    auto *cache = GetDeviceCache(*group);
-    AssertInFastLLM(cache && cache->slots == load.slots && cache->hostKeyToSlot &&
-        size_t(cache->slots - load.count) * load.stride >= workspaceBytes &&
-        cache->numaPointers && cache->ready && !load.records, "Block32 direct load: invalid cache");
-    std::vector<int> keys(load.count);
-    for (int key = 0; key < int(group->totalRecords); ++key) {
-        int slot = load.slot(key);
-        if (slot >= load.count) continue;
-        keys[slot] = key;
-        cache->hostKeyToSlot[key] = slot;
+    if (!load.tail) {
+        // The host budget and asynchronous admissions both require a separate,
+        // fully resident draft. Check the owner directory, not a sample tensor.
+        auto *draftGroup = draft.empty() ? nullptr : FindGroup(draft.front().data(), int(draft.front().size()));
+        auto *draftCache = draftGroup && draftGroup->fullyResident ? GetDeviceCache(*draftGroup) : nullptr;
+        AssertInFastLLM(draftCache && draftCache->completeNative && draftGroup->totalRecords == load.experts,
+                        "Block32 direct load: resident draft unavailable");
+        MountBlock32Exchange(draft, 0, true);
+        AssertInFastLLM(draftCache->exclusiveOwners.size() == draftGroup->totalRecords,
+                        "Block32 direct load: draft not mounted");
     }
-    checkCudaErrors("Block32 resident slots", cudaMemcpy(cache->slotKeys, keys.data(),
-        keys.size() * sizeof(int), cudaMemcpyHostToDevice));
-    checkCudaErrors("Block32 resident keys", cudaMemcpy(cache->keyToSlot, cache->hostKeyToSlot,
-        group->totalRecords * sizeof(int), cudaMemcpyHostToDevice));
+    OffloadGroup *group = nullptr;
+    for (const auto &table : tables) {
+        auto *owner = FindGroup(table.data(), int(table.size()));
+        if (owner && owner->stagedBlock32) {
+            group = owner;
+            break;
+        }
+    }
+    AssertInFastLLM(group && group->totalRecords == load.locations.size(),
+                    "Block32 direct load: incomplete registration");
+    std::set<int> devices{0};
+    if (load.tail) devices = std::set<int>(group->cacheDevices.begin(), group->cacheDevices.end());
+    for (int device : devices) {
+        AssertInFastLLM(device >= 0 && device < 3, "Invalid Block32 device");
+        CudaDeviceScope scope(std::vector<int>{device});
+        auto &rank = load.ranks[device];
+        auto *cache = GetDeviceCache(*group);
+        AssertInFastLLM(cache && cache->ready, "Block32 direct load: unavailable cache");
+        if (rank.keys.empty()) continue;
+        AssertInFastLLM(cache->slots == rank.slots && cache->hostKeyToSlot &&
+            (size_t(cache->slots) - rank.keys.size()) * load.stride >= workspaceBytes &&
+            cache->numaPointers && !rank.records, "Block32 direct load: invalid cache");
+        for (size_t slot = 0; slot < rank.keys.size(); ++slot) {
+            const int key = rank.keys[slot];
+            AssertInFastLLM(cache->layerSlots.at(key / load.experts).count, "Wrong Block32 layer owner");
+            cache->hostKeyToSlot[key] = int(slot);
+        }
+        checkCudaErrors("Block32 resident slots", cudaMemcpy(cache->slotKeys, rank.keys.data(),
+            rank.keys.size() * sizeof(int), cudaMemcpyHostToDevice));
+        checkCudaErrors("Block32 resident keys", cudaMemcpy(cache->keyToSlot, cache->hostKeyToSlot,
+            group->totalRecords * sizeof(int), cudaMemcpyHostToDevice));
+    }
     MountBlock32Exchange(tables, workspaceBytes, false);
-    AssertInFastLLM(cache->exclusiveOwners == keys, "Block32 direct load: exchange mount failed");
-    if (cache->mappedBlock32Swap) {
-        // EndStep checks the cost table shape even for a byte-only limit.
-        cache->frequencyRuntime = std::make_unique<fastllm::MoeFrequencyPolicy::RuntimeBudget>();
-        cache->frequencyRuntime->savedUsPerKey.resize(group->totalRecords);
-        checkCudaErrors("Duplex timing start", cudaEventCreate(&cache->frequencyUploadBegin));
-        checkCudaErrors("Duplex timing end", cudaEventCreate(&cache->frequencyUploadEnd));
+    for (int device : devices) {
+        CudaDeviceScope scope(std::vector<int>{device});
+        auto *cache = GetDeviceCache(*group);
+        AssertInFastLLM(cache && cache->exclusiveOwners == load.ranks[device].keys,
+                        "Block32 direct load: exchange mount failed");
+        if (cache->mappedBlock32Swap) {
+            // EndStep checks the cost table shape even for a byte-only limit.
+            cache->frequencyRuntime = std::make_unique<fastllm::MoeFrequencyPolicy::RuntimeBudget>();
+            cache->frequencyRuntime->savedUsPerKey.resize(group->totalRecords);
+            checkCudaErrors("Duplex timing start", cudaEventCreate(&cache->frequencyUploadBegin));
+            checkCudaErrors("Duplex timing end", cudaEventCreate(&cache->frequencyUploadEnd));
+        }
     }
     group->stagedBlock32 = false;
     pendingLoad = nullptr;

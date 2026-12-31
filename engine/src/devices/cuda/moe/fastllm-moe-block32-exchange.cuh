@@ -181,11 +181,16 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         std::vector<void *> directory;
     };
     std::vector<Plan> plans;
+    const bool tpDirect = group->stagedBlock32 && PendingTp3HostLayers();
     std::vector<int> home(layers.size(), -1);
     const int n = 2 * shared.shards;
     for (auto &item : group->deviceCaches) {
         if (!item.second || !item.second->ready) continue;
         auto &cache = *item.second;
+        if (tpDirect) {
+            if (cache.device < 0 || cache.device >= 3) return;
+            if (pendingLoad->ranks[cache.device].keys.empty()) continue;
+        }
         if (!cache.slots || !cache.numaPointers || !cache.hostKeyToSlot || cache.frequencyActive ||
             cache.prefillOwnerCount != 1 || !cache.prefillWorkspace.expired() ||
             cache.layerSlots.size() != layers.size() || (draft && !cache.completeNative)) return;
@@ -201,7 +206,9 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         if (reserve >= size_t(cache.slots)) return;
         // Preserve flexibility for changing decode routes on each rank.
         const int budget = limit == INT_MAX && !cache.completeNative ? std::max(1, cache.slots / 16) : limit;
-        const int count = std::min(budget, cache.slots - int(reserve));
+        const int count = tpDirect ? int(pendingLoad->ranks[cache.device].keys.size()) :
+            std::min(budget, cache.slots - int(reserve));
+        if (count > cache.slots - int(reserve)) return;
         plans.push_back({&cache, count, reserve, std::vector<int>(cache.slots), {},
                          std::vector<void *>(group->numaPointers.size())});
         auto &plan = plans.back();
@@ -251,7 +258,8 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         checkCudaErrors("MoE exchange directory", cudaMemcpy(plan.directory.data(), cache.numaPointers,
             plan.directory.size() * sizeof(void *), cudaMemcpyDeviceToHost));
     }
-    if (plans.empty() || std::find(home.begin(), home.end(), -1) != home.end()) return;
+    // A TP rank with no direct slots keeps its complete host directory.
+    if (plans.empty() || (!tpDirect && std::find(home.begin(), home.end(), -1) != home.end())) return;
     // All ranks are validated. Publish only after the lossless planar upload;
     // host homes remain valid until every rank has finished reading them.
     for (auto &plan : plans) {
@@ -315,7 +323,7 @@ void MountBlock32Exchange(const std::vector<std::vector<Data *>> &tables, size_t
         CudaDeviceScope scope(std::vector<int>{cache.device});
         // Only the single-reader direct-load target has a disjoint resident
         // draft. Its writable homes stay in this set across all later swaps.
-        cache.mappedBlock32Swap = group->stagedBlock32 && cuda::shared_weight_detail::DensePlanarShards(shared) &&
+        cache.mappedBlock32Swap = group->stagedBlock32 && !tpDirect && cuda::shared_weight_detail::DensePlanarShards(shared) &&
             !(reinterpret_cast<uintptr_t>(cache.records) & 15) &&
             std::all_of(plan.directory.begin(), plan.directory.end(),
                         [](void *p) { return !(reinterpret_cast<uintptr_t>(p) & 15); });

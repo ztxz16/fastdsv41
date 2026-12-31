@@ -446,6 +446,40 @@ namespace fastllm {
         return true;
     }
 
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+    // A lazy TP split retains the full projection checkpoint in host memory
+    // until after every CPU expert has been imported. Use the same split as
+    // the first forward, including the grouped WoA reshape, before that peak.
+    static bool SplitTp3LoadProjection(const basellm &model, const std::string &name, Data &w) {
+        if (!PendingTp3HostLayers() || w.dataType != DATA_GGUF_FORMAT ||
+            !w.cpuData || w.multiDeviceData || name.compare(0, 7, "layers.")) return false;
+        const auto dot = name.find('.', 7);
+        if (dot == std::string::npos) return false;
+        const auto suffix = name.substr(dot);
+        const bool q = suffix == ".attn.wq_b.weight", column = suffix == ".attn.wo_b.weight";
+        if (!q && !column && suffix != ".attn.wo_a.weight") return false;
+        const auto &ds = static_cast<const DeepSeekV41Model &>(model);
+        const int unit = q ? ds.GetTensorParallelAttentionSplitUnit() : ds.GetTensorParallelOutputGroupSplitUnit();
+        if (unit <= 0) return false;
+        if (!q && !column && w.dims.size() == 3 && w.dims[0] == 8 && w.dims[1] == unit)
+            w.Resize({8 * unit, w.dims[2]});
+        if (w.dims.size() != 2 || w.dims[column ? 1 : 0] != 8 * unit) return false;
+        std::lock_guard<std::mutex> guard(multiCudaTpLoadSplitLock);
+        std::map<int, int> ratios;
+        AssertInFastLLM(model.deviceMap.size() == 1, "Expected a single TP3 device group.");
+        auto devices = ParseDeviceIds(model.deviceMap.begin()->first, "multicuda", ratios);
+        AssertInFastLLM(devices.size() == 3, "TP3 projection device map changed.");
+        w.tpSplitUnit = unit;
+        w.tpLinearType = column ? TP_LINEAR_COLUMN : TP_LINEAR_ROW;
+        auto ranges = column ? BuildMultiCudaColumnSplitScheme(w, devices, ratios)
+                             : BuildMultiCudaRowSplitScheme(w, devices, ratios);
+        Data bias;
+        AssertInFastLLM(SplitMultiCudaWeight(w, bias, devices, ranges, column, true, true),
+                        "Failed to split GGUF attention projection: " + name);
+        return true;
+    }
+#endif
+
     static bool SplitSpecialWeightToCudaTpDevices(const basellm *model,
                                                   const std::string &weightName,
                                                   Data &data,
@@ -4683,6 +4717,34 @@ namespace fastllm {
             RegisterNumas(&weight, type);
         };
 #endif
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        // Plan against the complete directory before starting any loader workers.
+        // Never split an expert across the host and a direct CUDA home.
+        if (const int tail = PendingTp3HostLayers()) {
+            AssertInFastLLM(planHostImport && model->model_type == "deepseek_v41" &&
+                model->block_cnt == 40 && model->num_experts == 384,
+                "TP3 load exchange requires the 1214 host expert layout.");
+            std::vector<uint64_t> bytes(tail);
+            std::vector<bool> native(tail, true);
+            for (int i = 0; i < tail; ++i) {
+                const auto prefix = "layers." + std::to_string(model->block_cnt - tail + i) + ".ffn.experts.";
+                for (int e = 0; e < model->num_experts; ++e) {
+                    for (int w = 1; w <= 3; ++w) {
+                        const auto name = prefix + std::to_string(e) + ".w" + std::to_string(w) + ".weight";
+                        auto found = readGGUFTaskDict.find(name);
+                        AssertInFastLLM(found != readGGUFTaskDict.end() && found->second &&
+                            found->second->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect,
+                            "Incomplete TP3 GGUF expert table: " + name);
+                        auto &tensor = found->second->tensor;
+                        bytes[i] += ggml_nbytes(&tensor);
+                        if (tensor.type != GGML_TYPE_MXFP4) native[i] = false;
+                    }
+                }
+            }
+            const auto &ds = static_cast<const DeepSeekV41Model &>(*model);
+            PlanTp3Block32Load(bytes, native, ds.PrefillLoanBytes(1));
+        }
+#endif
         // Mixed GGUF gate + MXFP4 down must share one CUDA expert table.
         // Uniform MXFP4 layers keep the native Marlin path.
         auto canonicalMxfp4Down = [&](const std::string &name, const ReadGGUFTask &task) {
@@ -5097,7 +5159,10 @@ namespace fastllm {
                             if (!needMerge) {
                                 auto weightIt = model->weight.weight.find(weightName);
                                 if (weightIt != model->weight.weight.end()) {
-                                    model->MoveSpecialWeightToCudaIfNeeded(weightName, weightIt->second);
+#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+                                    if (!SplitTp3LoadProjection(*model, weightName, weightIt->second))
+#endif
+                                        model->MoveSpecialWeightToCudaIfNeeded(weightName, weightIt->second);
                                 }
                             }
                         }

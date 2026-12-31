@@ -20,7 +20,8 @@ Options parse(int argc,char** argv) {
         puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N [--pp-split L1,L2,...]] [--gpu --ep N --dp N]\n"
              "  --tp 3 --ep 3 --layers N: split resident experts across three ranks, keep the last N layers on host (1..39)\n"
              "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N|load:N --kvmem N\n"
-             "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
+             "  --exchange load:N on TP3 GGUF: up to N MXFP4 experts per rank, --ep 3 --engram disk --dspark 0, batch 1, no SSD expert cache\n"
+             "  --ssd-cache: host expert GiB for batch-1 GGUF on one GPU (40 offloaded layers) or TP3 EP3 (1-39 layers, --dspark 0)\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
              "  --think --raw --max-tokens N --temperature T --top-p P --top-k K --penalty P --repeat N\n"
              "  --load-threads N [--cache-weights] --warm FILE [--capture-moe NEW_FILE] --host-mb N --device-mb N --no-graph --no-fast-prefill --path-stats\n"
@@ -116,10 +117,10 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("--cache-weights requires a safetensors checkpoint");
     const bool hybridEp = !o.gpu && o.tp==3 && o.ep==3 && o.layers>0 && o.layers<40;
     const bool tp3Decode = hybridEp && o.isGguf() && o.batch==1 && !o.dspark;
-    if (o.ssdCache && (!o.isGguf() || o.gpu || o.tp!=1 ||
-                       o.pp!=1 || o.batch!=1 || o.layers!=40))
-        throw std::invalid_argument("--ssd-cache requires single-card hybrid GGUF, batch 1, all 40 layers");
     if (o.ssdCache) {
+        const bool single = !o.gpu && o.tp==1 && o.layers==40 && o.isGguf() && o.batch==1;
+        if (o.pp!=1 || (!single && !tp3Decode))
+            throw std::invalid_argument("--ssd-cache requires hybrid GGUF batch 1, single-card 40 layers or TP3 EP3 with --dspark 0");
         if (!hostSet) o.hostMB=8704;
         if (!deviceSet) o.deviceMB=640;
         if (!engramSet) o.engram="disk";
@@ -151,7 +152,12 @@ Options parse(int argc,char** argv) {
         if(used!=exchange.size() || v<0) throw std::invalid_argument("invalid --exchange");
         o.exchangeLimit=v;
     }
-    if(o.directExchange) {
+    if (o.directExchange && o.tp==3) {
+        if (!tp3Decode || o.ssdCache || o.engram!="disk" || !o.cache || !o.exchangeLimit ||
+            o.exchangeLimit >= fastllm::Block32Layout::layers * fastllm::Block32Layout::experts)
+            throw std::invalid_argument("TP3 load exchange requires GGUF, --ep 3, 1-39 host layers, batch 1, "
+                                        "--dspark 0, --engram disk, a positive GPU cache and no --ssd-cache");
+    } else if(o.directExchange) {
         using Layout = fastllm::Block32Layout;
         if(o.isGguf() || o.gpu || o.tp!=1 || o.pp!=1 || o.layers!=Layout::layers ||
            !o.graph || !o.dspark || o.batch!=1 || o.engram!="mmap" || o.ssdCache || o.resident ||

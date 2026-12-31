@@ -5,7 +5,10 @@
 namespace fastllm {
 // One writer per final matrix. Join all loader workers before mounting.
 struct Block32Load;
-std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget);
+std::shared_ptr<Block32Load> BeginBlock32Load(int count, size_t budget, int hostLayers = 0, int chunk = 0);
+int PendingTp3HostLayers();
+void PlanTp3Block32Load(const std::vector<uint64_t> &bytes, const std::vector<bool> &native,
+                        size_t prefillBytesPerToken);
 bool StageBlock32Load(const Data &dest, const Data &first, const Data *up,
                       const uint8_t *scales, const uint8_t *upScales);
 bool PendingBlock32Load();

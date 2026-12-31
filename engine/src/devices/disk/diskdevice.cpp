@@ -2319,7 +2319,7 @@ namespace fastllm {
             std::lock_guard<std::mutex> blockLock(block->mutex);
             for (const auto &hole : block->free) if (hole.second >= bytes) return true;
         }
-        const uint64_t budget = GetMoeCudaCacheBytes();
+        const uint64_t budget = GetMoeCudaCacheDeviceBytes(device);
         if (reserved > budget || bytes > budget - reserved) return false;
         const size_t allocation = std::min<uint64_t>(budget - reserved,
             std::max<size_t>(bytes, GetMoeCpuCacheBytes() ? 512ULL << 20 : 64ULL << 20));
@@ -2352,7 +2352,7 @@ namespace fastllm {
             reserved += block->bytes;
             if (auto *pointer = block->Take(bytes)) return own(block, pointer);
         }
-        const uint64_t budget = GetMoeCudaCacheBytes();
+        const uint64_t budget = GetMoeCudaCacheDeviceBytes(device);
         if (reserved > budget || bytes > budget - reserved) return {};
         const size_t blockBytes = std::min<uint64_t>(budget - reserved,
             std::max<size_t>(bytes, GetMoeCpuCacheBytes() ? 512ULL << 20 : 64ULL << 20));
@@ -2881,7 +2881,7 @@ namespace fastllm {
         uint64_t maintenanceCpuBytes = 0, maintenanceGeneration = 0;
         std::shared_future<void> maintenance;
         std::map<int, uint64_t> cudaBytes;
-        uint64_t cudaArenaBudget = std::numeric_limits<uint64_t>::max();
+        std::map<int, uint64_t> cudaArenaBudgets;
         DiskMoeCacheStats stats;
         MoeDecodeScheduler::Estimate canonicalCpuUsPerByte, canonicalUploadUsPerByte, canonicalDownloadUsPerByte;
         std::vector<DiskExpertEntry *> replacementVictims;
@@ -2891,7 +2891,7 @@ namespace fastllm {
         bool CanonicalReplacementPays(const DiskExpertEntry &candidate, int device, uint64_t bytes,
                                       uint64_t physicalBudget = 0) {
             ++stats.canonicalPromotionChecks;
-            const uint64_t budget = physicalBudget ? physicalBudget : GetMoeCudaCacheBytes();
+            const uint64_t budget = physicalBudget ? physicalBudget : GetMoeCudaCacheDeviceBytes(device);
             if (bytes <= budget && cudaBytes[device] <= budget - bytes) return true;
             if (!canonicalCpuUsPerByte.initialized || !canonicalUploadUsPerByte.initialized) return true;
             const auto reject = [&](bool residence = false) {
@@ -3288,14 +3288,15 @@ namespace fastllm {
 #endif
             MakeRoom(nullptr, -1, 0, GetMoeCpuCacheBytes());
             retiredCpuBytes += GetDiskWeightBufferPool().Trim();
-            const uint64_t budget = GetMoeCudaCacheBytes();
             for (const auto &item : cudaBytes) {
+                const auto budget = GetMoeCudaCacheDeviceBytes(item.first);
                 MakeRoom(nullptr, item.first, 0, budget);
-                // Allocations already respect an unchanged arena budget.
-                // Avoid scanning blocks on the ordinary per-layer path.
-                if (cudaArenaBudget != budget) TrimPackedCuda(item.first, budget);
+                // The global maximum only indicates that some rank has a cache.
+                // A zero-budget rank still participates in attention and routing.
+                auto &previous = cudaArenaBudgets[item.first];
+                if (previous != budget) TrimPackedCuda(item.first, budget);
+                previous = budget;
             }
-            cudaArenaBudget = budget;
         }
         bool NeedsReclaimCpu() {
             retiredCpuBytes += GetDiskWeightBufferPool().Trim();
@@ -3707,7 +3708,7 @@ namespace fastllm {
                     const uint64_t used = cache.cudaBytes[device];
                     if (candidate && used) {
                         std::unique_ptr<DiskCachedExpert> victim;
-                        const uint64_t limit = std::min<uint64_t>(GetMoeCudaCacheBytes(), used + recordBytes - 1);
+                        const uint64_t limit = std::min<uint64_t>(GetMoeCudaCacheDeviceBytes(device), used + recordBytes - 1);
                         if (!cache.CanonicalReplacementPays(*candidate, device, recordBytes, limit)) return 0;
                         if (cache.MakeRoom(candidate, device, recordBytes, limit, &victim))
                             return UploadDiskExpert(expert, device, uploaded, std::move(victim));
@@ -5025,13 +5026,18 @@ namespace fastllm {
             int target = device;
             uint64_t least = std::numeric_limits<uint64_t>::max();
             bool room = false;
-            for (int d : cudaDevices) if (d >= 0 && cache.cudaBytes[d] <= GetMoeCudaCacheBytes() &&
-                bytes <= GetMoeCudaCacheBytes() - cache.cudaBytes[d] && cache.cudaBytes[d] < least) {
-                target = d; least = cache.cudaBytes[d]; room = true;
+            for (int d : cudaDevices) {
+                if (d < 0) continue;
+                const auto budget = GetMoeCudaCacheDeviceBytes(d);
+                const auto used = cache.cudaBytes[d];
+                if (bytes <= budget && used <= budget - bytes && used < least) {
+                    target = d; least = used; room = true;
+                }
             }
             if (!room) {
                 DiskExpertEntry *weakest = nullptr;
                 for (int d : cudaDevices) {
+                    if (d < 0 || bytes > GetMoeCudaCacheDeviceBytes(d)) continue;
                     auto *entry = cache.Weakest(d);
                     if (entry && (!weakest || cache.Colder(entry, weakest))) {
                         weakest = entry; target = d;
@@ -5366,7 +5372,7 @@ namespace fastllm {
                         weights[2 * cudaCandidate + 1]->GetBytes();
                     std::unique_ptr<DiskCachedExpert> recycled;
                     if ((promotion || entry.cpu) &&
-                            cache.MakeRoom(&entry, device, bytes, GetMoeCudaCacheBytes(), &recycled)) {
+                            cache.MakeRoom(&entry, device, bytes, GetMoeCudaCacheDeviceBytes(device), &recycled)) {
                         if (!promotion) promotion = cache.TakeCpu(entry);
                         promotion->packedCuda = ordinaryStream;
                         bool uploaded;
@@ -5947,7 +5953,7 @@ namespace fastllm {
             // A promoted expert no longer needs to occupy the RAM tier too.
             if (expert == cudaCandidate && tokens == 1 && nativeOrdinaryGGUF) {
                 const uint64_t bytes = gate->GetBytes() + down->GetBytes();
-                uint64_t budget = GetMoeCudaCacheBytes();
+                uint64_t budget = GetMoeCudaCacheDeviceBytes(device);
                 if (!DiskCudaRecordAvailable(bytes, device, cache.clock))
                     budget = std::min<uint64_t>(budget, cache.cudaBytes[device] + bytes - 1);
                 // Apply the same physical-fragmentation replacement cost and
@@ -5973,7 +5979,7 @@ namespace fastllm {
                     // Probe admission first: packing rejected candidates costs
                     // much more than the metadata decision itself.
                     const int target = transientGpu ? transientGpu->device : promotionDevice(bytes);
-                    if (cache.MakeRoom(entry, target, bytes, GetMoeCudaCacheBytes(), nullptr, false)) {
+                    if (cache.MakeRoom(entry, target, bytes, GetMoeCudaCacheDeviceBytes(target), nullptr, false)) {
 #ifndef USE_ROCM
                         if (!transientGpu && gateType == MoeGateSwiglu &&
                             DiskCudaWeightType(*host->gate) == NVFP4_BLOCK_32_E8M0 &&
@@ -5999,7 +6005,7 @@ namespace fastllm {
                     std::unique_ptr<DiskCachedExpert> recycled;
                     // A concurrent budget setter waits for this cache lock to
                     // trim. Use one snapshot for the probe and its application.
-                    const uint64_t budget = GetMoeCudaCacheBytes();
+                    const uint64_t budget = GetMoeCudaCacheDeviceBytes(target);
                     if (cache.MakeRoom(entry, target, bytes, budget, nullptr, false)) {
                         auto promotion = preparePromotion();
                         AssertInFastLLM(cache.MakeRoom(entry, target, bytes, budget,
@@ -6083,7 +6089,7 @@ namespace fastllm {
                     } deviceGuard;
                     FastllmCudaSetDevice(target);
                     std::unique_ptr<DiskCachedExpert> recycled;
-                    if (cache.MakeRoom(entry, target, promotionBytes, GetMoeCudaCacheBytes(), &recycled)) {
+                    if (cache.MakeRoom(entry, target, promotionBytes, GetMoeCudaCacheDeviceBytes(target), &recycled)) {
                         bool uploaded;
                         cache.retiredCpuBytes += UploadDiskExpert(*promotion, target, uploaded, std::move(recycled), entry);
                         // The next caller may use a different per-thread stream.
@@ -6100,7 +6106,7 @@ namespace fastllm {
                 }, hostBytes);
             } else {
                 std::unique_ptr<DiskCachedExpert> recycled;
-                if (cache.MakeRoom(deferredEntry, target, promotionBytes, GetMoeCudaCacheBytes(),
+                if (cache.MakeRoom(deferredEntry, target, promotionBytes, GetMoeCudaCacheDeviceBytes(target),
                                    deferredPromotion && deferredPromotion->device >= 0 ? nullptr : &recycled)) {
 #ifndef USE_ROCM
                     if (deferredUpload) {

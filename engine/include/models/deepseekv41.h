@@ -280,6 +280,7 @@ namespace fastllm {
         void OnModelWeightsLoaded() override;
         void LoadTables(const std::string &dir, bool fromGGUF);
         void Prepare() override;
+        size_t PrefillLoanBytes(int tokens) const;
 
         bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const override;
         bool SupportsPDMedia(const ResponseContext *context = nullptr) const override {
@@ -391,7 +392,6 @@ namespace fastllm {
         int FullGraphCount();
         void PrepareServingMemory();
         void BindKvLoans();
-        size_t PrefillLoanBytes(int tokens) const;
         bool HasFreeRequestStorage() const;
         std::shared_ptr<void> ReserveRequestStorage();
         void PrepareRequestStorage(const std::shared_ptr<DeepSeekV41RequestState> &state,

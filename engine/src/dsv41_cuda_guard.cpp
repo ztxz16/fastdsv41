@@ -217,6 +217,13 @@ void reserveDevice(int rank,size_t bytes,bool ggufPp) {
         // boundaries. Leave space for ragged rows and overlapping lifetimes
         // in the sealed pool, without raising the required device budget.
         size_t target = size_t(ggufPp ? 4 : 3) << 30;
+        if (disk && loadOptions().ep == 3) {
+            // After seal, disk expert promotions and grouped prefill share
+            // this arena. A cold rank can still fill its entire cache before
+            // the next large prompt. Keep 2 GiB for transient work alongside it.
+            const size_t cache = fastllm::GetMoeCudaCacheDeviceBytes(rank);
+            target = std::max(target, cache + (size_t(2) << 30));
+        }
         bytes = std::max(bytes, std::min(available - size_t(96ull<<20), target));
     }
     if(available<bytes)

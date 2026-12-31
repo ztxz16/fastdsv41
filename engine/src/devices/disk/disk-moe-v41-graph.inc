@@ -418,14 +418,15 @@ struct DiskMoeV41Graph::Impl {
                             if (!entry.cpu || entry.Cuda(device))
                                 continue;
                             const auto bytes = entry.cpu->gate->GetBytes() + entry.cpu->down->GetBytes();
-                            const auto budget = GetMoeCudaCacheBytes();
+                            const auto budget = GetMoeCudaCacheDeviceBytes(device);
+                            if (bytes > budget) continue;
                             std::unique_ptr<DiskCachedExpert> recycled;
                             if (l.weights[2]->dataType == DATA_GGUF_FORMAT && GetMoeCpuCacheBytes() &&
                                 !DiskCudaRecordAvailable(bytes, device, cache.clock)) {
                                 // Fragmented capacity is not a free slot. Trade equal-sized
                                 // packed records only after every graph reader has retired.
                                 // Bound synchronization and PCIe traffic per replay.
-                                if (swaps >= 1 || bytes > budget) continue;
+                                if (swaps >= 1) continue;
                                 DiskExpertEntry *cold = nullptr;
                                 for (auto *other : cache.Heap(device)) {
                                     auto *slot = other->Cuda(device);

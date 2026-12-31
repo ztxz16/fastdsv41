@@ -40,6 +40,7 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "gguf.h"
+#include "dsv41_io.h"
 #include "exl3.h"
 
 #include "devices/cpu/alivethreadpool.h"
@@ -828,7 +829,8 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
                 data.dims.size() == 2 && data.expansionBytes >= bytes &&
                 data.extraCudaData.empty() && data.extraCudaHalfData.empty() &&
                 (data.dataType == fastllm::FP8_E4M3 || data.dataType == fastllm::FLOAT32 ||
-                 data.dataType == fastllm::EXL3);
+                 data.dataType == fastllm::EXL3 ||
+                 (IsGGUFTensor(data) && devices.size() == 3 && dsv41::loadOptions().directExchange));
             fastllm::Data *owner = nullptr;
             for (int device : devices) {
                 FastllmCudaSetDevice(device);

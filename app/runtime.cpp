@@ -70,7 +70,9 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     ContextOptions context;
     context.maxLength=o.context;
     const bool gguf = o.isGguf();
-    auto direct = o.directExchange ? BeginBlock32Load(o.exchangeLimit, uint64_t(o.cache)<<30) : nullptr;
+    auto direct = o.directExchange
+        ? BeginBlock32Load(o.exchangeLimit, uint64_t(o.cache)<<30, gguf ? o.layers : 0, o.chunk)
+        : nullptr;
     if (gguf)
         model=CreateLLMModelFromGGUFFile(o.path,o.base,o.draft,o.projector,context);
     else
