@@ -30,8 +30,14 @@ Runtime::Runtime(Options options): o(std::move(options)) {
     if (o.gpu && o.tp > 1 && o.ep == 1) SetCudaSlabMB(48);
     std::map<std::string,int> devices;
     if (o.tp>1) {
-        std::string group = "multicuda:0";
-        for (int i=1;i<o.tp;i++) group += "," + std::to_string(i);
+        // Explicit equal ratios keep TP3's unequal head counts on fixed ranks
+        // across layers so graph replay can reuse Q and attention views.
+        std::string group = "multicuda:";
+        for (int i=0;i<o.tp;i++) {
+            if (i) group += ",";
+            group += std::to_string(i);
+            if (o.tp==3) group += ":1";
+        }
         devices[group]=1;
     } else {
         for (int i=0;i<o.pp;i++) devices["cuda:"+std::to_string(i)]=o.ppSplit.empty()?1:o.ppSplit[i];

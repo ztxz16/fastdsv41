@@ -2094,7 +2094,15 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
                     if (norm.dataType == DataType::FLOAT32 && norm.Count(0) == 128)
                         b.indexNorm = static_cast<const float *>(ptr(norm));
                 }
-                layer.plans[rank] = FastllmCudaV41CreateFullDecode(layer.config, b);
+                auto localConfig = layer.config;
+                if (g->devices.size() == 3) {
+                    // TP3 carries complete output groups, with unequal head counts.
+                    const auto &query = V41FullLocal(ws.q, device);
+                    AssertInFastLLM(query.dims.size() == 4 && query.dims.back() == head_dim_full,
+                                    "Invalid TP3 graph query shape.");
+                    localConfig.heads = query.dims[2];
+                }
+                layer.plans[rank] = FastllmCudaV41CreateFullDecode(localConfig, b);
                 // Hidden-state dependencies serialize every layer's attention,
                 // including when independent mHC/MoE branches overlap.
                 auto &prior = attentionScratch[rank][layer.config.ratio != 0];

@@ -329,6 +329,14 @@ namespace fastllm {
             return false;
         }
 
+        // TP3 splits complete output groups in the generic multi-CUDA splitter.
+        // Other rank counts keep their original equal-head requirement.
+        bool V41CanShardAttention(int heads, int groups, int ranks) {
+            if (ranks == 3) return heads == 64 && groups == 8;
+            return ranks > 1 && heads > 0 && groups >= ranks &&
+                   heads % groups == 0 && groups % ranks == 0;
+        }
+
         // 从 deviceMap 的 key（如 "multicuda:0,1"）直接数出 TP rank 数。
         // InitParams 阶段执行器还没设置过 multicuda 设备表，只能这样拿。
         int V41MultiCudaRankCount(const std::map<std::string, int> &deviceMap) {
@@ -1562,11 +1570,10 @@ namespace fastllm {
         // 注册的注意力 TP 权重，让它们整块加载，前向里注意力也退回复制布局。
         if (V41DeviceMapUsesMultiCuda(this->deviceMap)) {
             const int ranks = V41MultiCudaRankCount(this->deviceMap);
-            const bool aligned =
-                ranks > 1 && o_groups > 0 &&
-                num_attention_heads % ranks == 0 &&
-                num_attention_heads % o_groups == 0 &&
-                (num_attention_heads / ranks) % (num_attention_heads / o_groups) == 0;
+            const bool aligned = V41CanShardAttention(num_attention_heads, o_groups, ranks);
+            if (ranks == 3) {
+                AssertInFastLLM(aligned, "TP3 requires 64 attention heads and 8 output groups.");
+            }
             if (!aligned) {
                 // 注意力切不开时整体退回单卡：只切 FFN / head 的"半 TP"没有可验证的
                 // 收益（注意力仍要在每张卡上各算一份），而视觉编码器也还不是 TP 感知的。
@@ -5273,11 +5280,7 @@ namespace fastllm {
             }
         }
 #endif
-        const bool tpHeadsAligned =
-            tpRanks > 0 && o_groups > 0 &&
-            num_attention_heads % tpRanks == 0 &&
-            num_attention_heads % o_groups == 0 &&
-            (num_attention_heads / tpRanks) % (num_attention_heads / o_groups) == 0;
+        const bool tpHeadsAligned = V41CanShardAttention(num_attention_heads, o_groups, tpRanks);
         // InitParams 已经在 head 数切不开时把 device map 改回单卡（那时 tp 为假），
         // 这里的 tpHeadsAligned 只是同一条约束的兜底。
         // 排查时可关闭注意力 head 切分，改为每卡复制计算。
@@ -5535,6 +5538,9 @@ namespace fastllm {
     void DeepSeekV41Model::PrepareForwardWeights() {
         // MoE 权重表（首次构建）
         if (weights.empty()) {
+            // GGUF may first split projections lazily instead of at load time.
+            const bool tp3 = V41MultiCudaRankCount(deviceMap) == 3;
+            int residentLayers = 0;
             weights.resize(block_cnt);
             biass.resize(block_cnt);
             auto getWeightPtr = [&](const std::string &name) -> Data* {
@@ -5543,6 +5549,12 @@ namespace fastllm {
             };
             for (int layer = 0; layer < block_cnt; layer++) {
                 std::string pre = "layers." + std::to_string(layer) + ".ffn";
+                if (tp3) {
+                    const auto attn = "layers." + std::to_string(layer) + ".attn.";
+                    weight[attn + "wq_b.weight"].tpSplitUnit = GetTensorParallelAttentionSplitUnit();
+                    weight[attn + "wo_a.weight"].tpSplitUnit = GetTensorParallelOutputGroupSplitUnit();
+                    weight[attn + "wo_b.weight"].tpSplitUnit = GetTensorParallelOutputGroupSplitUnit();
+                }
                 weights[layer].push_back(getWeightPtr(pre + ".shared_experts.gateup.weight"));
                 weights[layer].push_back(getWeightPtr(pre + ".shared_experts.w2.weight"));
                 biass[layer].push_back(nullptr);
@@ -5553,7 +5565,22 @@ namespace fastllm {
                     biass[layer].push_back(nullptr);
                     biass[layer].push_back(nullptr);
                 }
+                if (tp3 && V41DeviceSpecUsesType(SelectMoeDeviceForLayer(layer), "multicuda")) {
+                    // EP assigns both matrices of an expert to the same owner.
+                    // Check pre-placed weights before Marlin transfers ownership.
+                    for (int slot = 2; slot < (int)weights[layer].size(); ++slot) {
+                        auto *matrix = weights[layer][slot];
+                        const int owner = (slot / 2 - 1) % 3;
+                        AssertInFastLLM(matrix && matrix->multiDeviceDatas.size() == 1 &&
+                            matrix->multiDeviceDatas.count(owner) && matrix->multiDeviceDatas.at(owner),
+                            "V4.1 TP3: incorrect routed expert placement");
+                    }
+                    ++residentLayers;
+                }
             }
+            if (tp3)
+                fprintf(stderr, "TP3 heads=24,24,16 groups=3,3,2 EP layers=%d experts/rank=%d host layers=%d\n",
+                        residentLayers, num_experts / 3, block_cnt - residentLayers);
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
             if (!v41MoeCudaGraphCompatible && executionMode == ExecutionMode::Hybrid) {
                 // Disk I/O stays outside capture. Supported canonical GGUF and
@@ -6722,6 +6749,14 @@ namespace fastllm {
                 V41DumpTensor(attnComb, tag + "_attn_comb" + dumpSuffix);
             }
             q.Reshape({1, seqlen, num_attention_heads, headDim});
+            if (tpAttention && tpDevices.size() == 3) {
+                for (int rank = 0; rank < 3; ++rank) {
+                    const auto local = q.multiDeviceDatas.find(tpDevices[rank]);
+                    AssertInFastLLM(local != q.multiDeviceDatas.end() && local->second &&
+                        local->second->dims.size() == 4 && local->second->dims[2] == (rank < 2 ? 24 : 16),
+                        "V4.1 TP3: invalid local attention head layout");
+                }
+            }
 
             if (!qkvPrepared) {
                 if (!sharedProjections) ForwardLayerLinear(f, attnQuant ? *attnQuant : attnInput, pre + ".attn.wkv.weight", kv,

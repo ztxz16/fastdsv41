@@ -436,6 +436,10 @@ namespace fastllm {
         int hybridMoeTpSplit = -1;
         size_t HybridMoeOwner(int layer, size_t ranks) const {
             if (ranks == 2 && hybridMoeTpSplit > 0) return layer >= hybridMoeTpSplit;
+            // Distribute only the host tail. Otherwise a small offloaded
+            // suffix would use just the last rank's expert cache.
+            if (ranks == 3 && UseLayeredMoeDevice(layer) && moeDeviceLayers < block_cnt)
+                return size_t(layer - (block_cnt - moeDeviceLayers)) * ranks / moeDeviceLayers;
             return size_t(layer) * ranks / block_cnt;
         }
         // Source FP8/FP4 linears still require block-32 FP8 activations after

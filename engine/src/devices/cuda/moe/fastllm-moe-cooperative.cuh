@@ -242,10 +242,12 @@ bool TryCooperativeMoe(OffloadGroup &group, DeviceCache &origin, int table,
             capture != cudaStreamCaptureStatusNone) return false;
         auto &entry = state.devices[cache->device];
         if (!entry) entry = std::make_unique<CooperativeMoe::DeviceWork>();
-        if (!entry->Prepare(cache->device, hidden)) { (void)cudaGetLastError(); return false; }
         auto &w = entry->rank;
+        // Rank::Prepare inspects the group's weight type when creating events.
+        w.group = &group;
+        if (!entry->Prepare(cache->device, hidden)) { (void)cudaGetLastError(); return false; }
         w.admitted = false;
-        w.cache = cache; w.group = &group; w.table = table; w.rows = rows; w.topk = topk;
+        w.cache = cache; w.table = table; w.rows = rows; w.topk = topk;
         if (cache->admissionDone) checkCudaErrors("Cooperative MoE peer residency", cudaEventSynchronize(cache->admissionDone));
         const int capacity = std::min(routes, layout.experts);
         if (!w.overlap || int(w.overlap->expertReady.size()) < capacity) {

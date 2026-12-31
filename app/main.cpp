@@ -18,6 +18,7 @@ Options parse(int argc,char** argv) {
     Options o;
     if (argc<2 || std::string(argv[1])=="--help") {
         puts("fastdsv41 MODEL [--prompt TEXT | --suite FILE | --port N] [--tp N | --pp N [--pp-split L1,L2,...]] [--gpu --ep N --dp N]\n"
+             "  --tp 3 --ep 3 --layers N: split resident experts across three ranks, keep the last N layers on host (1..39)\n"
              "  --threads N --cache GiB[,GiB...] --ssd-cache GiB --layers N --engram cpu|disk|cuda|mmap --exchange auto|off|N|load:N --kvmem N\n"
              "  --ssd-cache: host expert budget for single-GPU GGUF; GPU cache defaults to 192 MiB with <=12 GiB free, otherwise 384 MiB\n"
              "  --kv fp4|fp8|bf16 --chunk N --context N --batch N --dspark N --confidence auto|P --history\n"
@@ -113,6 +114,8 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("--pp-split requires one positive layer count per PP rank, totaling 40");
     if (o.cacheWeights && o.isGguf())
         throw std::invalid_argument("--cache-weights requires a safetensors checkpoint");
+    const bool hybridEp = !o.gpu && o.tp==3 && o.ep==3 && o.layers>0 && o.layers<40;
+    const bool tp3Decode = hybridEp && o.isGguf() && o.batch==1 && !o.dspark;
     if (o.ssdCache && (!o.isGguf() || o.gpu || o.tp!=1 ||
                        o.pp!=1 || o.batch!=1 || o.layers!=40))
         throw std::invalid_argument("--ssd-cache requires single-card hybrid GGUF, batch 1, all 40 layers");
@@ -163,7 +166,7 @@ Options parse(int argc,char** argv) {
     o.mapEngram = o.engram == "mmap";
     if (o.mapEngram) o.engram = "cpu";
     if ((o.tp>1 && o.pp>1) || (o.ep!=1 && o.ep!=o.tp) || o.dp>o.tp || o.tp%o.dp ||
-        (!o.gpu && (o.ep>1 || o.dp>1)) || o.resident>o.context ||
+        (!o.gpu && ((o.ep>1 && !hybridEp) || o.dp>1)) || o.resident>o.context ||
         (o.engram!="cpu" && o.engram!="disk" && o.engram!="cuda") ||
         (o.kv!="fp4" && o.kv!="fp8" && o.kv!="bf16"))
         throw std::invalid_argument("incompatible layout or memory options");
@@ -173,6 +176,13 @@ Options parse(int argc,char** argv) {
         // cache footprint, preserving parallel I/O for the rest of Engram.
         const int gib = o.perRank.empty() ? o.cache * o.tp : o.perRank[0] + o.perRank[1];
         o.exchangeBudget = uint64_t(gib) << 30;
+    }
+    if (o.tp==3) {
+        if (o.dp!=1) throw std::invalid_argument("TP3 requires --dp 1");
+        if (o.graph && !tp3Decode) {
+            fprintf(stderr,"TP3: using eager execution outside single-request GGUF hybrid decode.\n");
+            o.graph=false;
+        }
     }
     // Hybrid workers also pack, place and register host experts. Extra
     // readers beyond saturation compete for the same memory-map lock.

@@ -2374,6 +2374,7 @@ bool LaunchCustomAr(CustomArState &state, CustomArPointers rankData,
         break
     switch (state.devices.size()) {
         CUSTOM_AR_RANK_CASE(2);
+        CUSTOM_AR_RANK_CASE(3);
         CUSTOM_AR_RANK_CASE(4);
         CUSTOM_AR_RANK_CASE(6);
         CUSTOM_AR_RANK_CASE(8);
@@ -2534,6 +2535,7 @@ bool LaunchCustomArPairAdd(CustomArState &state,
         break
     switch (state.devices.size()) {
         CUSTOM_AR_PAIR_RANK_CASE(2);
+        CUSTOM_AR_PAIR_RANK_CASE(3);
         CUSTOM_AR_PAIR_RANK_CASE(4);
         CUSTOM_AR_PAIR_RANK_CASE(6);
         CUSTOM_AR_PAIR_RANK_CASE(8);
@@ -4139,7 +4141,7 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
         return false;
     }
     const bool autoMode = mode == CustomArEnableMode::Auto;
-    if (devices.size() != 2 && devices.size() != 4 &&
+    if (devices.size() != 2 && devices.size() != 3 && devices.size() != 4 &&
         devices.size() != 6 && devices.size() != 8) {
         return false;
     }
@@ -5849,6 +5851,7 @@ static bool ReduceExpertRows(void *partials, const int32_t *ids, void *output,
             static_cast<CustomArNormBF16 *>(feature), featureStride);
     } else switch (state.devices.size()) {
         case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
         case 4: launch(std::integral_constant<int, 4>{}); break;
         case 6: launch(std::integral_constant<int, 6>{}); break;
         case 8: launch(std::integral_constant<int, 8>{}); break;
@@ -5969,6 +5972,7 @@ static bool CustomReduceAddNorm(void *data, void *residual,
 #endif
     switch (ranks) {
         CUSTOM_AR_NORM_RANK_CASE(2);
+        CUSTOM_AR_NORM_RANK_CASE(3);
         CUSTOM_AR_NORM_RANK_CASE(4);
         CUSTOM_AR_NORM_RANK_CASE(6);
         CUSTOM_AR_NORM_RANK_CASE(8);
@@ -6860,6 +6864,7 @@ bool FastllmCudaCustomAllReduceAndGatherRows(void *routed, void *dest, void *sha
         break
     switch (ranks) {
         CUSTOM_AR_GATHER_CASE(2);
+        CUSTOM_AR_GATHER_CASE(3);
         CUSTOM_AR_GATHER_CASE(4);
         CUSTOM_AR_GATHER_CASE(6);
         CUSTOM_AR_GATHER_CASE(8);
@@ -7070,6 +7075,7 @@ bool FastllmCudaCustomAllGatherRowsTo(void *data, int count, int rowElements, in
         break
     switch (ranks) {
         CUSTOM_AG_RANK_CASE(2);
+        CUSTOM_AG_RANK_CASE(3);
         CUSTOM_AG_RANK_CASE(4);
         CUSTOM_AG_RANK_CASE(6);
         CUSTOM_AG_RANK_CASE(8);
@@ -7147,6 +7153,7 @@ bool FastllmCudaCustomAllGatherAddRMSNorm(void *data, void *residual,
         break
     switch (ranks) {
         CUSTOM_AG_NORM_RANK_CASE(2);
+        CUSTOM_AG_NORM_RANK_CASE(3);
         CUSTOM_AG_NORM_RANK_CASE(4);
         CUSTOM_AG_NORM_RANK_CASE(6);
         CUSTOM_AG_NORM_RANK_CASE(8);
@@ -7214,6 +7221,7 @@ static bool CustomScalarMax(void *value, int deviceId, int *tokens, const void *
             static_cast<const __nv_bfloat16 *>(embed), context, steps); break
     switch (state.devices.size()) {
         CUSTOM_MAX_CASE(2);
+        CUSTOM_MAX_CASE(3);
         CUSTOM_MAX_CASE(4);
         CUSTOM_MAX_CASE(6);
         CUSTOM_MAX_CASE(8);
