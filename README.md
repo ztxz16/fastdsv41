@@ -18,13 +18,17 @@ DeepSeek-V4.1 Flash 1214 专用推理引擎，面向 Linux x86-64、glibc 和 NV
 
 ## 1. 编译
 
-需要 CMake 3.25 或更高版本、Ninja、GCC、CUDA 13（含 nvcc、cuBLAS 和驱动开发库）及 NCCL 开发包。完整推理服务依赖 glibc，不能与第三方堆替换器混用。请在目标机器上构建，CPU 算子使用本机指令集。Windows 仅支持主机模块。
+需要 CMake 3.25 或更高版本、Ninja、GCC、CUDA 13（含 nvcc、cuBLAS 和驱动开发库）及 NCCL 开发包。完整推理服务依赖 glibc，不能与第三方堆替换器混用。Windows 仅支持主机模块。
+
+Linux 推理引擎的通用代码以 x86-64 为基线。CPU 专家算子根据处理器和操作系统支持自动选择 AVX2（需 FMA 和 F16C）、AVX-512 或通用实现。构建分发包时加 `-DFASTLLM_PORTABLE=ON` 可关闭针对编译机的调度调优。请勿在全局编译参数中强制开启高阶指令集。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 ninja -C build -j 27
 build/fastdsv41 --help
 ```
+
+用 `ctest --test-dir build -R '^cpu_dispatch' --output-on-failure` 检查 CPU 计算和回退路径。若配置时检测到 QEMU 用户态模拟器，还会测试缺少 AVX、AVX-512、FMA 或 F16C 的处理器。
 
 默认只构建 SM120。要额外编译旧卡单卡 GGUF 混推路径，可在上面的 CMake 命令中加 `'-DDSV41_EXTRA_CUDA_ARCHITECTURES=75;80;86;89'`，也可只选一项（如 `-DDSV41_EXTRA_CUDA_ARCHITECTURES=86`）。通用 CUDA 单元为所选架构生成原生机器码，Blackwell 专用算子仍只为 SM120 编译。旧卡的 GGUF 路径尚未完成对应硬件验收。
 

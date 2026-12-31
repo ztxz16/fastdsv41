@@ -141,20 +141,31 @@ if(DSV41_CUDA AND BUILD_TESTING)
 
   # Reuse the exact engine objects without widening the service's symbol exports.
   add_executable(exl3_replay EXCLUDE_FROM_ALL bench/exl3_replay.cpp $<TARGET_OBJECTS:dsv41_engine>)
-  foreach(test exl3_graph exl3_tp gguf_mmq)
+  foreach(test exl3_graph exl3_tp gguf_mmq cpu_dispatch)
     add_executable(${test}_test tests/${test}.cpp $<TARGET_OBJECTS:dsv41_engine>)
     target_compile_definitions(${test}_test PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
     target_compile_options(${test}_test PRIVATE -UNDEBUG)
     add_test(NAME ${test} COMMAND ${test}_test)
     set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
-  foreach(target exl3_replay exl3_graph_test exl3_tp_test gguf_mmq_test)
+  foreach(target exl3_replay exl3_graph_test exl3_tp_test gguf_mmq_test cpu_dispatch_test)
     target_include_directories(${target} PRIVATE $<TARGET_PROPERTY:dsv41_engine,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:dsv41_engine,INTERFACE_COMPILE_DEFINITIONS>)
-    target_compile_options(${target} PRIVATE $<$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>:-march=native>)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>:-mtune=native>)
     target_link_libraries(${target} PRIVATE $<TARGET_PROPERTY:dsv41_engine,LINK_LIBRARIES>)
     target_link_options(${target} PRIVATE -Wl,--gc-sections)
   endforeach()
+
+  # Exercise startup, constructors and runtime dispatch without a GPU or model.
+  find_program(QEMU_X86_64 NAMES qemu-x86_64 qemu-x86_64-static)
+  if(QEMU_X86_64)
+    add_test(NAME cpu_dispatch_nehalem COMMAND ${QEMU_X86_64} -cpu Nehalem $<TARGET_FILE:cpu_dispatch_test> generic)
+    add_test(NAME cpu_dispatch_haswell COMMAND ${QEMU_X86_64} -cpu Haswell $<TARGET_FILE:cpu_dispatch_test> avx2)
+    foreach(feature fma f16c)
+      add_test(NAME cpu_dispatch_no_${feature}
+               COMMAND ${QEMU_X86_64} -cpu Haswell,-${feature} $<TARGET_FILE:cpu_dispatch_test> generic)
+    endforeach()
+  endif()
 
   # GGUF lab: only the recorder and host prefix policy need instrumented objects.
   set(gguf_dir engine/src/devices/cuda/gguf_mmq)
